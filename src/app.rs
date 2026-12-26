@@ -644,8 +644,10 @@ impl App {
     }
 
     fn game_info_panel(&mut self, ui: &mut egui::Ui) {
+        // Collapsed by default to keep the side panel compact (the board and
+        // move list matter more day-to-day); click the header to expand.
         egui::CollapsingHeader::new("Game")
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 let Some(game) = self.games.get(self.game_index) else {
                     ui.label("No game loaded.");
@@ -685,7 +687,7 @@ impl App {
                 let current = board.current_idx();
                 egui::ScrollArea::vertical()
                     .id_salt("moves")
-                    .max_height(260.0)
+                    .max_height(220.0)
                     .show(ui, |ui| {
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
@@ -771,7 +773,7 @@ impl App {
                     ui.label(RichText::new("COMMENT").strong().size(14.0).color(header));
                     egui::ScrollArea::vertical()
                         .id_salt("comment_box")
-                        .max_height(220.0)
+                        .max_height(170.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
@@ -809,8 +811,10 @@ impl App {
     }
 
     fn pgn_panel(&mut self, ui: &mut egui::Ui) {
+        // Collapsed by default; the toolbar Open button, drag & drop, and the
+        // `O` shortcut cover loading, so this stays out of the way.
         egui::CollapsingHeader::new("PGN")
-            .default_open(self.board.is_none())
+            .default_open(false)
             .show(ui, |ui| {
                 ui.label(RichText::new("Paste PGN, or drop a .pgn file on the window.").small().weak());
                 ui.add(
@@ -1211,25 +1215,11 @@ mod tests {
         );
     }
 
-    /// Layout regression test: with the base font at 14px, how tall is the
-    /// side panel in the true worst case — a long game where *every* move
-    /// carries a long comment, measured at the final position, so the move
-    /// list (capped) and the comment box (capped) are both at maximum height
-    /// at once? Prints the numbers so we can judge whether the engine/PGN
-    /// sections get cramped. Deterministic (no external file needed).
-    #[test]
-    fn side_panel_layout_at_base_font() {
-        // Isolate from the user's real config file.
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-layout-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
-        let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
-
-        // A legal knight-shuffle game; every move gets a long comment so the
-        // final position shows a capped comment box over a capped move list.
+    /// Deterministic worst-case PGN: a long legal game where every move
+    /// carries a long comment, so at the final position the move list and the
+    /// comment box are both at their height caps (the tallest the side panel
+    /// can get). Used by the layout tests below.
+    fn worst_case_pgn() -> String {
         let long = "annotated line. ".repeat(60);
         let mut moves = String::new();
         for _ in 0..16 {
@@ -1237,21 +1227,31 @@ mod tests {
                 moves.push_str(&format!("{} {{{}}} ", san, long));
             }
         }
-        let pgn = format!(
+        format!(
             "[Event \"Mastering the Isolated Pawn\"][Site \"localhost\"][Date \"2026.09.15\"]\n\
              [Round \"3\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
              [ECO \"D41\"][WhiteElo \"2400\"][BlackElo \"2500\"]\n\n{}*\n",
             moves
-        );
-        app.load_text(&pgn);
-        // Loading lands on the final position: move list full + comment shown.
+        )
+    }
 
-        // The default window size the app opens with.
+    /// Layout measurement: prints the worst-case side-panel height at the 14px
+    /// base font. The strict no-scroll guarantee lives in
+    /// `side_panel_collapsed_by_default` below.
+    #[test]
+    fn side_panel_layout_at_base_font() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-layout-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(&worst_case_pgn());
         run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
 
         let view = app.side_view_h;
         let content = app.side_content_h;
-        let overflow = (content - view).max(0.0);
         let comment_len = app
             .board
             .as_ref()
@@ -1260,25 +1260,48 @@ mod tests {
             .unwrap_or(0);
         let move_rows = app.board.as_ref().map(|b| b.move_table().len()).unwrap_or(0);
         println!(
-            "SIDE PANEL @14px font (worst case): content={:.0}px  view={:.0}px  overflow={:.0}px  (~{:.1} screenfuls)  [comment={} chars, move_rows={}]",
+            "SIDE PANEL @14px font (worst case): content={:.0}px  view={:.0}px  overflow={:.0}px  [comment={} chars, move_rows={}]",
             content,
             view,
-            overflow,
-            content / view.max(1.0),
+            (content - view).max(0.0),
             comment_len,
             move_rows
         );
-        assert!(
-            view > 0.0 && content > 0.0,
-            "layout metrics were not recorded"
+        assert!(view > 0.0 && content > 0.0, "layout metrics were not recorded");
+    }
+
+    /// The Game and PGN sections are collapsed by default and the move-list /
+    /// comment-box caps are trimmed, so even the worst case fits the side
+    /// panel with NO scrolling. This is the regression guard for that: if
+    /// someone re-opens Game by default (or un-trims the caps), the worst case
+    /// overflows again — it measured ~768px against a ~672px view before the
+    /// collapse — and this test fails.
+    #[test]
+    fn side_panel_collapsed_by_default() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-collapsed-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(&worst_case_pgn());
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
+
+        let view = app.side_view_h;
+        let content = app.side_content_h;
+        println!(
+            "COLLAPSED default state: content={:.0}px  view={:.0}px  overflow={:.0}px",
+            content,
+            view,
+            (content - view).max(0.0)
         );
-        // Robustness bound: even the worst case must not need more than one
-        // extra screenful of scrolling (guards against a section accidentally
-        // blowing the panel up). Current worst case overflows by ~96px.
         assert!(
-            overflow <= view,
-            "side panel worst-case overflow {:.0}px exceeds one screenful ({:.0}px)",
-            overflow,
+            content <= view + 0.5,
+            "worst-case side panel must fit without scrolling in the collapsed \
+             default state: content {:.0}px > view {:.0}px (are Game/PGN open by \
+             default, or the caps un-trimmed?)",
+            content,
             view
         );
     }
