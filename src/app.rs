@@ -28,8 +28,12 @@ use shakmaty::{Color, Position, Role, Square};
 const LIGHT: Color32 = Color32::from_rgb(240, 217, 181);
 const DARK: Color32 = Color32::from_rgb(181, 136, 99);
 const HIGHLIGHT_MOVE: Color32 = Color32::from_rgba_premultiplied(205, 210, 106, 120);
-const HIGHLIGHT_SELECT: Color32 = Color32::from_rgba_premultiplied(110, 195, 80, 215);
-const SELECT_BORDER: Color32 = Color32::from_rgb(35, 105, 45);
+// Selection: a vivid, near-opaque green so the square reads as "selected"
+// on every board theme (the old low-alpha green was washed out — and nearly
+// invisible on the Green theme), plus a thick, very dark border for a
+// high-contrast outline that stands out on light and dark squares alike.
+const HIGHLIGHT_SELECT: Color32 = Color32::from_rgba_premultiplied(88, 209, 74, 232);
+const SELECT_BORDER: Color32 = Color32::from_rgb(14, 58, 24);
 const HIGHLIGHT_CHECK: Color32 = Color32::from_rgba_premultiplied(230, 60, 50, 160);
 const DOT: Color32 = Color32::from_rgba_premultiplied(20, 85, 30, 110);
 const ARROW: Color32 = Color32::from_rgba_premultiplied(46, 174, 73, 170);
@@ -1813,12 +1817,14 @@ fn handle_board_painting(
             }
             if selected == Some(sq) {
                 painter.rect_filled(r, 0.0, HIGHLIGHT_SELECT);
-                // Dark border around the square: keeps the selection clearly
-                // visible even where the piece glyph covers the fill.
+                // Thick, high-contrast border around the square: an outline
+                // that stays clearly visible on every theme and where the
+                // piece glyph covers the fill. Kept inside the square
+                // (shrink >= half the stroke) so later squares don't clip it.
                 painter.rect_stroke(
-                    r.shrink(cell * 0.03),
+                    r.shrink(cell * 0.045),
                     0.0,
-                    Stroke::new(cell * 0.07, SELECT_BORDER),
+                    Stroke::new(cell * 0.09, SELECT_BORDER),
                 );
             }
             if check_square == Some(sq) {
