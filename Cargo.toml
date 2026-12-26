@@ -1,0 +1,23 @@
+[package]
+name = "pgnreader"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop chess PGN reader and analysis board (lichess-style), built with egui + shakmaty"
+
+[dependencies]
+# Chess logic: legal moves, FEN/SAN parsing, position handling.
+shakmaty = { version = "0.31", features = ["std"] }
+
+# UI: immediate-mode GUI, fastest path to a working analysis board.
+egui = "0.29"
+eframe = "0.29"
+
+# Native file-open dialog.
+rfd = "0.15"
+
+# Logging (env_logger so RUST_LOG=debug works).
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = true

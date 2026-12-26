@@ -1,0 +1,109 @@
+// Some public API surface (accessors, tree fields, engine helpers) is not
+// exercised by the binary itself but is part of the module API / tests.
+#![allow(dead_code)]
+
+mod app;
+mod board;
+mod engine;
+mod pgn;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    env_logger::init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Headless self-test: perft + PGN replay + (optional) engine check.
+    if args.iter().any(|a| a == "--selftest") {
+        return selftest();
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 720.0])
+            .with_min_inner_size([800.0, 500.0])
+            .with_title("PGN Reader — Analysis Board"),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "pgnreader",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, args.clone())))),
+    )
+}
+
+/// Runs the acceptance checks without opening a window:
+///   1. perft(1..=4) on the start position = 20 / 400 / 8902 / 194728
+///   2. the Opera game PGN replays to checkmate on move 33
+///   3. multi-game PGN with comments/variations parses
+///   4. Stockfish (if installed) returns a best move + eval for the start position
+fn selftest() -> eframe::Result<()> {
+    use shakmaty::{Chess, Position};
+
+    println!("== pgnreader selftest ==");
+
+    // 1. perft
+    // Cross-validated against python-chess (depth 4) and the CPW corpus.
+    let pos = Chess::default();
+    let expected = [20, 400, 8_902, 197_281];
+    for (depth, want) in expected.into_iter().enumerate() {
+        let d = depth as u32 + 1;
+        let got = shakmaty::perft(&pos, d);
+        println!("perft({}) = {} (want {})", d, got, want);
+        assert_eq!(got, want, "perft mismatch at depth {}", d);
+    }
+
+    // 2. opera game replay
+    let games = pgn::parse(include_str!("../examples/opera_game.pgn")).expect("parse opera");
+    let b = board::BoardState::from_game(&games[0]).expect("replay opera");
+    println!(
+        "opera game: {} plies, checkmate={}, fen={}",
+        b.current().ply,
+        b.position().is_checkmate(),
+        b.fen()
+    );
+    assert_eq!(b.current().ply, 33);
+    assert!(b.position().is_checkmate());
+
+    // 3. multi-game file
+    let games = pgn::parse(include_str!("../examples/test_games.pgn")).expect("parse multi");
+    println!("multi-game file: {} games", games.len());
+    assert_eq!(games.len(), 2);
+    for g in &games {
+        board::BoardState::from_game(g).expect("replay test game");
+    }
+
+    // 4. engine (optional)
+    match engine::Engine::find_binary() {
+        None => println!("engine: no stockfish binary found, skipping"),
+        Some(binary) => {
+            println!("engine: using {}", binary);
+            let e = engine::Engine::start(&binary).expect("start engine");
+            let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+            e.analyze(fen, 12);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let snap = e.snapshot();
+                if snap.bestmove.is_some() && snap.depth >= 8 {
+                    println!(
+                        "engine: bestmove={} score={} depth={}",
+                        snap.bestmove.as_deref().unwrap_or("?"),
+                        snap.score_text().unwrap_or_else(|| "?".into()),
+                        snap.depth
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "engine timed out: {:?}",
+                    snap
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+
+    println!("== all selftests passed ==");
+    Ok(())
+}

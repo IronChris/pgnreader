@@ -1,0 +1,869 @@
+//! UI: an egui (immediate mode) analysis board.
+//!
+//! Layout: toolbar on top, board + eval bar in the center, side panel with
+//! game info / move list / engine / PGN paste on the right, status bar with
+//! the current FEN at the bottom.
+//!
+//! Interaction model (lichess-like):
+//! * click a piece to select it (legal destinations are highlighted),
+//! * click a destination to play it — off-mainline moves create branches,
+//! * click a move in the list to jump there,
+//! * arrow keys step through the game.
+
+use crate::board::{BoardState, MoveCell};
+use crate::engine::{Engine, EngineInfo};
+use crate::pgn::PgnGame;
+use eframe::egui::{self, Color32, RichText, Stroke};
+use shakmaty::{Color, Position, Role, Square};
+
+// Board palette (lichess-ish brown).
+const LIGHT: Color32 = Color32::from_rgb(240, 217, 181);
+const DARK: Color32 = Color32::from_rgb(181, 136, 99);
+const HIGHLIGHT_MOVE: Color32 = Color32::from_rgba_premultiplied(205, 210, 106, 120);
+const HIGHLIGHT_SELECT: Color32 = Color32::from_rgba_premultiplied(120, 190, 75, 140);
+const HIGHLIGHT_CHECK: Color32 = Color32::from_rgba_premultiplied(230, 60, 50, 160);
+const DOT: Color32 = Color32::from_rgba_premultiplied(20, 85, 30, 110);
+const ARROW: Color32 = Color32::from_rgba_premultiplied(46, 174, 73, 170);
+const WHITE_PIECE: Color32 = Color32::from_rgb(250, 250, 250);
+const BLACK_PIECE: Color32 = Color32::from_rgb(28, 28, 28);
+
+/// Filled chess glyphs, indexed by `role - 1` (Pawn=1 .. King=6). Used for
+/// both colors; the fill color distinguishes them. Requires a font with
+/// chess coverage (see [`install_piece_font`]); egui's default Ubuntu font
+/// has none, so we load one from the system or fall back to letters.
+const GLYPHS: [char; 6] = ['\u{265F}', '\u{265E}', '\u{265D}', '\u{265C}', '\u{265B}', '\u{265A}'];
+/// Letter fallback when no chess-glyph font is available.
+const LETTERS: [char; 6] = ['P', 'N', 'B', 'R', 'Q', 'K'];
+/// Name of the egui font family installed for piece rendering.
+const PIECE_FONT: &str = "chess_pieces";
+
+/// Try to load a system font with chess glyph coverage (U+2654..265F) as a
+/// dedicated egui font family. Returns true on success.
+fn install_piece_font(ctx: &egui::Context) -> bool {
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/Apple Symbols.ttf", // macOS
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", // Linux
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(PIECE_FONT.to_owned(), egui::FontData::from_owned(bytes));
+            fonts.families.insert(
+                egui::FontFamily::Name(PIECE_FONT.into()),
+                vec![PIECE_FONT.to_owned()],
+            );
+            ctx.set_fonts(fonts);
+            return true;
+        }
+    }
+    false
+}
+
+pub struct App {
+    games: Vec<PgnGame>,
+    game_index: usize,
+    board: Option<BoardState>,
+    /// True when a system font with chess glyphs was loaded; otherwise
+    /// pieces are drawn as letters.
+    uses_chess_font: bool,
+
+    engine: Option<Engine>,
+    engine_enabled: bool,
+    engine_depth: u32,
+    engine_info: EngineInfo,
+    engine_status: String,
+
+    pgn_text: String,
+    load_error: Option<String>,
+    status: String,
+}
+
+impl App {
+    pub fn new(_cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+        let uses_chess_font = install_piece_font(&_cc.egui_ctx);
+        let mut app = App {
+            games: Vec::new(),
+            game_index: 0,
+            board: None,
+            uses_chess_font,
+            engine: None,
+            engine_enabled: false,
+            engine_depth: 12,
+            engine_info: EngineInfo::default(),
+            engine_status: "engine off".to_string(),
+            pgn_text: String::new(),
+            load_error: None,
+            status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
+        };
+        // Optional: first CLI argument is a PGN file to load at startup.
+        if let Some(path) = args.into_iter().find(|a| !a.starts_with('-')) {
+            app.load_path(&path);
+        }
+        app
+    }
+
+    // -- loading -------------------------------------------------------------
+
+    fn load_path(&mut self, path: &str) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                self.pgn_text = text.clone();
+                self.load_text(&text);
+            }
+            Err(e) => self.load_error = Some(format!("cannot read {}: {}", path, e)),
+        }
+    }
+
+    fn load_text(&mut self, text: &str) {
+        match crate::pgn::parse(text) {
+            Ok(games) => {
+                self.status = format!("Loaded {} game(s).", games.len());
+                self.games = games;
+                self.game_index = 0;
+                self.rebuild_board();
+            }
+            Err(e) => self.load_error = Some(format!("PGN parse error: {}", e)),
+        }
+    }
+
+    fn rebuild_board(&mut self) {
+        self.engine_info = EngineInfo::default();
+        if let Some(game) = self.games.get(self.game_index) {
+            match BoardState::from_game(game) {
+                Ok(b) => {
+                    self.board = Some(b);
+                    self.load_error = None;
+                }
+                Err(e) => {
+                    self.board = None;
+                    self.load_error = Some(format!("Replay error: {}", e));
+                }
+            }
+        }
+    }
+
+    fn select_game(&mut self, index: usize) {
+        if index < self.games.len() {
+            self.game_index = index;
+            self.rebuild_board();
+        }
+    }
+
+    // -- engine ---------------------------------------------------------------
+
+    fn poll_engine(&mut self, ctx: &egui::Context) {
+        // (re)start on enable
+        if self.engine_enabled && self.engine.is_none() {
+            match Engine::find_binary() {
+                None => {
+                    self.engine_status =
+                        "Stockfish not found (set PGNREADER_ENGINE or install it)".to_string();
+                    self.engine_enabled = false;
+                }
+                Some(binary) => match Engine::start(&binary) {
+                    Ok(e) => {
+                        self.engine_status = format!("connected: {}", binary);
+                        self.engine = Some(e);
+                    }
+                    Err(e) => {
+                        self.engine_status = format!("failed to start engine: {}", e);
+                        self.engine_enabled = false;
+                    }
+                },
+            }
+        }
+        // stop on disable
+        if !self.engine_enabled && self.engine.take().is_some() {
+            self.engine_status = "engine off".to_string();
+            self.engine_info = EngineInfo::default();
+        }
+
+        if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
+            let fen = board.fen();
+            if self.engine_info.fen != fen {
+                engine.analyze(&fen, self.engine_depth);
+            }
+            let snap = engine.snapshot();
+            if snap != self.engine_info {
+                self.engine_info = snap;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn engine_info_for_current(&self) -> Option<&EngineInfo> {
+        let board = self.board.as_ref()?;
+        if !self.engine_enabled {
+            return None;
+        }
+        if self.engine_info.fen == board.fen() && self.engine_info.depth > 0 {
+            Some(&self.engine_info)
+        } else {
+            None
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_engine(ctx);
+
+        // Global keyboard shortcuts (only when no text input has focus).
+        let mut want_open = false;
+        if ctx.memory(|m| m.focused().is_none()) {
+            ctx.input(|i| {
+                if let Some(board) = self.board.as_mut() {
+                    if i.key_pressed(egui::Key::ArrowLeft) {
+                        board.backward();
+                    }
+                    if i.key_pressed(egui::Key::ArrowRight) {
+                        board.forward();
+                    }
+                    if i.key_pressed(egui::Key::Home) {
+                        board.reset();
+                    }
+                    if i.key_pressed(egui::Key::End) {
+                        while !board.at_end() {
+                            board.forward();
+                        }
+                    }
+                    if i.key_pressed(egui::Key::Z) {
+                        board.undo();
+                    }
+                    if i.key_pressed(egui::Key::Y) {
+                        board.redo();
+                    }
+                    if i.key_pressed(egui::Key::F) {
+                        board.flip();
+                    }
+                }
+                if i.key_pressed(egui::Key::E) {
+                    self.engine_enabled = !self.engine_enabled;
+                }
+                if i.key_pressed(egui::Key::O) {
+                    want_open = true;
+                }
+                if i.key_pressed(egui::Key::OpenBracket) && self.game_index > 0 {
+                    let idx = self.game_index - 1;
+                    self.select_game(idx);
+                }
+                if i.key_pressed(egui::Key::CloseBracket)
+                    && self.game_index + 1 < self.games.len()
+                {
+                    let idx = self.game_index + 1;
+                    self.select_game(idx);
+                }
+            });
+        }
+
+        // Drag & drop a PGN file onto the window.
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .first()
+                .and_then(|f| f.path.clone())
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+        if let Some(path) = dropped {
+            self.load_path(&path);
+        }
+
+        if want_open {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("PGN", &["pgn", "txt"])
+                .pick_file()
+            {
+                self.load_path(&path.to_string_lossy());
+            }
+        }
+
+        self.top_bar(ctx);
+        self.status_bar(ctx);
+        self.side_panel(ctx);
+        self.central(ctx);
+    }
+}
+
+impl App {
+    // -- panels ---------------------------------------------------------------
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Open…")
+                    .on_hover_text("Open a PGN file (O)")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PGN", &["pgn", "txt"])
+                        .pick_file()
+                    {
+                        self.load_path(&path.to_string_lossy());
+                    }
+                }
+
+                ui.separator();
+
+                // navigation buttons: build the (maybe disabled) button once,
+                // then act on its response.
+                let (can_start, can_back, can_fwd, can_undo, can_redo) =
+                    match self.board.as_ref() {
+                        Some(b) => (!b.at_start(), !b.at_start(), !b.at_end(), !b.at_start(), !b.redo.is_empty()),
+                        None => (false, false, false, false, false),
+                    };
+                if ui
+                    .add_enabled(can_start, egui::Button::new("⏮"))
+                    .on_hover_text("Start position (Home)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        b.reset();
+                    }
+                }
+                if ui
+                    .add_enabled(can_back, egui::Button::new("◀"))
+                    .on_hover_text("Back (←)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        b.backward();
+                    }
+                }
+                if ui
+                    .add_enabled(can_fwd, egui::Button::new("▶"))
+                    .on_hover_text("Forward (→)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        b.forward();
+                    }
+                }
+                if ui
+                    .add_enabled(can_fwd, egui::Button::new("⏭"))
+                    .on_hover_text("End (End)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        while !b.at_end() {
+                            b.forward();
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("↩ Undo"))
+                    .on_hover_text("Undo (Z)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        b.undo();
+                    }
+                }
+                if ui
+                    .add_enabled(can_redo, egui::Button::new("↪ Redo"))
+                    .on_hover_text("Redo (Y)")
+                    .clicked()
+                {
+                    if let Some(b) = self.board.as_mut() {
+                        b.redo();
+                    }
+                }
+                if ui.button("⇋ Flip").on_hover_text("Flip board (F)").clicked() {
+                    if let Some(b) = self.board.as_mut() {
+                        b.flip();
+                    }
+                }
+
+                ui.separator();
+
+                // game navigation
+                let n = self.games.len();
+                if n > 1 {
+                    if ui
+                        .add_enabled(
+                            self.game_index > 0,
+                            egui::Button::new("◀ game"),
+                        )
+                        .on_hover_text("Previous game ( [ )")
+                        .clicked()
+                    {
+                        let idx = self.game_index - 1;
+                        self.select_game(idx);
+                    }
+                    ui.label(format!("{}/{}", self.game_index + 1, n));
+                    if ui
+                        .add_enabled(
+                            self.game_index + 1 < n,
+                            egui::Button::new("game ▶"),
+                        )
+                        .on_hover_text("Next game ( ] )")
+                        .clicked()
+                    {
+                        let idx = self.game_index + 1;
+                        self.select_game(idx);
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut self.engine_enabled, "Engine (E)");
+                });
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(b) = self.board.as_ref() {
+                    let pos = b.position();
+                    let outcome = if pos.is_checkmate() {
+                        " — checkmate"
+                    } else if pos.is_stalemate() {
+                        " — stalemate"
+                    } else if pos.is_check() {
+                        " — check"
+                    } else {
+                        ""
+                    };
+                    let turn = match b.turn() {
+                        Color::White => "White",
+                        Color::Black => "Black",
+                    };
+                    ui.label(RichText::new(format!("{} to move{}", turn, outcome)).strong());
+                    ui.separator();
+                    ui.add(egui::Label::new(RichText::new(b.fen()).monospace()).selectable(true));
+                } else if let Some(err) = &self.load_error {
+                    ui.colored_label(Color32::LIGHT_RED, err);
+                } else {
+                    ui.label(&self.status);
+                }
+            });
+        });
+    }
+
+    fn side_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("side")
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                self.game_info_panel(ui);
+                ui.separator();
+                self.moves_panel(ui);
+                ui.separator();
+                self.engine_panel(ui);
+                ui.separator();
+                self.pgn_panel(ui);
+            });
+    }
+
+    fn game_info_panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Game")
+            .default_open(true)
+            .show(ui, |ui| {
+                let Some(game) = self.games.get(self.game_index) else {
+                    ui.label("No game loaded.");
+                    return;
+                };
+                ui.heading(RichText::new(format!(
+                    "{} – {}",
+                    game.white(),
+                    game.black()
+                )));
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Result: {}", game.result_str())).strong())
+                        .selectable(true),
+                );
+                for key in ["Event", "Site", "Date", "Round", "ECO", "WhiteElo", "BlackElo"] {
+                    if let Some(v) = game.tag(key) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(key).weak());
+                            ui.add(egui::Label::new(v).selectable(true));
+                        });
+                    }
+                }
+            });
+    }
+
+    fn moves_panel(&mut self, ui: &mut egui::Ui) {
+        let mut goto: Option<usize> = None;
+        let mut comment_shown: Option<String> = None;
+
+        egui::CollapsingHeader::new("Moves")
+            .default_open(true)
+            .show(ui, |ui| {
+                let Some(board) = self.board.as_ref() else {
+                    ui.label("—");
+                    return;
+                };
+                let current = board.current_idx();
+                egui::ScrollArea::vertical()
+                    .id_salt("moves")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for row in board.move_table() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}.", row.number))
+                                        .monospace()
+                                        .weak(),
+                                );
+                                ui.scope(|ui| {
+                                    ui.set_width(72.0);
+                                    if let Some(cell) = &row.white {
+                                        if let Some(target) = move_button(ui, cell, current) {
+                                            goto = Some(target);
+                                        }
+                                    }
+                                });
+                                ui.scope(|ui| {
+                                    ui.set_width(72.0);
+                                    if let Some(cell) = &row.black {
+                                        if let Some(target) = move_button(ui, cell, current) {
+                                            goto = Some(target);
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                if let Some(c) = board.current().comment.as_deref() {
+                    comment_shown = Some(c.to_string());
+                }
+            });
+
+        if let Some(target) = goto {
+            if let Some(board) = self.board.as_mut() {
+                if let Some(pos) = board.path.iter().position(|&n| n == target) {
+                    board.goto(pos);
+                }
+            }
+        }
+        if let Some(c) = comment_shown {
+            ui.group(|ui| {
+                ui.label(RichText::new("💬").small());
+                ui.label(c);
+            });
+        }
+    }
+
+    fn engine_panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Engine")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.add(egui::Slider::new(&mut self.engine_depth, 1..=22).text("Depth"));
+                ui.label(RichText::new(&self.engine_status).small().weak());
+                if let Some(info) = self.engine_info_for_current() {
+                    if let Some(score) = info.score_text() {
+                        ui.label(RichText::new(format!("Eval: {}", score)).strong().size(18.0));
+                    }
+                    if let Some(bm) = &info.bestmove {
+                        ui.label(RichText::new(format!("Best: {}", bm)).monospace());
+                    }
+                    if !info.pv.is_empty() {
+                        let pv: Vec<&str> = info.pv.iter().take(10).map(|s| s.as_str()).collect();
+                        ui.label(RichText::new(format!("PV: {}", pv.join(" "))).small().weak());
+                    }
+                } else if self.engine_enabled {
+                    ui.label(RichText::new("searching…").small().weak());
+                }
+            });
+    }
+
+    fn pgn_panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("PGN")
+            .default_open(self.board.is_none())
+            .show(ui, |ui| {
+                ui.label(RichText::new("Paste PGN, or drop a .pgn file on the window.").small().weak());
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.pgn_text)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+                let text = self.pgn_text.clone();
+                if ui.button("Load pasted PGN").clicked() && !text.trim().is_empty() {
+                    self.load_text(&text);
+                }
+            });
+    }
+
+    // -- board ------------------------------------------------------------------
+
+    fn central(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let engine_info = self.engine_info_for_current().cloned();
+            let Some(board) = self.board.as_mut() else {
+                ui.centered_and_justified(|ui| {
+                    ui.heading("PGN Reader");
+                    ui.label("Open a PGN file (O), drop one here, or paste it in the PGN panel.");
+                });
+                return;
+            };
+            let avail = ui.available_size();
+            let board_size = (avail.y - 8.0).min(avail.x - 44.0).clamp(220.0, 1200.0);
+
+            ui.horizontal(|ui| {
+                // eval bar
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(24.0, board_size),
+                    egui::Sense::hover(),
+                );
+                draw_eval_bar(ui.painter(), bar_rect, engine_info.as_ref());
+
+                ui.separator();
+
+                // board
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::click());
+                let clicked =
+                    handle_board_painting(ui, board, engine_info.as_ref(), rect, &response, self.uses_chess_font);
+                if let Some(square) = clicked {
+                    // second click on own piece re-selects; otherwise try move
+                    if board.selected == Some(square) {
+                        board.selected = None;
+                    } else if board.selected.is_some() {
+                        let _ = board.play(square);
+                    } else if piece_is_mine(board, square) {
+                        board.selected = Some(square);
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// True if `square` holds a piece of the side to move.
+fn piece_is_mine(board: &BoardState, square: Square) -> bool {
+    board
+        .position()
+        .board()
+        .piece_at(square)
+        .map(|p| p.color == board.turn())
+        .unwrap_or(false)
+}
+
+/// Paint the board, handle the click, return the clicked square (if any).
+fn handle_board_painting(
+    ui: &mut egui::Ui,
+    board: &BoardState,
+    engine: Option<&EngineInfo>,
+    rect: egui::Rect,
+    response: &egui::Response,
+    uses_chess_font: bool,
+) -> Option<Square> {
+    let cell = rect.width() / 8.0;
+    let painter = ui.painter();
+
+    let square_at = |file: u32, rank: u32| -> egui::Rect {
+        let (col, row) = if board.flipped {
+            (7 - file, rank)
+        } else {
+            (file, 7 - rank)
+        };
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(col as f32 * cell, row as f32 * cell),
+            egui::vec2(cell, cell),
+        )
+    };
+    let center_of = |sq: Square| -> egui::Pos2 {
+        let (file, rank) = (sq.file().to_u32(), sq.rank().to_u32());
+        square_at(file, rank).center()
+    };
+
+    // last move highlight
+    let last_move = board.current().uci.as_deref().and_then(parse_uci_squares);
+
+    // king in check?
+    let check_square = if board.position().is_check() {
+        let turn = board.turn();
+        (0..8u32)
+            .flat_map(|r| (0..8).map(move |f| Square::new(f + r * 8)))
+            .find(|&sq| {
+                board.position().board().piece_at(sq)
+                    == Some(shakmaty::Piece {
+                        color: turn,
+                        role: Role::King,
+                    })
+            })
+    } else {
+        None
+    };
+
+    let selected = board.selected;
+    let targets: Vec<Square> = selected.map(|s| board.legal_targets(s)).unwrap_or_default();
+
+    // squares
+    for file in 0..8 {
+        for rank in 0..8 {
+            let r = square_at(file, rank);
+            let base = if (file + rank) % 2 == 0 { DARK } else { LIGHT };
+            painter.rect_filled(r, 0.0, base);
+
+            let sq = Square::new(file + rank * 8);
+            if last_move.map(|(f, t)| f == sq || t == sq).unwrap_or(false) {
+                painter.rect_filled(r, 0.0, HIGHLIGHT_MOVE);
+            }
+            if selected == Some(sq) {
+                painter.rect_filled(r, 0.0, HIGHLIGHT_SELECT);
+            }
+            if check_square == Some(sq) {
+                painter.rect_filled(r, 0.0, HIGHLIGHT_CHECK);
+            }
+
+            // coordinates on the edges
+            let label_color = if (file + rank) % 2 == 0 { LIGHT } else { DARK };
+            if (board.flipped && file == 0) || (!board.flipped && file == 7) {
+                // rank labels on the left/right edge
+                painter.text(
+                    r.min + egui::vec2(2.0, 1.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{}", rank + 1),
+                    egui::FontId::proportional(cell * 0.22),
+                    label_color,
+                );
+            }
+            if (board.flipped && rank == 7) || (!board.flipped && rank == 0) {
+                painter.text(
+                    r.min + egui::vec2(cell - 2.0, r.height() - cell * 0.26),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{}", (b'a' + file as u8) as char),
+                    egui::FontId::proportional(cell * 0.22),
+                    label_color,
+                );
+            }
+        }
+    }
+
+    // pieces
+    for file in 0..8 {
+        for rank in 0..8 {
+            let sq = Square::new(file + rank * 8);
+            if let Some(piece) = board.position().board().piece_at(sq) {
+                let idx = usize::from(piece.role) - 1;
+                let (glyph, font_id) = if uses_chess_font {
+                    (
+                        GLYPHS[idx].to_string(),
+                        egui::FontId::new(
+                            cell * 0.74,
+                            egui::FontFamily::Name(PIECE_FONT.into()),
+                        ),
+                    )
+                } else {
+                    (
+                        LETTERS[idx].to_string(),
+                        egui::FontId::proportional(cell * 0.55),
+                    )
+                };
+                let color = match piece.color {
+                    Color::White => WHITE_PIECE,
+                    Color::Black => BLACK_PIECE,
+                };
+                painter.text(
+                    square_at(file, rank).center(),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    font_id,
+                    color,
+                );
+            }
+        }
+    }
+
+    // legal move dots
+    for &t in &targets {
+        let c = center_of(t);
+        if board.position().board().piece_at(t).is_some() {
+            // capture ring
+            painter.circle(
+                c,
+                cell * 0.44,
+                Color32::TRANSPARENT,
+                Stroke::new(cell * 0.09, DOT),
+            );
+        } else {
+            painter.circle(c, cell * 0.14, DOT, Stroke::NONE);
+        }
+    }
+
+    // engine best-move arrow
+    if let Some(info) = engine {
+        if let Some(bm) = info.bestmove.as_deref().and_then(parse_uci_squares) {
+            let from = center_of(bm.0);
+            let to = center_of(bm.1);
+            let vec = to - from;
+            painter.arrow(from, vec, Stroke::new(cell * 0.16, ARROW));
+        }
+    }
+
+    // click handling
+    let mut clicked = None;
+    if response.clicked() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let col = ((pointer.x - rect.min.x) / cell).floor();
+            let row = ((pointer.y - rect.min.y) / cell).floor();
+            if col >= 0.0 && col < 8.0 && row >= 0.0 && row < 8.0 {
+                let (file, rank) = if board.flipped {
+                    (7 - col as u32, row as u32)
+                } else {
+                    (col as u32, 7 - row as u32)
+                };
+                clicked = Some(Square::new(file + rank * 8));
+            }
+        }
+    }
+    clicked
+}
+
+fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&EngineInfo>) {
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(40, 40, 40));
+    if let Some(frac) = info.and_then(|i| i.white_fraction()) {
+        let h = rect.height() * frac.clamp(0.02, 0.98);
+        let white_part = egui::Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.max.y - h),
+            egui::vec2(rect.width(), h),
+        );
+        painter.rect_filled(white_part, 4.0, Color32::from_rgb(235, 235, 235));
+    }
+    painter.rect(
+        rect,
+        4.0,
+        Color32::TRANSPARENT,
+        Stroke::new(1.0_f32, Color32::from_gray(90)),
+    );
+}
+
+fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Option<usize> {
+    let active = cell.node == current_node;
+    let mut text = RichText::new(&cell.san).monospace();
+    if active {
+        text = text.strong();
+    }
+    let resp = ui.selectable_label(active, text);
+    let resp = match &cell.comment {
+        Some(comment) => resp.on_hover_text(comment.as_str()),
+        None => resp,
+    };
+    if resp.clicked() {
+        Some(cell.node)
+    } else {
+        None
+    }
+}
+
+/// Parse a UCI move like "e2e4" or "e7e8q" into (from, to) squares.
+fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
+    let b = uci.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    let f1 = (b[0] >= b'a' && b[0] <= b'h').then(|| (b[0] - b'a') as u32)?;
+    let r1 = (b[1] >= b'1' && b[1] <= b'8').then(|| (b[1] - b'1') as u32)?;
+    let f2 = (b[2] >= b'a' && b[2] <= b'h').then(|| (b[2] - b'a') as u32)?;
+    let r2 = (b[3] >= b'1' && b[3] <= b'8').then(|| (b[3] - b'1') as u32)?;
+    Some((Square::new(f1 + r1 * 8), Square::new(f2 + r2 * 8)))
+}
