@@ -148,6 +148,15 @@ pub struct App {
     /// Rect of the "vars" expand/collapse toggle (headless click tests);
     /// None when no sideline row is rendered.
     sideline_toggle_rect: Option<egui::Rect>,
+    /// Current vertical scroll offset of the move list (headless-test metric:
+    /// proves the auto-follow scroll eases over frames instead of jumping).
+    moves_scroll_offset: f32,
+    /// Node of the move/sideline row under the pointer this frame (hover
+    /// metric for headless tests).
+    moves_hovered_node: Option<usize>,
+    /// Rect of each move cell (node, rect) in render order — lets headless
+    /// tests hover a known move.
+    moves_cell_rects: Vec<(usize, egui::Rect)>,
     /// Laid-out content height of the move-list scroll area, in points,
     /// recorded each frame. Far exceeds the viewport when a long game is
     /// loaded, which is how the deep-row layout check proves every row is
@@ -234,6 +243,9 @@ impl App {
             sideline_rects: Vec::new(),
             sidelines_expanded: saved.sidelines_expanded,
             sideline_toggle_rect: None,
+            moves_scroll_offset: 0.0,
+            moves_hovered_node: None,
+            moves_cell_rects: Vec::new(),
             moves_content_h: 0.0,
             show_game_list: saved.show_game_list,
             game_filter: String::new(),
@@ -870,6 +882,9 @@ impl App {
         let mut comment_shown: Option<String> = None;
         let mut content_h = 0.0_f32; // laid-out move-list content height (metric)
         let mut side_rects: Vec<egui::Rect> = Vec::new();
+        let mut scroll_offset = 0.0_f32; // move-list scroll offset (metric)
+        let mut hovered_node: Option<usize> = None; // hovered move/sideline (metric)
+        let mut cell_rects: Vec<(usize, egui::Rect)> = Vec::new(); // move cell rects (metric)
 
         // Variation browser: snapshot the alternatives around the current
         // position (siblings of the current move when the cursor sits inside
@@ -1022,17 +1037,19 @@ impl App {
                     self.sideline_toggle_rect = None;
                 }
 
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("moves")
                     .max_height(MOVE_LIST_MAX_HEIGHT)
                     .show(ui, |ui| {
                         let mut current_resp: Option<egui::Response> = None;
                         let mut side_cursor = 0;
                         for row in board.move_table() {
+                            let mut number_resp: Option<egui::Response> = None;
+                            let mut cell_resps: Vec<(usize, egui::Response)> = Vec::new();
                             ui.horizontal(|ui| {
-                                ui.label(
+                                number_resp = Some(ui.label(
                                     RichText::new(format!("{}.", row.number)).monospace().weak(),
-                                );
+                                ));
                                 ui.scope(|ui| {
                                     ui.set_width(72.0);
                                     if let Some(cell) = &row.white {
@@ -1041,8 +1058,9 @@ impl App {
                                             goto = Some(cell.node);
                                         }
                                         if cell.node == current {
-                                            current_resp = Some(resp);
+                                            current_resp = Some(resp.clone());
                                         }
+                                        cell_resps.push((cell.node, resp));
                                     }
                                 });
                                 ui.scope(|ui| {
@@ -1053,18 +1071,44 @@ impl App {
                                             goto = Some(cell.node);
                                         }
                                         if cell.node == current {
-                                            current_resp = Some(resp);
+                                            current_resp = Some(resp.clone());
                                         }
+                                        cell_resps.push((cell.node, resp));
                                     }
                                 });
                             });
+                            // Record the cell rects (headless hover tests) and
+                            // add a hover affordance: a subtle full-row tint
+                            // plus the hovered node metric.
+                            for (node, r) in &cell_resps {
+                                cell_rects.push((*node, r.rect));
+                            }
+                            if let Some((node, _)) = cell_resps.iter().find(|(_, r)| r.hovered()) {
+                                hovered_node = Some(*node);
+                                if let Some(nr) = number_resp {
+                                    let band = egui::Rect::from_x_y_ranges(
+                                        ui.min_rect().x_range(),
+                                        nr.rect.y_range(),
+                                    );
+                                    let tint = if ui.visuals().dark_mode {
+                                        Color32::from_rgba_premultiplied(255, 255, 255, 22)
+                                    } else {
+                                        Color32::from_rgba_premultiplied(0, 0, 0, 18)
+                                    };
+                                    ui.painter().rect_filled(band, 4.0, tint);
+                                }
+                            }
                             // Inline sideline rows belonging after this row.
                             while side_cursor < sidelines.len()
                                 && sidelines[side_cursor].after <= row.number
                             {
-                                let (choice, rect) = sideline_row_ui(ui, &sidelines[side_cursor]);
+                                let (choice, rect, hovered) =
+                                    sideline_row_ui(ui, &sidelines[side_cursor]);
                                 if choice.is_some() {
                                     side_choice = choice;
+                                }
+                                if hovered.is_some() {
+                                    hovered_node = hovered;
                                 }
                                 side_rects.push(rect);
                                 side_cursor += 1;
@@ -1074,23 +1118,29 @@ impl App {
                         // the root, or a branch whose row is row 1) render
                         // after the last row.
                         while side_cursor < sidelines.len() {
-                            let (choice, rect) = sideline_row_ui(ui, &sidelines[side_cursor]);
+                            let (choice, rect, hovered) =
+                                sideline_row_ui(ui, &sidelines[side_cursor]);
                             if choice.is_some() {
                                 side_choice = choice;
+                            }
+                            if hovered.is_some() {
+                                hovered_node = hovered;
                             }
                             side_rects.push(rect);
                             side_cursor += 1;
                         }
                         // Scroll the current move into view. Must happen inside
                         // the scroll area's content pass (minimal alignment so
-                        // stepping doesn't yank the list around).
+                        // stepping doesn't yank the list around). egui eases
+                        // this over frames (see `move_scroll_animation`).
                         if follow {
                             if let Some(resp) = &current_resp {
-                                resp.scroll_to_me(None);
+                                resp.scroll_to_me_animation(None, move_scroll_animation());
                             }
                         }
                         content_h = ui.min_rect().height();
                     });
+                scroll_offset = scroll_out.state.offset.y;
 
                 if let Some(c) = board.current().comment.as_deref() {
                     comment_shown = Some(c.to_string());
@@ -1100,6 +1150,9 @@ impl App {
         self.moves_content_h = content_h;
         self.last_moves_current = self.board.as_ref().map(|b| b.current_idx());
         self.sideline_rects = side_rects;
+        self.moves_scroll_offset = scroll_offset;
+        self.moves_hovered_node = hovered_node;
+        self.moves_cell_rects = cell_rects;
 
         if let Some(child) = var_choice {
             if let Some(board) = self.board.as_mut() {
@@ -1976,15 +2029,16 @@ struct SidelineRow {
     comment: Option<String>,
 }
 
-/// Render one inline sideline row; returns the reroute choice (branch, chain
-/// prefix up to and including this row) when clicked, plus the label's rect
-/// (recorded for headless click tests).
-fn sideline_row_ui(
-    ui: &mut egui::Ui,
-    s: &SidelineRow,
-) -> (Option<(usize, Vec<usize>)>, egui::Rect) {
+/// Result of rendering one inline sideline row: the reroute choice (branch,
+/// chain prefix up to and including this row) when clicked, the label's rect
+/// (recorded for headless click tests), and the hovered node (hover metric).
+type SidelineRowOutcome = (Option<(usize, Vec<usize>)>, egui::Rect, Option<usize>);
+
+/// Render one inline sideline row.
+fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
     let mut choice = None;
     let mut label_rect = egui::Rect::NOTHING;
+    let mut hovered = None;
     let root = s.depth == 0;
     ui.horizontal(|ui| {
         if !root {
@@ -2017,13 +2071,24 @@ fn sideline_row_ui(
                     if r.clicked() {
                         choice = Some((s.branch, s.ancestors.clone()));
                     }
+                    if r.hovered() {
+                        hovered = s.ancestors.last().copied();
+                    }
                 } else {
                     ui.label(" ");
                 }
             });
         }
     });
-    (choice, label_rect)
+    (choice, label_rect, hovered)
+}
+
+/// Scroll animation for the move-list auto-follow. egui already eases
+/// `scroll_to_me` (ease-in-out, repainting until arrival); these values are
+/// a touch gentler than the built-in defaults (1000 pts/s, 0.1–0.3 s) so
+/// stepping through a long game glides instead of snapping. Tunable here.
+fn move_scroll_animation() -> egui::style::ScrollAnimation {
+    egui::style::ScrollAnimation::new(850.0, egui::Rangef::new(0.12, 0.35))
 }
 
 /// Snapshot of the alternatives around the current position for the combo.
@@ -2094,6 +2159,47 @@ mod tests {
             // value and keep the test build warning-free.
             let _ = ctx.run(input, |ctx| app.update_with(ctx));
         }
+    }
+
+    /// Run `frames` frames with an advancing clock (`dt` seconds per frame),
+    /// returning the move-list scroll offset after each. egui's scroll
+    /// animation is driven by `InputState::time`, so headless tests must
+    /// advance it for the easing to progress.
+    fn run_frames_tracking_scroll(
+        ctx: &egui::Context,
+        app: &mut App,
+        w: f32,
+        h: f32,
+        frames: usize,
+        dt: f64,
+    ) -> Vec<f32> {
+        let mut offsets = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(w, h),
+                )),
+                time: Some(i as f64 * dt),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update_with(ctx));
+            offsets.push(app.moves_scroll_offset);
+        }
+        offsets
+    }
+
+    /// Simulate the pointer hovering `pos` for one frame (no button).
+    fn hover_at(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update_with(ctx));
     }
 
     /// Regression test for the games-panel width clamp: after the window is
@@ -2790,6 +2896,83 @@ mod tests {
             app,
             vec![egui::Event::PointerMoved(to), press(to, false)],
         );
+    }
+
+    /// Move-list auto-follow scroll eases: on load the cursor sits at the
+    /// last move of a long (scrollable) game, so the list animates from the
+    /// top down to it over several frames rather than jumping. Guards the
+    /// easing against regressions to an instant snap.
+    #[test]
+    fn move_list_scroll_eases() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-ease-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(&worst_case_pgn()); // 32 rows: taller than the 280px cap
+                                          // `from_game` parks the cursor on the last move and the follow trigger
+                                          // is armed (last_moves_current = None), so the first tracked frame
+                                          // asks the list to scroll down to it; with the clock advancing, the
+                                          // offset eases from the top toward that move instead of jumping.
+        let offsets = run_frames_tracking_scroll(&ctx, &mut app, 1100.0, 720.0, 30, 0.05);
+
+        let final_off = offsets[offsets.len() - 1];
+        eprintln!("scroll easing offsets: {:?}", offsets);
+        assert!(
+            final_off > 1.0,
+            "auto-follow should scroll down to the last move, offset stayed {:?}",
+            offsets
+        );
+        // Animated, not a jump: the offset passes through several distinct
+        // intermediate values on the way down.
+        let distinct: std::collections::HashSet<i64> =
+            offsets.iter().map(|o| (o * 4.0) as i64).collect();
+        assert!(
+            distinct.len() >= 3,
+            "scroll should ease over multiple frames, got {:?}",
+            offsets
+        );
+        // Converged: the animation has settled by the end.
+        let last = offsets[offsets.len() - 1];
+        let prev = offsets[offsets.len() - 2];
+        assert!(
+            (last - prev).abs() < 1.0,
+            "scroll should converge, last frames {:?}",
+            &offsets[offsets.len() - 4..]
+        );
+    }
+
+    /// Hovering a move row records the hovered node (the move list highlights
+    /// it); the metric drives the hover affordance and is asserted here via a
+    /// simulated pointer move over a recorded cell rect.
+    #[test]
+    fn move_list_hover_detected() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-hover-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        let cells = app.moves_cell_rects.clone();
+        assert!(!cells.is_empty(), "move cells recorded");
+        // Hover the first move cell's center.
+        let (node, rect) = cells[0];
+        hover_at(&ctx, &mut app, rect.center());
+        assert_eq!(
+            app.moves_hovered_node,
+            Some(node),
+            "hovering a move cell records its node"
+        );
+
+        // Moving the pointer away clears the hover.
+        hover_at(&ctx, &mut app, egui::pos2(5.0, 5.0));
+        assert_eq!(app.moves_hovered_node, None, "hover clears when away");
     }
 
     /// Drag & drop: dragging a piece to a legal square plays the move
