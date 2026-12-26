@@ -159,6 +159,12 @@ pub struct App {
     engine: Option<Engine>,
     engine_enabled: bool,
     engine_depth: u32,
+    /// MultiPV: number of candidate lines the engine reports (1 = classic).
+    engine_multipv: u32,
+    /// Last (fen, multipv) sent to the engine; a change re-triggers analysis
+    /// (the depth slider keeps the old behavior: it applies to the next
+    /// position, since restarting the search mid-drag would thrash).
+    engine_request: Option<(String, u32)>,
     engine_info: EngineInfo,
     engine_status: String,
 
@@ -204,6 +210,8 @@ impl App {
             engine: None,
             engine_enabled: false,
             engine_depth: 12,
+            engine_multipv: 1,
+            engine_request: None,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
             pgn_text: String::new(),
@@ -293,12 +301,16 @@ impl App {
         if !self.engine_enabled && self.engine.take().is_some() {
             self.engine_status = "engine off".to_string();
             self.engine_info = EngineInfo::default();
+            self.engine_request = None;
         }
 
         if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
             let fen = board.fen();
-            if self.engine_info.fen != fen {
-                engine.analyze(&fen, self.engine_depth);
+            // Re-analyze when the position or the MultiPV count changes.
+            let key = (fen.clone(), self.engine_multipv);
+            if self.engine_request.as_ref() != Some(&key) {
+                engine.analyze(&fen, self.engine_depth, self.engine_multipv);
+                self.engine_request = Some(key);
             }
             let snap = engine.snapshot();
             if snap != self.engine_info {
@@ -1046,7 +1058,16 @@ impl App {
         egui::CollapsingHeader::new("Engine")
             .default_open(true)
             .show(ui, |ui| {
-                ui.add(egui::Slider::new(&mut self.engine_depth, 1..=22).text("Depth"));
+                // Depth and MultiPV share one row: a second slider row would
+                // eat into the side panel's tight headroom budget (the
+                // collapsed-fit layout guards).
+                ui.horizontal(|ui| {
+                    ui.add(egui::Slider::new(&mut self.engine_depth, 1..=22).text("Depth"));
+                    ui.add(egui::Slider::new(&mut self.engine_multipv, 1..=5).text("Lines"))
+                        .on_hover_text(
+                            "MultiPV: candidate lines to show (applies on the next analysis)",
+                        );
+                });
                 ui.label(RichText::new(&self.engine_status).small().weak());
                 if let Some(info) = self.engine_info_for_current() {
                     if let Some(score) = info.score_text() {
@@ -1056,16 +1077,30 @@ impl App {
                                 .size(18.0),
                         );
                     }
-                    if let Some(bm) = &info.bestmove {
-                        ui.label(RichText::new(format!("Best: {}", bm)).monospace());
-                    }
-                    if !info.pv.is_empty() {
-                        let pv: Vec<&str> = info.pv.iter().take(10).map(|s| s.as_str()).collect();
-                        ui.label(
-                            RichText::new(format!("PV: {}", pv.join(" ")))
-                                .small()
-                                .weak(),
-                        );
+                    if info.lines.len() > 1 {
+                        // MultiPV: one compact row per candidate line.
+                        for (i, l) in info.lines.iter().enumerate() {
+                            let score = l.score_text().unwrap_or_else(|| "…".to_string());
+                            let bm = l.bestmove.as_deref().unwrap_or("?");
+                            ui.label(
+                                RichText::new(format!("{}. {:>6}  {}", i + 1, score, bm))
+                                    .monospace()
+                                    .small(),
+                            );
+                        }
+                    } else {
+                        if let Some(bm) = &info.bestmove {
+                            ui.label(RichText::new(format!("Best: {}", bm)).monospace());
+                        }
+                        if !info.pv.is_empty() {
+                            let pv: Vec<&str> =
+                                info.pv.iter().take(10).map(|s| s.as_str()).collect();
+                            ui.label(
+                                RichText::new(format!("PV: {}", pv.join(" ")))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     }
                 } else if self.engine_enabled {
                     ui.label(RichText::new("searching…").small().weak());

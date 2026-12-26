@@ -81,7 +81,7 @@ fn selftest() -> eframe::Result<()> {
             println!("engine: using {}", binary);
             let e = engine::Engine::start(&binary).expect("start engine");
             let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-            e.analyze(fen, 12);
+            e.analyze(fen, 12, 1);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             loop {
                 let snap = e.snapshot();

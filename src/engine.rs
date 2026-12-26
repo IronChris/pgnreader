@@ -11,6 +11,38 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// One candidate line of a MultiPV analysis. The top-level [`EngineInfo`]
+/// fields mirror line 1; `lines` holds every line the engine reported
+/// (empty until the first MultiPV search).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MultiPvLine {
+    /// Centipawns, White's perspective.
+    pub score_cp: Option<i32>,
+    /// Mate in N (positive = White mates, negative = Black mates).
+    pub score_mate: Option<i32>,
+    /// This line's best move (its PV's first move), UCI form.
+    pub bestmove: Option<String>,
+    pub pv: Vec<String>,
+}
+
+impl MultiPvLine {
+    /// Human-readable score, e.g. "+1.24", "M5".
+    pub fn score_text(&self) -> Option<String> {
+        score_text(self.score_cp, self.score_mate)
+    }
+}
+
+fn score_text(score_cp: Option<i32>, score_mate: Option<i32>) -> Option<String> {
+    if let Some(m) = score_mate {
+        return Some(if m > 0 {
+            format!("M{}", m)
+        } else {
+            format!("-M{}", -m)
+        });
+    }
+    score_cp.map(|cp| format!("{:+.2}", cp as f32 / 100.0))
+}
+
 /// Latest evaluation for the position we last analyzed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineInfo {
@@ -24,19 +56,15 @@ pub struct EngineInfo {
     /// Best move in UCI form, e.g. "e2e4".
     pub bestmove: Option<String>,
     pub pv: Vec<String>,
+    /// All MultiPV lines reported for this position (line 1 first). With
+    /// MultiPV off this holds a single line mirroring the top-level fields.
+    pub lines: Vec<MultiPvLine>,
 }
 
 impl EngineInfo {
     /// Human-readable score, e.g. "+1.24", "-0.40", "M5", "-M3".
     pub fn score_text(&self) -> Option<String> {
-        if let Some(m) = self.score_mate {
-            return Some(if m > 0 {
-                format!("M{}", m)
-            } else {
-                format!("-M{}", -m)
-            });
-        }
-        self.score_cp.map(|cp| format!("{:+.2}", cp as f32 / 100.0))
+        score_text(self.score_cp, self.score_mate)
     }
 
     /// White's winning chance in 0..=1 for the eval bar (logistic in cp).
@@ -50,7 +78,7 @@ impl EngineInfo {
 }
 
 enum Msg {
-    Analyze(String, u32),
+    Analyze(String, u32, u32),
     Stop,
     Quit,
 }
@@ -136,7 +164,7 @@ impl Engine {
             let _ = writeln!(stdin, "uci");
             let mut stdin = stdin;
             let mut ready = false;
-            let mut pending: Option<(String, u32)> = None;
+            let mut pending: Option<(String, u32, u32)> = None;
             let mut searching = false;
             let mut died = false;
 
@@ -155,7 +183,14 @@ impl Engine {
                                 }
                             } else if line == "readyok" {
                                 ready = true;
-                                if let Some((fen, depth)) = pending.take() {
+                                if let Some((fen, depth, multipv)) = pending.take() {
+                                    if multipv > 1 {
+                                        let _ = writeln!(
+                                            stdin,
+                                            "setoption name MultiPV value {}",
+                                            multipv
+                                        );
+                                    }
                                     let _ = writeln!(stdin, "position fen {}", fen);
                                     let _ = writeln!(stdin, "go depth {}", depth);
                                     searching = true;
@@ -188,11 +223,11 @@ impl Engine {
                 // 2. handle one queued command (with a small timeout so we
                 //    keep draining engine output even when idle)
                 match cmd_rx.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Msg::Analyze(fen, depth)) => {
+                    Ok(Msg::Analyze(fen, depth, multipv)) => {
                         // Flush any running search, then queue the new one.
                         let _ = writeln!(stdin, "stop");
                         let _ = writeln!(stdin, "isready");
-                        pending = Some((fen, depth));
+                        pending = Some((fen, depth, multipv));
                     }
                     Ok(Msg::Stop) => {
                         let _ = writeln!(stdin, "stop");
@@ -219,10 +254,11 @@ impl Engine {
         })
     }
 
-    /// Ask the engine to analyze `fen` at the given depth.
-    pub fn analyze(&self, fen: &str, depth: u32) {
+    /// Ask the engine to analyze `fen` at the given depth, reporting up to
+    /// `multipv` candidate lines (1 = classic single-line analysis).
+    pub fn analyze(&self, fen: &str, depth: u32, multipv: u32) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Msg::Analyze(fen.to_string(), depth));
+            let _ = tx.send(Msg::Analyze(fen.to_string(), depth, multipv.max(1)));
         }
     }
 
@@ -249,6 +285,9 @@ impl Drop for Engine {
 
 /// Parse a UCI `info` line into the shared info struct. Scores are converted
 /// to White's perspective using the side to move from the FEN we sent.
+/// MultiPV searches report one line per candidate (`multipv K`); each line
+/// updates its own [`MultiPvLine`], and line 1 also mirrors into the
+/// top-level fields (the eval bar and best-move arrow use those).
 fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
     let mut info = info.lock().unwrap();
 
@@ -258,19 +297,50 @@ fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
 
     let white_to_move = info.fen.split(' ').nth(1).map(|t| t == "w").unwrap_or(true);
 
+    let mut score_cp = None;
+    let mut score_mate = None;
     if let Some(v) = signed_after(line, " score cp ") {
-        info.score_cp = Some(if white_to_move { v } else { -v });
-        info.score_mate = None;
+        score_cp = Some(if white_to_move { v } else { -v });
     } else if let Some(v) = signed_after(line, " score mate ") {
-        info.score_mate = Some(if white_to_move { v } else { -v });
-        info.score_cp = None;
+        score_mate = Some(if white_to_move { v } else { -v });
     }
 
+    let mut pv: Option<Vec<String>> = None;
     if let Some(pv_pos) = line.find(" pv ") {
-        info.pv = line[pv_pos + 4..]
-            .split_whitespace()
-            .map(String::from)
-            .collect();
+        pv = Some(
+            line[pv_pos + 4..]
+                .split_whitespace()
+                .map(String::from)
+                .collect(),
+        );
+    }
+
+    // MultiPV line index (engines omit the keyword for the single line).
+    let k = int_after(line, " multipv ").unwrap_or(1).max(1) as usize;
+    while info.lines.len() < k {
+        info.lines.push(MultiPvLine::default());
+    }
+    {
+        let l = &mut info.lines[k - 1];
+        if score_cp.is_some() || score_mate.is_some() {
+            l.score_cp = score_cp;
+            l.score_mate = score_mate;
+        }
+        if let Some(p) = &pv {
+            l.bestmove = p.first().cloned();
+            l.pv = p.clone();
+        }
+    }
+
+    // Line 1 mirrors into the top-level fields (classic single-line layout).
+    if k == 1 {
+        if score_cp.is_some() || score_mate.is_some() {
+            info.score_cp = score_cp;
+            info.score_mate = score_mate;
+        }
+        if let Some(p) = pv {
+            info.pv = p;
+        }
     }
 }
 
@@ -315,6 +385,65 @@ mod tests {
         assert_eq!(mate.white_fraction().unwrap(), 1.0);
     }
 
+    /// MultiPV `info`-line parsing: each `multipv K` line updates its own
+    /// entry, line 1 mirrors into the top-level fields, scores stay in
+    /// White's perspective, and each line's best move comes from its PV.
+    #[test]
+    fn parses_multipv_info_lines() {
+        let white_to_move = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let info = Mutex::new(EngineInfo {
+            fen: white_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line(
+            "info depth 10 seldepth 12 multipv 1 score cp 30 nodes 1 pv e2e4 e7e5",
+            &info,
+        );
+        parse_info_line(
+            "info depth 10 seldepth 11 multipv 2 score cp -40 nodes 2 pv d2d4 d7d5",
+            &info,
+        );
+        parse_info_line(
+            "info depth 10 seldepth 13 multipv 3 score mate 2 nodes 3 pv g1f3 e7e5",
+            &info,
+        );
+        {
+            let snap = info.lock().unwrap();
+            assert_eq!(snap.lines.len(), 3);
+            assert_eq!(snap.lines[0].score_cp, Some(30));
+            assert_eq!(snap.lines[1].score_cp, Some(-40));
+            assert_eq!(snap.lines[2].score_mate, Some(2));
+            assert_eq!(snap.lines[1].bestmove.as_deref(), Some("d2d4"));
+            assert_eq!(snap.lines[2].score_text().unwrap(), "M2");
+            // line 1 mirrors into the top-level fields
+            assert_eq!(snap.score_cp, Some(30));
+            assert_eq!(snap.pv.first().map(String::as_str), Some("e2e4"));
+            assert_eq!(snap.depth, 10);
+        }
+
+        // Black to move: engine scores flip to White's perspective.
+        let black_to_move = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        let info = Mutex::new(EngineInfo {
+            fen: black_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line("info depth 8 multipv 1 score cp 25 pv e7e5", &info);
+        let snap = info.lock().unwrap();
+        assert_eq!(snap.score_cp, Some(-25), "black-to-move cp must flip");
+        assert_eq!(snap.lines[0].score_cp, Some(-25));
+
+        // A single-line search (no `multipv` keyword) still fills `lines`
+        // with the mirroring entry.
+        let info = Mutex::new(EngineInfo {
+            fen: white_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line("info depth 5 score cp 12 pv e2e4", &info);
+        let snap = info.lock().unwrap();
+        assert_eq!(snap.lines.len(), 1);
+        assert_eq!(snap.lines[0].bestmove.as_deref(), Some("e2e4"));
+    }
+
     /// Integration test: requires a Stockfish binary; skipped otherwise.
     #[test]
     fn engine_returns_bestmove_and_eval() {
@@ -324,7 +453,7 @@ mod tests {
         };
         let engine = Engine::start(&binary).expect("start engine");
         let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        engine.analyze(startfen, 10);
+        engine.analyze(startfen, 10, 1);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -334,6 +463,63 @@ mod tests {
                 assert!(snap.score_cp.is_some() || snap.score_mate.is_some());
                 // opening book-free best move at depth 10 is one of the 20
                 assert!(snap.bestmove.as_deref().unwrap().len() >= 4);
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "engine timed out: {:?}",
+                snap
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Integration test (skip-if-no-binary): MultiPV searches report all
+    /// candidate lines — each with a score, a PV, and its own best move —
+    /// while the top-level fields keep mirroring line 1.
+    #[test]
+    fn engine_multipv_returns_all_lines() {
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish binary found");
+            return;
+        };
+        let engine = Engine::start(&binary).expect("start engine");
+        let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        engine.analyze(startfen, 10, 3);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = engine.snapshot();
+            if snap.bestmove.is_some() && snap.depth >= 6 {
+                assert_eq!(snap.fen, startfen);
+                assert!(
+                    snap.lines.len() >= 2,
+                    "expected multiple MultiPV lines, got {}",
+                    snap.lines.len()
+                );
+                for (i, l) in snap.lines.iter().enumerate() {
+                    assert!(
+                        l.score_cp.is_some() || l.score_mate.is_some(),
+                        "line {} missing score",
+                        i + 1
+                    );
+                    assert!(!l.pv.is_empty(), "line {} missing PV", i + 1);
+                    assert!(l.bestmove.is_some(), "line {} missing best move", i + 1);
+                }
+                // Stockfish's top lines from the start position at depth 6+
+                // are all distinct opening moves.
+                let firsts: Vec<&str> = snap
+                    .lines
+                    .iter()
+                    .filter_map(|l| l.bestmove.as_deref())
+                    .collect();
+                assert!(
+                    firsts.windows(2).all(|w| w[0] != w[1]),
+                    "MultiPV lines should differ: {:?}",
+                    firsts
+                );
+                // Top level still mirrors line 1.
+                assert_eq!(snap.bestmove.as_deref(), snap.lines[0].bestmove.as_deref());
                 return;
             }
             assert!(
