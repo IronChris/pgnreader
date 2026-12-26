@@ -1208,7 +1208,10 @@ mod tests {
                 egui::pos2(0.0, 0.0),
                 egui::vec2(w, h),
             ));
-            ctx.run(input, |ctx| app.update_with(ctx));
+            // The returned FullOutput (textures / render pass) isn't needed
+            // headlessly; bind to `_` to explicitly discard the #[must_use]
+            // value and keep the test build warning-free.
+            let _ = ctx.run(input, |ctx| app.update_with(ctx));
         }
     }
 
