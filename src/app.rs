@@ -165,6 +165,9 @@ pub struct App {
     /// (the depth slider keeps the old behavior: it applies to the next
     /// position, since restarting the search mid-drag would thrash).
     engine_request: Option<(String, u32)>,
+    /// Number of MultiPV rows the Engine panel rendered last frame
+    /// (0 in single-line mode) — headless-test metric.
+    engine_lines_shown: usize,
     engine_info: EngineInfo,
     engine_status: String,
 
@@ -212,6 +215,7 @@ impl App {
             engine_depth: 12,
             engine_multipv: 1,
             engine_request: None,
+            engine_lines_shown: 0,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
             pgn_text: String::new(),
@@ -1055,6 +1059,7 @@ impl App {
     }
 
     fn engine_panel(&mut self, ui: &mut egui::Ui) {
+        let mut lines_shown = 0;
         egui::CollapsingHeader::new("Engine")
             .default_open(true)
             .show(ui, |ui| {
@@ -1079,6 +1084,7 @@ impl App {
                     }
                     if info.lines.len() > 1 {
                         // MultiPV: one compact row per candidate line.
+                        lines_shown = info.lines.len();
                         for (i, l) in info.lines.iter().enumerate() {
                             let score = l.score_text().unwrap_or_else(|| "…".to_string());
                             let bm = l.bestmove.as_deref().unwrap_or("?");
@@ -1106,6 +1112,7 @@ impl App {
                     ui.label(RichText::new("searching…").small().weak());
                 }
             });
+        self.engine_lines_shown = lines_shown;
     }
 
     fn pgn_panel(&mut self, ui: &mut egui::Ui) {
@@ -1663,6 +1670,7 @@ fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::MultiPvLine;
 
     const OPERA: &str = include_str!("../examples/opera_game.pgn");
 
@@ -2510,6 +2518,67 @@ mod tests {
                 "move list shows the promotion"
             );
         }
+    }
+
+    /// The Engine panel must render one row per MultiPV line. `poll_engine`
+    /// would replace an injected snapshot with a live engine's output, so
+    /// this drives the panel directly (bare CentralPanel frames, no
+    /// `update_with`) with a fake 3-line `EngineInfo`.
+    #[test]
+    fn engine_panel_shows_all_multipv_lines() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-mpvpanel-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        let fen = app.board.as_ref().unwrap().fen();
+
+        let line = |bm: &str, cp: i32| MultiPvLine {
+            score_cp: Some(cp),
+            bestmove: Some(bm.to_string()),
+            pv: vec![bm.to_string(), "e7e5".to_string()],
+            ..Default::default()
+        };
+        app.engine_enabled = true;
+        app.engine_info = EngineInfo {
+            fen: fen.clone(),
+            depth: 12,
+            score_cp: Some(30),
+            score_mate: None,
+            bestmove: Some("e2e4".to_string()),
+            pv: vec!["e2e4".to_string()],
+            lines: vec![line("e2e4", 30), line("g1f3", 17), line("d2d4", 15)],
+        };
+
+        let run_panel = |ctx: &egui::Context, app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.engine_panel(ui));
+            });
+        };
+
+        run_panel(&ctx, &mut app);
+        assert_eq!(
+            app.engine_lines_shown, 3,
+            "panel must render all 3 MultiPV lines"
+        );
+
+        // Single-line mode falls back to the classic Best/PV display.
+        app.engine_info.lines.truncate(1);
+        run_panel(&ctx, &mut app);
+        assert_eq!(
+            app.engine_lines_shown, 0,
+            "single line uses the Best/PV layout"
+        );
     }
 
     /// Free-play branches (not just PGN variations) must show in the combo:

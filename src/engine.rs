@@ -492,9 +492,13 @@ mod tests {
             let snap = engine.snapshot();
             if snap.bestmove.is_some() && snap.depth >= 6 {
                 assert_eq!(snap.fen, startfen);
-                assert!(
-                    snap.lines.len() >= 2,
-                    "expected multiple MultiPV lines, got {}",
+                // Stockfish reports exactly one `info` line per MultiPV index
+                // at the final depth (and a single `bestmove` line); by the
+                // time the bestmove arrives, all three lines must be in.
+                assert_eq!(
+                    snap.lines.len(),
+                    3,
+                    "MultiPV 3 must report exactly 3 lines, got {}",
                     snap.lines.len()
                 );
                 for (i, l) in snap.lines.iter().enumerate() {
