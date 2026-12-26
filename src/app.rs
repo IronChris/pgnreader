@@ -687,7 +687,7 @@ impl App {
                 let current = board.current_idx();
                 egui::ScrollArea::vertical()
                     .id_salt("moves")
-                    .max_height(220.0)
+                    .max_height(280.0)
                     .show(ui, |ui| {
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
