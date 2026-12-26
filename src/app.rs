@@ -108,11 +108,14 @@ const COMMENT_BOX_MAX_HEIGHT: f32 = 170.0;
 /// (the alternative plus its main-line continuation).
 const SIDELINE_MAX_PLY: usize = 4;
 
-/// Expanded-mode bounds for a sideline's sub-variation subtree: max tree
-/// depth and max rows per sideline. Keeps variation-heavy games readable;
-/// jumping into a sideline reveals the rest.
-const SIDELINE_MAX_DEPTH: usize = 4;
-const SIDELINE_MAX_SIDELINE_ROWS: usize = 12;
+/// Expanded-mode nesting: how deep a sideline's sub-variation subtree is
+/// rendered. User-configurable (persisted `sideline_depth`); the default
+/// matches the historical fixed bound. The per-sideline row cap scales with
+/// depth so deeper nesting isn't silently clipped.
+const DEFAULT_SIDELINE_DEPTH: usize = 4;
+const MAX_SIDELINE_DEPTH: usize = 8;
+/// Rows allowed per sideline = depth × this (depth 4 → 12, the old cap).
+const SIDELINE_ROWS_PER_DEPTH: usize = 3;
 
 /// Pointer travel (px) that turns a press on a piece into a drag.
 const DRAG_THRESHOLD_PX: f32 = 4.0;
@@ -191,6 +194,8 @@ pub struct App {
     /// Expand sidelines to their full sub-variation subtrees (vs the compact
     /// root + main-line chain). Persisted.
     sidelines_expanded: bool,
+    /// How deep expanded sidelines nest (persisted `sideline_depth`).
+    sideline_depth: usize,
     /// Rect of the "vars" expand/collapse toggle (headless click tests);
     /// None when no sideline row is rendered.
     sideline_toggle_rect: Option<egui::Rect>,
@@ -292,6 +297,7 @@ impl App {
             sideline_depths: Vec::new(),
             sideline_rects: Vec::new(),
             sidelines_expanded: saved.sidelines_expanded,
+            sideline_depth: saved.sideline_depth,
             sideline_toggle_rect: None,
             moves_scroll_offset: 0.0,
             moves_hovered_node: None,
@@ -472,6 +478,7 @@ impl App {
             engine_threads: self.engine_threads,
             engine_hash: self.engine_hash,
             sidelines_expanded: self.sidelines_expanded,
+            sideline_depth: self.sideline_depth,
             engine_ponder: self.engine_ponder,
             engine_show_wdl: self.engine_show_wdl,
             board_coordinates: self.board_coordinates,
@@ -1010,6 +1017,7 @@ impl App {
         // *inside* the capped move-list scroll area, so variation-heavy games
         // never grow the side panel's height.
         let expanded = self.sidelines_expanded;
+        let depth = self.sideline_depth.clamp(1, MAX_SIDELINE_DEPTH);
         let sidelines: Vec<SidelineRow> = self
             .board
             .as_ref()
@@ -1029,7 +1037,7 @@ impl App {
                         }
                         // The sideline's rows: (node, depth, ancestors).
                         let rows: Vec<(usize, usize, Vec<usize>)> = if expanded {
-                            b.sideline_tree(c, SIDELINE_MAX_DEPTH, SIDELINE_MAX_SIDELINE_ROWS)
+                            b.sideline_tree(c, depth, depth * SIDELINE_ROWS_PER_DEPTH)
                         } else {
                             let chain = b.sideline_line(c, SIDELINE_MAX_PLY).0;
                             chain
@@ -1118,6 +1126,16 @@ impl App {
                         self.sideline_toggle_rect = Some(toggle.rect);
                         toggle
                             .on_hover_text("Expand sidelines to show their sub-variations inline");
+                        // Nesting-depth control, only relevant when expanded.
+                        if self.sidelines_expanded {
+                            ui.add(
+                                egui::Slider::new(&mut self.sideline_depth, 1..=MAX_SIDELINE_DEPTH)
+                                    .text("Depth"),
+                            )
+                            .on_hover_text(
+                                "How deeply nested sideline sub-variations are shown inline",
+                            );
+                        }
                     });
                 } else {
                     self.sideline_toggle_rect = None;
@@ -1996,6 +2014,7 @@ struct Prefs {
     engine_threads: u32,
     engine_hash: u32,
     sidelines_expanded: bool,
+    sideline_depth: usize,
     engine_ponder: bool,
     engine_show_wdl: bool,
     board_coordinates: bool,
@@ -2010,6 +2029,7 @@ impl Default for Prefs {
             engine_threads: default_threads(),
             engine_hash: DEFAULT_HASH_MB,
             sidelines_expanded: true,
+            sideline_depth: DEFAULT_SIDELINE_DEPTH,
             engine_ponder: false,
             engine_show_wdl: false,
             board_coordinates: true,
@@ -2041,6 +2061,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.engine_hash = v.trim().parse().unwrap_or(prefs.engine_hash);
                 } else if let Some(v) = line.strip_prefix("sidelines_expanded=") {
                     prefs.sidelines_expanded = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("sideline_depth=") {
+                    prefs.sideline_depth = v.trim().parse().unwrap_or(prefs.sideline_depth);
                 } else if let Some(v) = line.strip_prefix("engine_ponder=") {
                     prefs.engine_ponder = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
@@ -2073,6 +2095,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("engine_threads={}\n", prefs.engine_threads);
     text += &format!("engine_hash={}\n", prefs.engine_hash);
     text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
+    text += &format!("sideline_depth={}\n", prefs.sideline_depth);
     text += &format!("engine_ponder={}\n", prefs.engine_ponder);
     text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
     text += &format!("board_coordinates={}\n", prefs.board_coordinates);
@@ -3411,6 +3434,7 @@ mod tests {
             engine_threads: 7,
             engine_hash: 512,
             sidelines_expanded: false,
+            sideline_depth: 6,
             engine_ponder: true,
             engine_show_wdl: true,
             board_coordinates: false,
@@ -3488,6 +3512,47 @@ mod tests {
             assert_eq!(b.current().san.as_deref(), Some("exd4"));
             assert_eq!(b.path.len(), 9, "root + 5 plies to Bb5 + Nf6 + d4 + exd4");
         }
+    }
+
+    /// The nesting-depth setting controls how deep expanded sidelines render:
+    /// a shallower depth clips the deepest sub-variations, the default (4)
+    /// shows the whole bounded subtree.
+    #[test]
+    fn sideline_depth_setting_controls_nesting() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-depth-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(SUBVAR_PGN);
+        assert!(app.sidelines_expanded);
+        assert_eq!(app.sideline_depth, DEFAULT_SIDELINE_DEPTH, "default depth");
+
+        // Default depth 4 renders the whole subtree (6 rows, see the expand
+        // test). Depth 1 clips to the root + its direct children.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 6);
+
+        app.sideline_depth = 1;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.sideline_sans,
+            vec!["Nf6", "Ba4", "d4"],
+            "depth 1 shows only the root + direct children"
+        );
+        assert_eq!(app.sideline_count, 3);
+
+        // Depth 2 adds the next level (Nd4 under Ba4, exd4 under d4) but not
+        // c3 (depth 3).
+        app.sideline_depth = 2;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.sideline_sans,
+            vec!["Nf6", "Ba4", "Nd4", "d4", "exd4"],
+            "depth 2 clips the depth-3 c3"
+        );
     }
 
     /// The Engine panel must render one row per MultiPV line. `poll_engine`
