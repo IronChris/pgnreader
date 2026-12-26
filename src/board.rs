@@ -372,6 +372,18 @@ impl BoardState {
         }
     }
 
+    /// Reroute through an alternative at any branching node `node` on the
+    /// current path (inline sideline rows): truncate the path to `node` and
+    /// continue through `child`. Returns false when `node` is not on the
+    /// current path or `child` is not one of its children.
+    pub fn select_alternative_at(&mut self, node: usize, child: usize) -> bool {
+        let Some(pos) = self.path.iter().position(|&x| x == node) else {
+            return false;
+        };
+        self.path.truncate(pos + 1);
+        self.select_alternative(child)
+    }
+
     /// Cycle to the previous (`delta` < 0) / next (`delta` > 0) alternative at
     /// the current position, wrapping around. Standing at the branch point
     /// itself (no current child), the first press enters the first / last
@@ -620,6 +632,38 @@ mod tests {
 
         // Selecting a non-alternative child is rejected.
         assert!(!b.select_alternative(0), "root node is not an alternative");
+    }
+
+    #[test]
+    fn select_alternative_at_reroutes_from_any_branch() {
+        let games = crate::pgn::parse(VAR_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("Be7"), "at the end");
+
+        // The branch node (3.Bb5) sits on the path; clicking its Nf6
+        // sideline truncates the path there and continues through it.
+        let bb5 = b
+            .nodes
+            .iter()
+            .position(|n| n.san.as_deref() == Some("Bb5"))
+            .unwrap();
+        let nf6 = node_with_san(&b, "Nf6", "Bb5");
+        let a6 = node_with_san(&b, "a6", "Bb5");
+
+        assert!(b.select_alternative_at(bb5, nf6));
+        assert_eq!(b.current_idx(), nf6);
+        assert_eq!(b.path.len(), 7, "path rerouted: root + 6 plies");
+        assert!(!b.path.contains(&a6), "the old continuation is dropped");
+
+        // From the sideline, the other sibling (a6) is still selectable.
+        assert!(b.select_alternative_at(bb5, a6));
+        assert_eq!(b.current_idx(), a6);
+
+        // Nodes off the path are rejected.
+        assert!(
+            !b.select_alternative_at(nf6, a6),
+            "off-path branch rejected"
+        );
     }
 
     #[test]

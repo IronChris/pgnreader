@@ -12,6 +12,8 @@
 //! * ChessBase-style variation browser: a combo box in the Moves panel lists
 //!   the alternative moves at the current position (PGN variations and
 //!   free-play branches alike); Ctrl+←/→ or `,` / `.` cycle through them.
+//!   Alternatives along the whole displayed line are also rendered inline as
+//!   indented `└` rows in the move list (click to jump into them).
 
 use crate::board::{BoardState, MoveCell};
 use crate::engine::{Engine, EngineInfo};
@@ -116,6 +118,12 @@ pub struct App {
     var_alt_count: usize,
     var_options: Vec<String>,
     var_selected: Option<usize>,
+    /// Inline sideline rows recorded each frame (headless-test metrics):
+    /// count, SAN labels in render order, and each row's label rect (for
+    /// simulating clicks).
+    sideline_count: usize,
+    sideline_sans: Vec<String>,
+    sideline_rects: Vec<egui::Rect>,
     /// Laid-out content height of the move-list scroll area, in points,
     /// recorded each frame. Far exceeds the viewport when a long game is
     /// loaded, which is how the deep-row layout check proves every row is
@@ -168,6 +176,9 @@ impl App {
             var_alt_count: 0,
             var_options: Vec::new(),
             var_selected: None,
+            sideline_count: 0,
+            sideline_sans: Vec::new(),
+            sideline_rects: Vec::new(),
             moves_content_h: 0.0,
             show_game_list: saved_show,
             game_filter: String::new(),
@@ -742,8 +753,10 @@ impl App {
     fn moves_panel(&mut self, ui: &mut egui::Ui) {
         let mut goto: Option<usize> = None;
         let mut var_choice: Option<usize> = None;
+        let mut side_choice: Option<(usize, usize)> = None;
         let mut comment_shown: Option<String> = None;
         let mut content_h = 0.0_f32; // laid-out move-list content height (metric)
+        let mut side_rects: Vec<egui::Rect> = Vec::new();
 
         // Variation browser: snapshot the alternatives around the current
         // position (siblings of the current move when the cursor sits inside
@@ -774,6 +787,46 @@ impl App {
         self.var_selected = menu
             .as_ref()
             .and_then(|m| m.entries.iter().find(|e| e.is_current).map(|e| e.node));
+
+        // Inline sidelines (ChessBase style): every node on the current path
+        // with 2+ children shows its off-path children as indented rows under
+        // that move. Rendered *inside* the capped move-list scroll area, so
+        // variation-heavy games never grow the side panel's height.
+        let sidelines: Vec<SidelineRow> = self
+            .board
+            .as_ref()
+            .map(|b| {
+                let mut out = Vec::new();
+                for (pos, &ni) in b.path.iter().enumerate().skip(1) {
+                    let node = &b.nodes[ni];
+                    if node.children.len() < 2 {
+                        continue;
+                    }
+                    let successor = b.path.get(pos + 1).copied();
+                    let main = b.main_line_child(ni);
+                    let after = node.ply.div_ceil(2); // row the sideline follows
+                    for &c in &node.children {
+                        if Some(c) == successor {
+                            continue; // the active line already shows it
+                        }
+                        let cn = &b.nodes[c];
+                        out.push(SidelineRow {
+                            branch: ni,
+                            node: c,
+                            number: cn.ply.div_ceil(2),
+                            after,
+                            san: cn.san.clone().unwrap_or_else(|| "?".to_string()),
+                            white: cn.ply % 2 == 1,
+                            is_main: main == Some(c),
+                            comment: cn.comment.clone(),
+                        });
+                    }
+                }
+                out
+            })
+            .unwrap_or_default();
+        self.sideline_count = sidelines.len();
+        self.sideline_sans = sidelines.iter().map(|s| s.san.clone()).collect();
 
         egui::CollapsingHeader::new("Moves")
             .default_open(true)
@@ -818,6 +871,7 @@ impl App {
                     .max_height(MOVE_LIST_MAX_HEIGHT)
                     .show(ui, |ui| {
                         let mut current_resp: Option<egui::Response> = None;
+                        let mut side_cursor = 0;
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -848,6 +902,28 @@ impl App {
                                     }
                                 });
                             });
+                            // Inline sideline rows belonging after this row.
+                            while side_cursor < sidelines.len()
+                                && sidelines[side_cursor].after <= row.number
+                            {
+                                let (choice, rect) = sideline_row_ui(ui, &sidelines[side_cursor]);
+                                if choice.is_some() {
+                                    side_choice = choice;
+                                }
+                                side_rects.push(rect);
+                                side_cursor += 1;
+                            }
+                        }
+                        // Sidelines of a branch at/before the first row (e.g.
+                        // the root, or a branch whose row is row 1) render
+                        // after the last row.
+                        while side_cursor < sidelines.len() {
+                            let (choice, rect) = sideline_row_ui(ui, &sidelines[side_cursor]);
+                            if choice.is_some() {
+                                side_choice = choice;
+                            }
+                            side_rects.push(rect);
+                            side_cursor += 1;
                         }
                         // Scroll the current move into view. Must happen inside
                         // the scroll area's content pass (minimal alignment so
@@ -867,10 +943,16 @@ impl App {
 
         self.moves_content_h = content_h;
         self.last_moves_current = self.board.as_ref().map(|b| b.current_idx());
+        self.sideline_rects = side_rects;
 
         if let Some(child) = var_choice {
             if let Some(board) = self.board.as_mut() {
                 board.select_alternative(child);
+            }
+        }
+        if let Some((branch, child)) = side_choice {
+            if let Some(board) = self.board.as_mut() {
+                board.select_alternative_at(branch, child);
             }
         }
         if let Some(target) = goto {
@@ -1340,6 +1422,60 @@ impl VariationEntry {
         };
         format!("{marker}{}{tail}", self.san)
     }
+}
+
+/// One inline sideline row: an alternative to a move *on the current path*,
+/// rendered indented under that move's row (ChessBase style).
+struct SidelineRow {
+    /// The path node whose children include `node` (the row it follows).
+    branch: usize,
+    /// The alternative node itself.
+    node: usize,
+    /// Move number shown on the row.
+    number: u32,
+    /// Insert after the move-table row with this number.
+    after: u32,
+    san: String,
+    /// Which column: White moves (odd ply) left, Black right.
+    white: bool,
+    /// True when `node` is the main line's child of `branch`.
+    is_main: bool,
+    comment: Option<String>,
+}
+
+/// Render one inline sideline row; returns the reroute choice (branch, child)
+/// when clicked, plus the label's rect (recorded for headless click tests).
+fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> (Option<(usize, usize)>, egui::Rect) {
+    let mut choice = None;
+    let mut label_rect = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{}.", s.number)).monospace().weak());
+        for column in 0..2 {
+            ui.scope(|ui| {
+                ui.set_width(72.0);
+                if (column == 0) == s.white {
+                    let star = if s.is_main { " ★" } else { "" };
+                    let text = RichText::new(format!("└ {}{star}", s.san))
+                        .monospace()
+                        .weak();
+                    let r = ui.selectable_label(false, text);
+                    let mut hint = String::from(if s.is_main { "main line" } else { "variation" });
+                    if let Some(c) = &s.comment {
+                        hint.push('\n');
+                        hint.push_str(c);
+                    }
+                    let r = r.on_hover_text(&hint);
+                    label_rect = r.rect;
+                    if r.clicked() {
+                        choice = Some((s.branch, s.node));
+                    }
+                } else {
+                    ui.label(" ");
+                }
+            });
+        }
+    });
+    (choice, label_rect)
 }
 
 /// Snapshot of the alternatives around the current position for the combo.
@@ -2061,6 +2197,100 @@ mod tests {
             app.board.as_ref().unwrap().current().san.as_deref(),
             Some("a6"),
             "plain Left must step back, not cycle"
+        );
+    }
+
+    /// Simulate a mouse click at `pos`: one frame with the button pressed,
+    /// one with it released (egui counts press+release as a click).
+    fn click_at(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update_with(ctx));
+        }
+    }
+
+    /// Inline sidelines: off-path alternatives along the displayed line must
+    /// render as indented rows (inside the capped move-list scroll area), and
+    /// clicking one must reroute the board *and* the move list through it.
+    #[test]
+    fn variation_sidelines_render_inline_and_click() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-side-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(VAR_PGN);
+
+        // At the end of the mainline the combo is hidden (the leaf does not
+        // branch), but the 3.Bb5 branch on the path still shows its Nf6
+        // sideline inline.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.var_alt_count, 0, "combo stays hidden at the leaf");
+        assert_eq!(app.sideline_count, 1, "the Nf6 sideline shows inline");
+        assert_eq!(app.sideline_sans, vec!["Nf6".to_string()]);
+
+        // At the branch point (3.Bb5) both alternatives are sidelines, and
+        // the combo is active too.
+        app.board.as_mut().unwrap().reset();
+        for _ in 0..5 {
+            app.board.as_mut().unwrap().forward();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.sideline_count, 2,
+            "a6 and Nf6 both inline at the branch"
+        );
+        assert_eq!(app.var_alt_count, 2);
+
+        // Click the Nf6 sideline row -> the path extends through it (board
+        // and move list follow).
+        let idx = app
+            .sideline_sans
+            .iter()
+            .position(|s| s == "Nf6")
+            .expect("Nf6 sideline row");
+        let rect = app.sideline_rects[idx];
+        assert!(rect.is_positive(), "sideline row rect recorded");
+        let depth_before = app.board.as_ref().unwrap().path.len();
+        click_at(&ctx, &mut app, rect.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(
+                b.current().san.as_deref(),
+                Some("Nf6"),
+                "clicking the sideline must enter the variation"
+            );
+            assert_eq!(b.path.len(), depth_before + 1, "path extended into it");
+        }
+        // After entering the sideline, the other branch (a6) shows inline.
+        assert_eq!(app.sideline_count, 1);
+        assert_eq!(app.sideline_sans, vec!["a6".to_string()]);
+
+        // The side panel must still fit — sideline rows live inside the
+        // capped move-list scroll area and never grow the panel.
+        assert!(
+            app.side_content_h <= app.side_view_h + 0.5,
+            "side panel grew with inline sidelines: {:.0} > {:.0}",
+            app.side_content_h,
+            app.side_view_h
         );
     }
 
