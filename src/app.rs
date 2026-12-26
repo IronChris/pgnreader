@@ -102,6 +102,11 @@ pub struct App {
     /// (navigation), the move list scrolls that move into view; while it is
     /// stable, manual scrolling of the list is left alone.
     last_moves_current: Option<usize>,
+    /// Laid-out content height of the move-list scroll area, in points,
+    /// recorded each frame. Far exceeds the viewport when a long game is
+    /// loaded, which is how the deep-row layout check proves every row is
+    /// laid out (not clipped).
+    moves_content_h: f32,
     /// Visibility of the left-hand game list panel.
     show_game_list: bool,
     /// Current (possibly user-dragged) width of the game list panel.
@@ -146,6 +151,7 @@ impl App {
             side_view_h: 0.0,
             side_content_h: 0.0,
             last_moves_current: None,
+            moves_content_h: 0.0,
             show_game_list: saved_show,
             game_filter: String::new(),
             games_panel_width: saved_width,
@@ -689,6 +695,7 @@ impl App {
     fn moves_panel(&mut self, ui: &mut egui::Ui) {
         let mut goto: Option<usize> = None;
         let mut comment_shown: Option<String> = None;
+        let mut content_h = 0.0_f32; // laid-out move-list content height (metric)
 
         egui::CollapsingHeader::new("Moves")
             .default_open(true)
@@ -749,6 +756,7 @@ impl App {
                                 resp.scroll_to_me(None);
                             }
                         }
+                        content_h = ui.min_rect().height();
                     });
 
                 if let Some(c) = board.current().comment.as_deref() {
@@ -756,6 +764,7 @@ impl App {
                 }
             });
 
+        self.moves_content_h = content_h;
         self.last_moves_current = self.board.as_ref().map(|b| b.current_idx());
 
         if let Some(target) = goto {
@@ -1528,6 +1537,91 @@ mod tests {
         let before = app.last_moves_current;
         run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
         assert_eq!(app.last_moves_current, before, "idle frame must not re-fire follow");
+    }
+
+    /// Permanent (skip-if-missing) layout check against the real course file:
+    /// the longest game's move list must lay out *every* row (including rows
+    /// 100+) rather than clipping them. It reads the move list's laid-out
+    /// content height: for a long game this far exceeds the viewport, proving
+    /// the deep rows exist in the layout (egui lays out the full list and
+    /// clips only to the viewport for display). Skipped when the file is absent.
+    #[test]
+    fn deep_rows_layout_check() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-deeprows-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_path(course);
+        assert!(!app.games.is_empty(), "course file parsed to zero games");
+
+        // Longest game by mainline length.
+        let mut best = 0;
+        let mut best_len = 0;
+        for (i, g) in app.games.iter().enumerate() {
+            if g.movetext.len() > best_len {
+                best_len = g.movetext.len();
+                best = i;
+            }
+        }
+        app.select_game(best);
+
+        let table = app.board.as_ref().unwrap().move_table(); // owned Vec
+        let rows = table.len();
+        assert!(rows >= 100, "expected a long game (100+ rows), got {}", rows);
+
+        // Spot-check a deep row and the last row carry a valid White SAN.
+        let r100 = table[99].white.as_ref().expect("row 100 has a White move");
+        assert!(!r100.san.is_empty(), "row 100 White SAN empty");
+        let last = table.last().unwrap().white.as_ref().expect("last row has a White move");
+        assert!(!last.san.is_empty(), "last row White SAN empty");
+        let commented = table
+            .iter()
+            .filter(|r| {
+                r.white.as_ref().map(|c| c.comment.is_some()).unwrap_or(false)
+                    || r.black.as_ref().map(|c| c.comment.is_some()).unwrap_or(false)
+            })
+            .count();
+
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
+        let content_h = app.moves_content_h;
+
+        // Every row must contribute to the laid-out content: at the 14px font a
+        // row is ~21px, so require a conservative >=10px per row. If deep rows
+        // were dropped/clipped from layout, content_h would fall short.
+        assert!(
+            content_h >= rows as f32 * 10.0,
+            "move list laid out only {:.0}px for {} rows — deep rows may be clipped",
+            content_h,
+            rows
+        );
+        // And it must clearly exceed the viewport (the list scrolls; off-screen
+        // rows still exist in the layout).
+        assert!(
+            content_h > MOVE_LIST_MAX_HEIGHT * 2.0,
+            "move-list content {:.0}px should far exceed the {:.0}px viewport for a long game",
+            content_h,
+            MOVE_LIST_MAX_HEIGHT
+        );
+
+        println!(
+            "deep-rows check: #{} {} vs {} | {} rows, content {:.0}px ({:.1}px/row) in {:.0}px viewport, {} commented rows",
+            best + 1,
+            app.games[best].white(),
+            app.games[best].black(),
+            rows,
+            content_h,
+            content_h / rows.max(1) as f32,
+            MOVE_LIST_MAX_HEIGHT,
+            commented
+        );
     }
 }
 
