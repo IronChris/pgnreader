@@ -219,7 +219,7 @@ fn clean_move_token(tok: &str) -> Option<String> {
         t = &t[..pos];
     }
     // strip trailing annotation glyphs
-    t = t.trim_end_matches(|ch| matches!(ch, '!' | '?'));
+    t = t.trim_end_matches(['!', '?']);
     if t.is_empty() {
         return None;
     }
@@ -232,7 +232,7 @@ fn clean_move_token(tok: &str) -> Option<String> {
                 return None; // pure move number
             }
             // `after` may still carry annotation glyphs; recurse once more.
-            let after = after.trim_end_matches(|ch| matches!(ch, '!' | '?'));
+            let after = after.trim_end_matches(['!', '?']);
             if after.is_empty() {
                 return None;
             }
@@ -449,7 +449,6 @@ mod tests {
         assert_eq!(games[0].movetext[0].comment.as_deref(), Some("on e4"));
     }
 }
-
 
 #[cfg(test)]
 mod downloads_check {

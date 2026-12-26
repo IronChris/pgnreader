@@ -31,7 +31,9 @@ const BLACK_PIECE: Color32 = Color32::from_rgb(28, 28, 28);
 /// both colors; the fill color distinguishes them. Requires a font with
 /// chess coverage (see [`install_piece_font`]); egui's default Ubuntu font
 /// has none, so we load one from the system or fall back to letters.
-const GLYPHS: [char; 6] = ['\u{265F}', '\u{265E}', '\u{265D}', '\u{265C}', '\u{265B}', '\u{265A}'];
+const GLYPHS: [char; 6] = [
+    '\u{265F}', '\u{265E}', '\u{265D}', '\u{265C}', '\u{265B}', '\u{265A}',
+];
 /// Letter fallback when no chess-glyph font is available.
 const LETTERS: [char; 6] = ['P', 'N', 'B', 'R', 'Q', 'K'];
 /// Name of the egui font family installed for piece rendering.
@@ -60,7 +62,9 @@ fn install_piece_font(ctx: &egui::Context) -> bool {
     for path in CANDIDATES {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(PIECE_FONT.to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .font_data
+                .insert(PIECE_FONT.to_owned(), egui::FontData::from_owned(bytes));
             fonts.families.insert(
                 egui::FontFamily::Name(PIECE_FONT.into()),
                 vec![PIECE_FONT.to_owned()],
@@ -331,8 +335,7 @@ impl App {
                     self.games_scroll_request = true;
                     self.select_game(idx);
                 }
-                if i.key_pressed(egui::Key::CloseBracket)
-                    && self.game_index + 1 < self.games.len()
+                if i.key_pressed(egui::Key::CloseBracket) && self.game_index + 1 < self.games.len()
                 {
                     let idx = self.game_index + 1;
                     self.games_scroll_request = true;
@@ -378,7 +381,12 @@ impl App {
                 .max_width(max_w)
                 .show(ctx, |ui| self.games_panel(ui));
             let w = panel.response.rect.width();
-            if w > 0.0 && self.games_panel_width.map(|p| (p - w).abs() > 0.5).unwrap_or(true) {
+            if w > 0.0
+                && self
+                    .games_panel_width
+                    .map(|p| (p - w).abs() > 0.5)
+                    .unwrap_or(true)
+            {
                 self.games_panel_width = Some(w);
             }
         }
@@ -422,11 +430,16 @@ impl App {
 
                 // navigation buttons: build the (maybe disabled) button once,
                 // then act on its response.
-                let (can_start, can_back, can_fwd, can_undo, can_redo) =
-                    match self.board.as_ref() {
-                        Some(b) => (!b.at_start(), !b.at_start(), !b.at_end(), !b.at_start(), !b.redo.is_empty()),
-                        None => (false, false, false, false, false),
-                    };
+                let (can_start, can_back, can_fwd, can_undo, can_redo) = match self.board.as_ref() {
+                    Some(b) => (
+                        !b.at_start(),
+                        !b.at_start(),
+                        !b.at_end(),
+                        !b.at_start(),
+                        !b.redo.is_empty(),
+                    ),
+                    None => (false, false, false, false, false),
+                };
                 if ui
                     .add_enabled(can_start, egui::Button::new("⏮"))
                     .on_hover_text("Start position (Home)")
@@ -486,7 +499,11 @@ impl App {
                         b.redo();
                     }
                 }
-                if ui.button("⇋ Flip").on_hover_text("Flip board (F)").clicked() {
+                if ui
+                    .button("⇋ Flip")
+                    .on_hover_text("Flip board (F)")
+                    .clicked()
+                {
                     if let Some(b) = self.board.as_mut() {
                         b.flip();
                     }
@@ -498,10 +515,7 @@ impl App {
                 let n = self.games.len();
                 if n > 1 {
                     if ui
-                        .add_enabled(
-                            self.game_index > 0,
-                            egui::Button::new("◀ game"),
-                        )
+                        .add_enabled(self.game_index > 0, egui::Button::new("◀ game"))
                         .on_hover_text("Previous game ( [ )")
                         .clicked()
                     {
@@ -511,10 +525,7 @@ impl App {
                     }
                     ui.label(format!("{}/{}", self.game_index + 1, n));
                     if ui
-                        .add_enabled(
-                            self.game_index + 1 < n,
-                            egui::Button::new("game ▶"),
-                        )
+                        .add_enabled(self.game_index + 1 < n, egui::Button::new("game ▶"))
                         .on_hover_text("Next game ( ] )")
                         .clicked()
                     {
@@ -567,7 +578,10 @@ impl App {
             ui.heading("Games");
             ui.label(RichText::new(format!("({})", self.games.len())).weak());
         });
-        ui.add(egui::TextEdit::singleline(&mut self.game_filter).hint_text("Filter by name / event / result…"));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.game_filter)
+                .hint_text("Filter by name / event / result…"),
+        );
         ui.separator();
 
         let filter = self.game_filter.trim().to_lowercase();
@@ -678,10 +692,14 @@ impl App {
                     game.black()
                 )));
                 ui.add(
-                    egui::Label::new(RichText::new(format!("Result: {}", game.result_str())).strong())
-                        .selectable(true),
+                    egui::Label::new(
+                        RichText::new(format!("Result: {}", game.result_str())).strong(),
+                    )
+                    .selectable(true),
                 );
-                for key in ["Event", "Site", "Date", "Round", "ECO", "WhiteElo", "BlackElo"] {
+                for key in [
+                    "Event", "Site", "Date", "Round", "ECO", "WhiteElo", "BlackElo",
+                ] {
                     if let Some(v) = game.tag(key) {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(key).weak());
@@ -718,9 +736,7 @@ impl App {
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{}.", row.number))
-                                        .monospace()
-                                        .weak(),
+                                    RichText::new(format!("{}.", row.number)).monospace().weak(),
                                 );
                                 ui.scope(|ui| {
                                     ui.set_width(72.0);
@@ -842,14 +858,22 @@ impl App {
                 ui.label(RichText::new(&self.engine_status).small().weak());
                 if let Some(info) = self.engine_info_for_current() {
                     if let Some(score) = info.score_text() {
-                        ui.label(RichText::new(format!("Eval: {}", score)).strong().size(18.0));
+                        ui.label(
+                            RichText::new(format!("Eval: {}", score))
+                                .strong()
+                                .size(18.0),
+                        );
                     }
                     if let Some(bm) = &info.bestmove {
                         ui.label(RichText::new(format!("Best: {}", bm)).monospace());
                     }
                     if !info.pv.is_empty() {
                         let pv: Vec<&str> = info.pv.iter().take(10).map(|s| s.as_str()).collect();
-                        ui.label(RichText::new(format!("PV: {}", pv.join(" "))).small().weak());
+                        ui.label(
+                            RichText::new(format!("PV: {}", pv.join(" ")))
+                                .small()
+                                .weak(),
+                        );
                     }
                 } else if self.engine_enabled {
                     ui.label(RichText::new("searching…").small().weak());
@@ -863,7 +887,11 @@ impl App {
         egui::CollapsingHeader::new("PGN")
             .default_open(false)
             .show(ui, |ui| {
-                ui.label(RichText::new("Paste PGN, or drop a .pgn file on the window.").small().weak());
+                ui.label(
+                    RichText::new("Paste PGN, or drop a .pgn file on the window.")
+                        .small()
+                        .weak(),
+                );
                 ui.add(
                     egui::TextEdit::multiline(&mut self.pgn_text)
                         .desired_rows(6)
@@ -894,19 +922,23 @@ impl App {
 
             ui.horizontal(|ui| {
                 // eval bar
-                let (bar_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(24.0, board_size),
-                    egui::Sense::hover(),
-                );
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(24.0, board_size), egui::Sense::hover());
                 draw_eval_bar(ui.painter(), bar_rect, engine_info.as_ref());
 
                 ui.separator();
 
                 // board
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::click());
-                let clicked =
-                    handle_board_painting(ui, board, engine_info.as_ref(), rect, &response, self.uses_chess_font);
+                let (rect, response) = ui
+                    .allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::click());
+                let clicked = handle_board_painting(
+                    ui,
+                    board,
+                    engine_info.as_ref(),
+                    rect,
+                    &response,
+                    self.uses_chess_font,
+                );
                 if let Some(square) = clicked {
                     // second click on own piece re-selects; otherwise try move
                     if board.selected == Some(square) {
@@ -1033,10 +1065,7 @@ fn handle_board_painting(
                 let (glyph, font_id) = if uses_chess_font {
                     (
                         GLYPHS[idx].to_string(),
-                        egui::FontId::new(
-                            cell * 0.74,
-                            egui::FontFamily::Name(PIECE_FONT.into()),
-                        ),
+                        egui::FontId::new(cell * 0.74, egui::FontFamily::Name(PIECE_FONT.into())),
                     )
                 } else {
                     (
@@ -1091,7 +1120,7 @@ fn handle_board_painting(
         if let Some(pointer) = response.interact_pointer_pos() {
             let col = ((pointer.x - rect.min.x) / cell).floor();
             let row = ((pointer.y - rect.min.y) / cell).floor();
-            if col >= 0.0 && col < 8.0 && row >= 0.0 && row < 8.0 {
+            if (0.0..8.0).contains(&col) && (0.0..8.0).contains(&row) {
                 let (file, rank) = if board.flipped {
                     (7 - col as u32, row as u32)
                 } else {
@@ -1194,6 +1223,45 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+/// Render one move as a clickable list entry; returns its `Response` so the
+/// caller can detect clicks and (for the current move) scroll it into view.
+fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> egui::Response {
+    let active = cell.node == current_node;
+    let mut text = RichText::new(&cell.san).monospace();
+    if active {
+        text = text.strong();
+    }
+    // Tint moves that carry a comment amber so annotated positions are
+    // discoverable in the list (the full text shows in the comment box).
+    // Use a theme-aware amber so the tint stays readable in both themes.
+    if cell.comment.is_some() {
+        let amber = if ui.visuals().dark_mode {
+            Color32::from_rgb(244, 196, 92)
+        } else {
+            Color32::from_rgb(176, 122, 8)
+        };
+        text = text.color(amber);
+    }
+    let resp = ui.selectable_label(active, text);
+    match &cell.comment {
+        Some(comment) => resp.on_hover_text(comment.as_str()),
+        None => resp,
+    }
+}
+
+/// Parse a UCI move like "e2e4" or "e7e8q" into (from, to) squares.
+fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
+    let b = uci.as_bytes();
+    if b.len() < 4 {
+        return None;
+    }
+    let f1 = (b[0] >= b'a' && b[0] <= b'h').then(|| (b[0] - b'a') as u32)?;
+    let r1 = (b[1] >= b'1' && b[1] <= b'8').then(|| (b[1] - b'1') as u32)?;
+    let f2 = (b[2] >= b'a' && b[2] <= b'h').then(|| (b[2] - b'a') as u32)?;
+    let r2 = (b[3] >= b'1' && b[3] <= b'8').then(|| (b[3] - b'1') as u32)?;
+    Some((Square::new(f1 + r1 * 8), Square::new(f2 + r2 * 8)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,11 +1271,13 @@ mod tests {
     /// Drive `frames` headless egui frames at the given window size.
     fn run_frames(ctx: &egui::Context, app: &mut App, w: f32, h: f32, frames: usize) {
         for _ in 0..frames {
-            let mut input = egui::RawInput::default();
-            input.screen_rect = Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(w, h),
-            ));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(w, h),
+                )),
+                ..Default::default()
+            };
             // The returned FullOutput (textures / render pass) isn't needed
             // headlessly; bind to `_` to explicitly discard the #[must_use]
             // value and keep the test build warning-free.
@@ -1221,7 +1291,8 @@ mod tests {
     #[test]
     fn games_panel_width_is_pulled_back_when_window_shrinks() {
         // Isolate from the user's real config file.
-        let cfg = std::env::temp_dir().join(format!("pgnreader-test-{}.config", std::process::id()));
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-test-{}.config", std::process::id()));
         let _ = std::fs::remove_file(&cfg);
         std::env::set_var("PGNREADER_CONFIG", &cfg);
 
@@ -1308,7 +1379,11 @@ mod tests {
             .and_then(|b| b.current().comment.as_deref())
             .map(|c| c.chars().count())
             .unwrap_or(0);
-        let move_rows = app.board.as_ref().map(|b| b.move_table().len()).unwrap_or(0);
+        let move_rows = app
+            .board
+            .as_ref()
+            .map(|b| b.move_table().len())
+            .unwrap_or(0);
         println!(
             "SIDE PANEL @14px font (worst case): content={:.0}px  view={:.0}px  overflow={:.0}px  [comment={} chars, move_rows={}]",
             content,
@@ -1317,7 +1392,10 @@ mod tests {
             comment_len,
             move_rows
         );
-        assert!(view > 0.0 && content > 0.0, "layout metrics were not recorded");
+        assert!(
+            view > 0.0 && content > 0.0,
+            "layout metrics were not recorded"
+        );
     }
 
     /// The Game and PGN sections are collapsed by default and the move-list /
@@ -1380,7 +1458,11 @@ mod tests {
         // The fixture must actually saturate the move-list cap, otherwise this
         // guard wouldn't be exercising the capped state. (At the 14px font a
         // 280px list shows ~14 rows; the fixture has 32.)
-        let move_rows = app.board.as_ref().map(|b| b.move_table().len()).unwrap_or(0);
+        let move_rows = app
+            .board
+            .as_ref()
+            .map(|b| b.move_table().len())
+            .unwrap_or(0);
         assert!(
             move_rows > 14,
             "fixture should saturate the move-list cap (rows={})",
@@ -1457,7 +1539,7 @@ mod tests {
         assert_eq!(ply, game.movetext.len(), "board mainline length != PGN");
 
         // Row count, move numbers, and White/Black pairing.
-        assert_eq!(table.len(), (ply + 1) / 2, "move-list row count");
+        assert_eq!(table.len(), ply.div_ceil(2), "move-list row count");
         for (i, row) in table.iter().enumerate() {
             assert_eq!(row.number as usize, i + 1, "move number at row {}", i);
             assert!(row.white.is_some(), "row {} missing White move", i);
@@ -1473,19 +1555,39 @@ mod tests {
             let w = row.white.as_ref().unwrap();
             let pw = &game.movetext[2 * i].san;
             assert!(
-                norm(&w.san) == norm(pw) || norm(&w.san).starts_with(&norm(pw)) || norm(pw).starts_with(&norm(&w.san)),
-                "row {} White SAN {} vs PGN {}", i, w.san, pw
+                norm(&w.san) == norm(pw)
+                    || norm(&w.san).starts_with(&norm(pw))
+                    || norm(pw).starts_with(&norm(&w.san)),
+                "row {} White SAN {} vs PGN {}",
+                i,
+                w.san,
+                pw
             );
             if let Some(b) = &row.black {
                 let b_ply = 2 * i + 1;
-                assert!(b_ply < game.movetext.len(), "row {} Black beyond movetext", i);
+                assert!(
+                    b_ply < game.movetext.len(),
+                    "row {} Black beyond movetext",
+                    i
+                );
                 let pb = &game.movetext[b_ply].san;
                 assert!(
-                    norm(&b.san) == norm(pb) || norm(&b.san).starts_with(&norm(pb)) || norm(pb).starts_with(&norm(&b.san)),
-                    "row {} Black SAN {} vs PGN {}", i, b.san, pb
+                    norm(&b.san) == norm(pb)
+                        || norm(&b.san).starts_with(&norm(pb))
+                        || norm(pb).starts_with(&norm(&b.san)),
+                    "row {} Black SAN {} vs PGN {}",
+                    i,
+                    b.san,
+                    pb
                 );
             }
-            if w.comment.is_some() || row.black.as_ref().map(|b| b.comment.is_some()).unwrap_or(false) {
+            if w.comment.is_some()
+                || row
+                    .black
+                    .as_ref()
+                    .map(|b| b.comment.is_some())
+                    .unwrap_or(false)
+            {
                 commented += 1;
             }
         }
@@ -1522,10 +1624,17 @@ mod tests {
         app.load_text(&worst_case_pgn());
 
         // Loading resets the trigger so the first frame scrolls to the current move.
-        assert_eq!(app.last_moves_current, None, "load must reset the follow trigger");
+        assert_eq!(
+            app.last_moves_current, None,
+            "load must reset the follow trigger"
+        );
         run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
         let cur = app.board.as_ref().unwrap().current_idx();
-        assert_eq!(app.last_moves_current, Some(cur), "must track the current move");
+        assert_eq!(
+            app.last_moves_current,
+            Some(cur),
+            "must track the current move"
+        );
 
         // Stepping changes the current move, so follow fires again.
         for _ in 0..5 {
@@ -1534,12 +1643,18 @@ mod tests {
         run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
         let cur2 = app.board.as_ref().unwrap().current_idx();
         assert_eq!(app.last_moves_current, Some(cur2));
-        assert_ne!(cur, cur2, "stepping must change the current move (fires follow)");
+        assert_ne!(
+            cur, cur2,
+            "stepping must change the current move (fires follow)"
+        );
 
         // An idle frame (current unchanged) must NOT re-fire follow.
         let before = app.last_moves_current;
         run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
-        assert_eq!(app.last_moves_current, before, "idle frame must not re-fire follow");
+        assert_eq!(
+            app.last_moves_current, before,
+            "idle frame must not re-fire follow"
+        );
     }
 
     /// Permanent (skip-if-missing) layout check against the real course file:
@@ -1578,18 +1693,33 @@ mod tests {
 
         let table = app.board.as_ref().unwrap().move_table(); // owned Vec
         let rows = table.len();
-        assert!(rows >= 100, "expected a long game (100+ rows), got {}", rows);
+        assert!(
+            rows >= 100,
+            "expected a long game (100+ rows), got {}",
+            rows
+        );
 
         // Spot-check a deep row and the last row carry a valid White SAN.
         let r100 = table[99].white.as_ref().expect("row 100 has a White move");
         assert!(!r100.san.is_empty(), "row 100 White SAN empty");
-        let last = table.last().unwrap().white.as_ref().expect("last row has a White move");
+        let last = table
+            .last()
+            .unwrap()
+            .white
+            .as_ref()
+            .expect("last row has a White move");
         assert!(!last.san.is_empty(), "last row White SAN empty");
         let commented = table
             .iter()
             .filter(|r| {
-                r.white.as_ref().map(|c| c.comment.is_some()).unwrap_or(false)
-                    || r.black.as_ref().map(|c| c.comment.is_some()).unwrap_or(false)
+                r.white
+                    .as_ref()
+                    .map(|c| c.comment.is_some())
+                    .unwrap_or(false)
+                    || r.black
+                        .as_ref()
+                        .map(|c| c.comment.is_some())
+                        .unwrap_or(false)
             })
             .count();
 
@@ -1626,43 +1756,4 @@ mod tests {
             commented
         );
     }
-}
-
-/// Render one move as a clickable list entry; returns its `Response` so the
-/// caller can detect clicks and (for the current move) scroll it into view.
-fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> egui::Response {
-    let active = cell.node == current_node;
-    let mut text = RichText::new(&cell.san).monospace();
-    if active {
-        text = text.strong();
-    }
-    // Tint moves that carry a comment amber so annotated positions are
-    // discoverable in the list (the full text shows in the comment box).
-    // Use a theme-aware amber so the tint stays readable in both themes.
-    if cell.comment.is_some() {
-        let amber = if ui.visuals().dark_mode {
-            Color32::from_rgb(244, 196, 92)
-        } else {
-            Color32::from_rgb(176, 122, 8)
-        };
-        text = text.color(amber);
-    }
-    let resp = ui.selectable_label(active, text);
-    match &cell.comment {
-        Some(comment) => resp.on_hover_text(comment.as_str()),
-        None => resp,
-    }
-}
-
-/// Parse a UCI move like "e2e4" or "e7e8q" into (from, to) squares.
-fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
-    let b = uci.as_bytes();
-    if b.len() < 4 {
-        return None;
-    }
-    let f1 = (b[0] >= b'a' && b[0] <= b'h').then(|| (b[0] - b'a') as u32)?;
-    let r1 = (b[1] >= b'1' && b[1] <= b'8').then(|| (b[1] - b'1') as u32)?;
-    let f2 = (b[2] >= b'a' && b[2] <= b'h').then(|| (b[2] - b'a') as u32)?;
-    let r2 = (b[3] >= b'1' && b[3] <= b'8').then(|| (b[3] - b'1') as u32)?;
-    Some((Square::new(f1 + r1 * 8), Square::new(f2 + r2 * 8)))
 }

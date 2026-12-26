@@ -6,8 +6,11 @@ mod corpus {
     use shakmaty::{CastlingMode, Chess, FromSetup};
 
     fn pos(fen: &str) -> Chess {
-        Chess::from_setup(fen.parse::<Fen>().unwrap().into_setup(), CastlingMode::Standard)
-            .unwrap()
+        Chess::from_setup(
+            fen.parse::<Fen>().unwrap().into_setup(),
+            CastlingMode::Standard,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -44,7 +47,14 @@ mod corpus {
             for (d, want) in expected.iter().enumerate() {
                 let got = shakmaty::perft(&p, d as u32 + 1);
                 let mark = if got == *want { "OK " } else { "MISMATCH" };
-                println!("{} depth{}: got {} want {} {}", name, d + 1, got, want, mark);
+                println!(
+                    "{} depth{}: got {} want {} {}",
+                    name,
+                    d + 1,
+                    got,
+                    want,
+                    mark
+                );
             }
         }
     }

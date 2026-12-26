@@ -36,8 +36,7 @@ impl EngineInfo {
                 format!("-M{}", -m)
             });
         }
-        self.score_cp
-            .map(|cp| format!("{:+.2}", cp as f32 / 100.0))
+        self.score_cp.map(|cp| format!("{:+.2}", cp as f32 / 100.0))
     }
 
     /// White's winning chance in 0..=1 for the eval bar (logistic in cp).
@@ -257,12 +256,7 @@ fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
         info.depth = d;
     }
 
-    let white_to_move = info
-        .fen
-        .split(' ')
-        .nth(1)
-        .map(|t| t == "w")
-        .unwrap_or(true);
+    let white_to_move = info.fen.split(' ').nth(1).map(|t| t == "w").unwrap_or(true);
 
     if let Some(v) = signed_after(line, " score cp ") {
         info.score_cp = Some(if white_to_move { v } else { -v });
@@ -300,16 +294,25 @@ mod tests {
 
     #[test]
     fn score_text_and_fraction() {
-        let mut i = EngineInfo::default();
-        i.score_cp = Some(124);
-        assert_eq!(i.score_text().unwrap(), "+1.24");
-        assert!(i.white_fraction().unwrap() > 0.5);
-        i.score_cp = Some(-40);
-        assert_eq!(i.score_text().unwrap(), "-0.40");
-        i.score_cp = None;
-        i.score_mate = Some(3);
-        assert_eq!(i.score_text().unwrap(), "M3");
-        assert_eq!(i.white_fraction().unwrap(), 1.0);
+        let cp = EngineInfo {
+            score_cp: Some(124),
+            ..Default::default()
+        };
+        assert_eq!(cp.score_text().unwrap(), "+1.24");
+        assert!(cp.white_fraction().unwrap() > 0.5);
+
+        let neg = EngineInfo {
+            score_cp: Some(-40),
+            ..Default::default()
+        };
+        assert_eq!(neg.score_text().unwrap(), "-0.40");
+
+        let mate = EngineInfo {
+            score_mate: Some(3),
+            ..Default::default()
+        };
+        assert_eq!(mate.score_text().unwrap(), "M3");
+        assert_eq!(mate.white_fraction().unwrap(), 1.0);
     }
 
     /// Integration test: requires a Stockfish binary; skipped otherwise.

@@ -227,7 +227,7 @@ impl BoardState {
     /// Legal destination squares for the piece on `from` (deduplicated:
     /// promotion moves share a destination).
     pub fn legal_targets(&self, from: Square) -> Vec<Square> {
-        let mut seen = vec![false; 64];
+        let mut seen = [false; 64];
         let mut out = Vec::new();
         for m in self.position().legal_moves() {
             if m.from() == Some(from) && !seen[m.to() as usize] {
@@ -336,7 +336,7 @@ impl BoardState {
         let mut rows: Vec<MoveRow> = Vec::new();
         for &ni in self.path.iter().skip(1) {
             let n = &self.nodes[ni];
-            let number = (n.ply + 1) / 2;
+            let number = n.ply.div_ceil(2);
             let cell = MoveCell {
                 san: n.san.clone().unwrap_or_else(|| "?".to_string()),
                 node: ni,
@@ -389,10 +389,12 @@ mod tests {
             b.goto(10);
             b.fen()
         };
-        assert!(b.at_start() == false);
+        assert!(!b.at_start());
         b.reset();
         assert!(b.at_start());
-        assert!(b.fen().starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"));
+        assert!(b
+            .fen()
+            .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"));
         for _ in 0..10 {
             b.forward();
         }
