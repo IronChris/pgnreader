@@ -81,6 +81,7 @@ enum Msg {
     Analyze(String, u32, u32),
     Stop,
     Quit,
+    SetOption(String, String),
 }
 
 enum FromEngine {
@@ -165,6 +166,9 @@ impl Engine {
             let mut stdin = stdin;
             let mut ready = false;
             let mut pending: Option<(String, u32, u32)> = None;
+            // setoption requests received before the engine is ready are
+            // queued and flushed at readyok (before any pending search).
+            let mut pending_opts: Vec<(String, String)> = Vec::new();
             let mut searching = false;
             let mut died = false;
 
@@ -183,6 +187,10 @@ impl Engine {
                                 }
                             } else if line == "readyok" {
                                 ready = true;
+                                for (name, value) in pending_opts.drain(..) {
+                                    let _ =
+                                        writeln!(stdin, "setoption name {} value {}", name, value);
+                                }
                                 if let Some((fen, depth, multipv)) = pending.take() {
                                     if multipv > 1 {
                                         let _ = writeln!(
@@ -234,6 +242,13 @@ impl Engine {
                         searching = false;
                         pending = None;
                     }
+                    Ok(Msg::SetOption(name, value)) => {
+                        if ready {
+                            let _ = writeln!(stdin, "setoption name {} value {}", name, value);
+                        } else {
+                            pending_opts.push((name, value));
+                        }
+                    }
                     Ok(Msg::Quit) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -266,6 +281,15 @@ impl Engine {
     pub fn stop(&self) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Stop);
+        }
+    }
+
+    /// Set a UCI spin option (e.g. `Threads`, `Hash`) on the running
+    /// engine. Sent as `setoption name <name> value <value>`; Stockfish
+    /// applies Threads/Hash on the fly.
+    pub fn set_option(&self, name: &str, value: &str) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::SetOption(name.to_string(), value.to_string()));
         }
     }
 
@@ -468,6 +492,39 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "engine timed out: {:?}",
+                snap
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Integration test (skip-if-no-binary): setoption (Threads/Hash) on a
+    /// running engine must not disturb the UCI state machine — the next
+    /// search still completes with a bestmove and eval.
+    #[test]
+    fn engine_accepts_uci_options() {
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish binary found");
+            return;
+        };
+        let engine = Engine::start(&binary).expect("start engine");
+        // Sent right after start: the worker must queue them until readyok.
+        engine.set_option("Threads", "2");
+        engine.set_option("Hash", "64");
+        let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        engine.analyze(startfen, 8, 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = engine.snapshot();
+            if snap.bestmove.is_some() && snap.depth >= 6 {
+                assert_eq!(snap.fen, startfen);
+                assert!(snap.score_cp.is_some() || snap.score_mate.is_some());
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "engine timed out after setoption: {:?}",
                 snap
             );
             std::thread::sleep(Duration::from_millis(50));

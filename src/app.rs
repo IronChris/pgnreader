@@ -143,9 +143,10 @@ pub struct App {
     games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
-    /// Last persisted (show_game_list, games_panel_width) pair, used to
-    /// detect changes worth writing back to the config file.
-    last_saved_prefs: (bool, Option<f32>),
+    /// Last persisted (show_game_list, games_panel_width, engine_threads,
+    /// engine_hash) tuple, used to detect changes worth writing back to the
+    /// config file.
+    last_saved_prefs: (bool, Option<f32>, u32, u32),
     /// Set when the game changes via navigation keys/buttons; makes the game
     /// list scroll the current entry into view on the next frame.
     games_scroll_request: bool,
@@ -168,6 +169,12 @@ pub struct App {
     engine_depth: u32,
     /// MultiPV: number of candidate lines the engine reports (1 = classic).
     engine_multipv: u32,
+    /// UCI spin options applied to the running engine (persisted).
+    engine_threads: u32,
+    engine_hash: u32,
+    /// The (threads, hash) pair last sent to the engine; re-sent on change
+    /// and on every fresh engine start.
+    engine_opts_applied: Option<(u32, u32)>,
     /// Last (fen, multipv) sent to the engine; a change re-triggers analysis
     /// (the depth slider keeps the old behavior: it applies to the next
     /// position, since restarting the search mid-drag would thrash).
@@ -190,7 +197,7 @@ impl App {
 
     /// Constructor usable without eframe (tests drive a bare `egui::Context`).
     pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
-        let (saved_show, saved_width) = load_prefs();
+        let (saved_show, saved_width, saved_threads, saved_hash) = load_prefs();
         let uses_chess_font = install_piece_font(ctx);
         bump_base_font(ctx);
         let mut app = App {
@@ -210,7 +217,7 @@ impl App {
             show_game_list: saved_show,
             game_filter: String::new(),
             games_panel_width: saved_width,
-            last_saved_prefs: (saved_show, saved_width),
+            last_saved_prefs: (saved_show, saved_width, saved_threads, saved_hash),
             games_scroll_request: false,
             board: None,
             pending_promotion: None,
@@ -224,6 +231,9 @@ impl App {
             engine_multipv: 1,
             engine_request: None,
             engine_lines_shown: 0,
+            engine_threads: saved_threads,
+            engine_hash: saved_hash,
+            engine_opts_applied: None,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
             pgn_text: String::new(),
@@ -301,6 +311,9 @@ impl App {
                     Ok(e) => {
                         self.engine_status = format!("connected: {}", binary);
                         self.engine = Some(e);
+                        // Fresh engine: re-apply the UCI options on the next
+                        // poll (the old "applied" pair no longer holds).
+                        self.engine_opts_applied = None;
                     }
                     Err(e) => {
                         self.engine_status = format!("failed to start engine: {}", e);
@@ -314,6 +327,17 @@ impl App {
             self.engine_status = "engine off".to_string();
             self.engine_info = EngineInfo::default();
             self.engine_request = None;
+            self.engine_opts_applied = None;
+        }
+
+        // Apply UCI options (Threads/Hash) on start and on every change.
+        if let Some(engine) = self.engine.as_ref() {
+            let opts = (self.engine_threads, self.engine_hash);
+            if self.engine_opts_applied != Some(opts) {
+                engine.set_option("Threads", &opts.0.to_string());
+                engine.set_option("Hash", &opts.1.to_string());
+                self.engine_opts_applied = Some(opts);
+            }
         }
 
         if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
@@ -474,10 +498,16 @@ impl App {
                 self.games_panel_width = Some(w);
             }
         }
-        // Persist visibility + width whenever either changes.
-        if self.last_saved_prefs != (self.show_game_list, self.games_panel_width) {
-            save_prefs(self.show_game_list, self.games_panel_width);
-            self.last_saved_prefs = (self.show_game_list, self.games_panel_width);
+        // Persist visibility + width + engine options whenever any changes.
+        let prefs = (
+            self.show_game_list,
+            self.games_panel_width,
+            self.engine_threads,
+            self.engine_hash,
+        );
+        if self.last_saved_prefs != prefs {
+            save_prefs(prefs.0, prefs.1, prefs.2, prefs.3);
+            self.last_saved_prefs = prefs;
         }
         self.side_panel(ctx);
         self.central(ctx);
@@ -1135,6 +1165,22 @@ impl App {
                 } else if self.engine_enabled {
                     ui.label(RichText::new("searching…").small().weak());
                 }
+                // Collapsed by default: keeps the Engine section at its old
+                // height (the side-panel headroom guards depend on it).
+                egui::CollapsingHeader::new("UCI options")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(egui::Slider::new(&mut self.engine_threads, 1..=16).text("Threads"))
+                            .on_hover_text(
+                                "UCI Threads (search parallelism) — Stockfish defaults to 1",
+                            );
+                        ui.add(
+                            egui::Slider::new(&mut self.engine_hash, 32..=4096)
+                                .step_by(32.0)
+                                .text("Hash (MB)"),
+                        )
+                        .on_hover_text("UCI Hash (pin table, MB) — Stockfish defaults to 16");
+                    });
             });
         self.engine_lines_shown = lines_shown;
     }
@@ -1527,28 +1573,64 @@ fn config_path() -> Option<std::path::PathBuf> {
     Some(base.join("config"))
 }
 
-/// Load (show_game_list, games_panel_width) from the config file.
-fn load_prefs() -> (bool, Option<f32>) {
-    let Some(path) = config_path() else {
-        return (true, None);
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (true, None);
-    };
-    let mut show = true;
-    let mut width = None;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("show_game_list=") {
-            show = v.trim() == "true";
-        } else if let Some(v) = line.strip_prefix("games_panel_width=") {
-            width = v.trim().parse().ok();
-        }
-    }
-    (show, width)
+/// Default UCI Hash (pin table) in MB — far above Stockfish's 16 MB
+/// default, still modest on any modern machine.
+const DEFAULT_HASH_MB: u32 = 256;
+
+/// Default UCI Threads: the machine's parallelism, clamped to the slider
+/// range (Stockfish itself defaults to 1).
+fn default_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .clamp(1, 16)
 }
 
-fn save_prefs(show: bool, width: Option<f32>) {
-    let Some(path) = config_path() else { return };
+/// Load persisted preferences from the config file: (show_game_list,
+/// games_panel_width, engine_threads, engine_hash). Missing keys fall back
+/// to the defaults.
+fn load_prefs() -> (bool, Option<f32>, u32, u32) {
+    load_prefs_from(&config_path())
+}
+
+/// Path-explicit variant (tests use this to avoid racing over the
+/// process-global `PGNREADER_CONFIG` env var).
+fn load_prefs_from(path: &Option<std::path::PathBuf>) -> (bool, Option<f32>, u32, u32) {
+    let mut show = true;
+    let mut width = None;
+    let mut threads = default_threads();
+    let mut hash = DEFAULT_HASH_MB;
+    if let Some(path) = path {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("show_game_list=") {
+                    show = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("games_panel_width=") {
+                    width = v.trim().parse().ok();
+                } else if let Some(v) = line.strip_prefix("engine_threads=") {
+                    threads = v.trim().parse().unwrap_or(threads);
+                } else if let Some(v) = line.strip_prefix("engine_hash=") {
+                    hash = v.trim().parse().unwrap_or(hash);
+                }
+            }
+        }
+    }
+    (show, width, threads, hash)
+}
+
+fn save_prefs(show: bool, width: Option<f32>, threads: u32, hash: u32) {
+    save_prefs_to(&config_path(), show, width, threads, hash)
+}
+
+/// Path-explicit variant (see [`load_prefs_from`]).
+fn save_prefs_to(
+    path: &Option<std::path::PathBuf>,
+    show: bool,
+    width: Option<f32>,
+    threads: u32,
+    hash: u32,
+) {
+    let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1556,6 +1638,8 @@ fn save_prefs(show: bool, width: Option<f32>) {
     if let Some(w) = width {
         text += &format!("games_panel_width={:.1}\n", w);
     }
+    text += &format!("engine_threads={}\n", threads);
+    text += &format!("engine_hash={}\n", hash);
     let _ = std::fs::write(path, text);
 }
 
@@ -2604,6 +2688,34 @@ mod tests {
                 "move list shows the promotion"
             );
         }
+    }
+
+    /// Preferences roundtrip: engine_threads / engine_hash persist through
+    /// save/load, and missing keys fall back to the defaults
+    /// (parallelism-clamped threads, DEFAULT_HASH_MB). Uses the path-
+    /// explicit variants so it cannot race the env-var-based tests.
+    #[test]
+    fn prefs_roundtrip_engine_options() {
+        let cfg = Some(
+            std::env::temp_dir().join(format!("pgnreader-cfgrt-{}.config", std::process::id())),
+        );
+        let _ = std::fs::remove_file(cfg.as_ref().unwrap());
+
+        save_prefs_to(&cfg, true, Some(321.0), 7, 512);
+        let (show, width, threads, hash) = load_prefs_from(&cfg);
+        assert!(show);
+        assert_eq!(width, Some(321.0));
+        assert_eq!(threads, 7);
+        assert_eq!(hash, 512);
+
+        // Missing file -> defaults.
+        let _ = std::fs::remove_file(cfg.as_ref().unwrap());
+        let (show, width, threads, hash) = load_prefs_from(&cfg);
+        assert!(show);
+        assert_eq!(width, None);
+        assert_eq!(threads, default_threads());
+        assert_eq!(hash, DEFAULT_HASH_MB);
+        assert!((1..=16).contains(&threads));
     }
 
     /// The Engine panel must render one row per MultiPV line. `poll_engine`
