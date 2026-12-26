@@ -69,6 +69,9 @@ pub struct App {
     show_game_list: bool,
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
+    /// Set when the game changes via navigation keys/buttons; makes the game
+    /// list scroll the current entry into view on the next frame.
+    games_scroll_request: bool,
     board: Option<BoardState>,
     /// True when a system font with chess glyphs was loaded; otherwise
     /// pieces are drawn as letters.
@@ -93,6 +96,7 @@ impl App {
             game_index: 0,
             show_game_list: true,
             game_filter: String::new(),
+            games_scroll_request: false,
             board: None,
             uses_chess_font,
             engine: None,
@@ -254,12 +258,14 @@ impl eframe::App for App {
                 }
                 if i.key_pressed(egui::Key::OpenBracket) && self.game_index > 0 {
                     let idx = self.game_index - 1;
+                    self.games_scroll_request = true;
                     self.select_game(idx);
                 }
                 if i.key_pressed(egui::Key::CloseBracket)
                     && self.game_index + 1 < self.games.len()
                 {
                     let idx = self.game_index + 1;
+                    self.games_scroll_request = true;
                     self.select_game(idx);
                 }
             });
@@ -412,6 +418,7 @@ impl App {
                         .clicked()
                     {
                         let idx = self.game_index - 1;
+                        self.games_scroll_request = true;
                         self.select_game(idx);
                     }
                     ui.label(format!("{}/{}", self.game_index + 1, n));
@@ -424,6 +431,7 @@ impl App {
                         .clicked()
                     {
                         let idx = self.game_index + 1;
+                        self.games_scroll_request = true;
                         self.select_game(idx);
                     }
                 }
@@ -476,6 +484,11 @@ impl App {
 
         let filter = self.game_filter.trim().to_lowercase();
         let mut clicked: Option<usize> = None;
+        let mut current_resp: Option<egui::Response> = None;
+        // Consumed inside the content pass below (the ScrollArea picks up
+        // scroll targets when its content UI ends, so the call must happen
+        // inside the closure).
+        let mut scroll_request = self.games_scroll_request;
         let games = &self.games;
         let current = self.game_index;
         egui::ScrollArea::vertical()
@@ -512,11 +525,24 @@ impl App {
                         g.date(),
                         g.round()
                     ));
+                    if selected {
+                        current_resp = Some(resp.clone());
+                    }
                     if resp.clicked() {
                         clicked = Some(i);
                     }
                 }
+
+                // Keep the highlighted entry visible after keyboard/button
+                // navigation: scroll it to the center of the list.
+                if scroll_request {
+                    if let Some(resp) = &current_resp {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    scroll_request = false;
+                }
             });
+        self.games_scroll_request = scroll_request;
 
         if let Some(i) = clicked {
             self.select_game(i);
