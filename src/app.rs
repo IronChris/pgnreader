@@ -37,6 +37,10 @@ const LETTERS: [char; 6] = ['P', 'N', 'B', 'R', 'Q', 'K'];
 /// Name of the egui font family installed for piece rendering.
 const PIECE_FONT: &str = "chess_pieces";
 
+/// Narrowest the game list panel may be dragged: keeps the filter box (and
+/// its hint text) usable.
+const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
+
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
 fn install_piece_font(ctx: &egui::Context) -> bool {
@@ -306,9 +310,14 @@ impl eframe::App for App {
             // Resizable: the user drags the panel border; egui remembers the
             // width within the session, and we mirror it into
             // `games_panel_width` so it can be persisted across sessions.
+            // The drag is clamped: never narrower than the filter box needs,
+            // never wider than half the window.
+            let max_w = (ctx.screen_rect().width() / 2.0).max(GAMES_PANEL_MIN_WIDTH);
             let panel = egui::SidePanel::left("games")
                 .resizable(true)
                 .default_width(self.games_panel_width.unwrap_or(300.0))
+                .min_width(GAMES_PANEL_MIN_WIDTH)
+                .max_width(max_w)
                 .show(ctx, |ui| self.games_panel(ui));
             let w = panel.response.rect.width();
             if w > 0.0 && self.games_panel_width.map(|p| (p - w).abs() > 0.5).unwrap_or(true) {
