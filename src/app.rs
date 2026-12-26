@@ -14,7 +14,8 @@
 //!   the alternative moves at the current position (PGN variations and
 //!   free-play branches alike); Ctrl+←/→ or `,` / `.` cycle through them.
 //!   Alternatives along the whole displayed line are also rendered inline as
-//!   indented `└` rows in the move list (click to jump into them).
+//!   indented `└` rows in the move list (click to jump into them); the
+//!   "vars" toggle expands each sideline to its full sub-variation subtree.
 
 use crate::board::{BoardState, MoveCell};
 use crate::engine::{Engine, EngineInfo};
@@ -56,10 +57,15 @@ const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
 const MOVE_LIST_MAX_HEIGHT: f32 = 280.0;
 const COMMENT_BOX_MAX_HEIGHT: f32 = 170.0;
 
-/// Maximum plies a sideline row shows of its continuation (the alternative
-/// plus its main-line continuation). Keeps variation-heavy games readable;
-/// jumping into the sideline reveals the rest.
+/// Maximum plies a sideline row shows of its continuation in compact mode
+/// (the alternative plus its main-line continuation).
 const SIDELINE_MAX_PLY: usize = 4;
+
+/// Expanded-mode bounds for a sideline's sub-variation subtree: max tree
+/// depth and max rows per sideline. Keeps variation-heavy games readable;
+/// jumping into a sideline reveals the rest.
+const SIDELINE_MAX_DEPTH: usize = 4;
+const SIDELINE_MAX_SIDELINE_ROWS: usize = 12;
 
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
@@ -126,12 +132,18 @@ pub struct App {
     var_selected: Option<usize>,
     /// Inline sideline rows recorded each frame (headless-test metrics):
     /// count, SAN labels in render order, each row's depth within its
-    /// sideline's line (0 = the alternative move), and each row's label rect
-    /// (for simulating clicks).
+    /// sideline's subtree (0 = the alternative move), and each row's label
+    /// rect (for simulating clicks).
     sideline_count: usize,
     sideline_sans: Vec<String>,
     sideline_depths: Vec<u32>,
     sideline_rects: Vec<egui::Rect>,
+    /// Expand sidelines to their full sub-variation subtrees (vs the compact
+    /// root + main-line chain). Persisted.
+    sidelines_expanded: bool,
+    /// Rect of the "vars" expand/collapse toggle (headless click tests);
+    /// None when no sideline row is rendered.
+    sideline_toggle_rect: Option<egui::Rect>,
     /// Laid-out content height of the move-list scroll area, in points,
     /// recorded each frame. Far exceeds the viewport when a long game is
     /// loaded, which is how the deep-row layout check proves every row is
@@ -144,9 +156,9 @@ pub struct App {
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
     /// Last persisted (show_game_list, games_panel_width, engine_threads,
-    /// engine_hash) tuple, used to detect changes worth writing back to the
-    /// config file.
-    last_saved_prefs: (bool, Option<f32>, u32, u32),
+    /// engine_hash, sidelines_expanded) tuple, used to detect changes worth
+    /// writing back to the config file.
+    last_saved_prefs: (bool, Option<f32>, u32, u32, bool),
     /// Set when the game changes via navigation keys/buttons; makes the game
     /// list scroll the current entry into view on the next frame.
     games_scroll_request: bool,
@@ -197,7 +209,7 @@ impl App {
 
     /// Constructor usable without eframe (tests drive a bare `egui::Context`).
     pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
-        let (saved_show, saved_width, saved_threads, saved_hash) = load_prefs();
+        let (saved_show, saved_width, saved_threads, saved_hash, saved_expanded) = load_prefs();
         let uses_chess_font = install_piece_font(ctx);
         bump_base_font(ctx);
         let mut app = App {
@@ -213,11 +225,19 @@ impl App {
             sideline_sans: Vec::new(),
             sideline_depths: Vec::new(),
             sideline_rects: Vec::new(),
+            sidelines_expanded: saved_expanded,
+            sideline_toggle_rect: None,
             moves_content_h: 0.0,
             show_game_list: saved_show,
             game_filter: String::new(),
             games_panel_width: saved_width,
-            last_saved_prefs: (saved_show, saved_width, saved_threads, saved_hash),
+            last_saved_prefs: (
+                saved_show,
+                saved_width,
+                saved_threads,
+                saved_hash,
+                saved_expanded,
+            ),
             games_scroll_request: false,
             board: None,
             pending_promotion: None,
@@ -504,9 +524,10 @@ impl App {
             self.games_panel_width,
             self.engine_threads,
             self.engine_hash,
+            self.sidelines_expanded,
         );
         if self.last_saved_prefs != prefs {
-            save_prefs(prefs.0, prefs.1, prefs.2, prefs.3);
+            save_prefs(prefs.0, prefs.1, prefs.2, prefs.3, prefs.4);
             self.last_saved_prefs = prefs;
         }
         self.side_panel(ctx);
@@ -863,10 +884,13 @@ impl App {
             .and_then(|m| m.entries.iter().find(|e| e.is_current).map(|e| e.node));
 
         // Inline sidelines (ChessBase style): every node on the current path
-        // with 2+ children shows its off-path children — each with its
-        // (capped) main-line continuation — as indented rows under that move.
-        // Rendered *inside* the capped move-list scroll area, so
-        // variation-heavy games never grow the side panel's height.
+        // with 2+ children shows its off-path children as indented rows under
+        // that move — compact mode shows the alternative + its main-line
+        // continuation; expanded mode (the "vars" toggle) shows the sideline's
+        // full sub-variation subtree, bounded in depth and rows. Rendered
+        // *inside* the capped move-list scroll area, so variation-heavy games
+        // never grow the side panel's height.
+        let expanded = self.sidelines_expanded;
         let sidelines: Vec<SidelineRow> = self
             .board
             .as_ref()
@@ -884,9 +908,18 @@ impl App {
                         if Some(c) == successor {
                             continue; // the active line already shows it
                         }
-                        // The sideline's displayed line + its full (uncapped)
-                        // line for the hover tooltip.
-                        let chain = b.sideline_line(c, SIDELINE_MAX_PLY).0;
+                        // The sideline's rows: (node, depth, ancestors).
+                        let rows: Vec<(usize, usize, Vec<usize>)> = if expanded {
+                            b.sideline_tree(c, SIDELINE_MAX_DEPTH, SIDELINE_MAX_SIDELINE_ROWS)
+                        } else {
+                            let chain = b.sideline_line(c, SIDELINE_MAX_PLY).0;
+                            chain
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &n)| (n, i, chain[..=i].to_vec()))
+                                .collect()
+                        };
+                        // Full (uncapped) main line for the hover tooltip.
                         let full_line = b
                             .sideline_line(c, usize::MAX)
                             .0
@@ -894,19 +927,20 @@ impl App {
                             .map(|&n| b.nodes[n].san.clone().unwrap_or_else(|| "?".to_string()))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        for (depth, &n) in chain.iter().enumerate() {
-                            let cn = &b.nodes[n];
+                        for (n, depth, ancestors) in &rows {
+                            let cn = &b.nodes[*n];
+                            let root = *depth == 0;
                             out.push(SidelineRow {
                                 branch: ni,
-                                chain: chain.clone(),
-                                depth: depth as u32,
+                                ancestors: ancestors.clone(),
+                                depth: *depth as u32,
                                 number: cn.ply.div_ceil(2),
                                 after,
                                 san: cn.san.clone().unwrap_or_else(|| "?".to_string()),
                                 white: cn.ply % 2 == 1,
-                                is_main: depth == 0 && main == Some(c),
+                                is_main: root && main == Some(c),
                                 full_line: full_line.clone(),
-                                comment: if depth == 0 { cn.comment.clone() } else { None },
+                                comment: if root { cn.comment.clone() } else { None },
                             });
                         }
                     }
@@ -931,29 +965,43 @@ impl App {
                 // scrolling of the list alone instead of fighting it every frame.
                 let follow = self.last_moves_current != Some(current);
 
-                // Variation combo: only rendered when the position branches
-                // (≥2 alternatives). The current line's move is marked; the
-                // main line is flagged so sidelines are recognizable.
-                if let Some(m) = &menu {
-                    let selected_label = m
-                        .entries
-                        .iter()
-                        .find(|e| e.is_current)
-                        .or_else(|| m.entries.first())
-                        .map(|e| e.label(m.main))
-                        .unwrap_or_default();
-                    let resp = egui::ComboBox::from_id_salt("variations")
-                        .selected_text(format!("Var: {selected_label}"))
-                        .show_ui(ui, |ui| {
-                            for e in &m.entries {
-                                if ui.selectable_label(e.is_current, e.label(m.main)).clicked() {
-                                    var_choice = Some(e.node);
-                                }
-                            }
-                        });
-                    resp.response.on_hover_text(
-                        "Alternative moves at this position\nCycle: Ctrl+←/→ or , / .",
-                    );
+                // Variation controls: the combo (when the position branches,
+                // ≥2 alternatives) plus the sideline expand/collapse toggle.
+                // The row only exists when there is something to vary, so the
+                // layout guards (no-variation fixtures) are untouched.
+                if menu.is_some() || !sidelines.is_empty() {
+                    ui.horizontal(|ui| {
+                        if let Some(m) = &menu {
+                            let selected_label = m
+                                .entries
+                                .iter()
+                                .find(|e| e.is_current)
+                                .or_else(|| m.entries.first())
+                                .map(|e| e.label(m.main))
+                                .unwrap_or_default();
+                            let resp = egui::ComboBox::from_id_salt("variations")
+                                .selected_text(format!("Var: {selected_label}"))
+                                .show_ui(ui, |ui| {
+                                    for e in &m.entries {
+                                        if ui
+                                            .selectable_label(e.is_current, e.label(m.main))
+                                            .clicked()
+                                        {
+                                            var_choice = Some(e.node);
+                                        }
+                                    }
+                                });
+                            resp.response.on_hover_text(
+                                "Alternative moves at this position\nCycle: Ctrl+←/→ or , / .",
+                            );
+                        }
+                        let toggle = ui.toggle_value(&mut self.sidelines_expanded, "vars");
+                        self.sideline_toggle_rect = Some(toggle.rect);
+                        toggle
+                            .on_hover_text("Expand sidelines to show their sub-variations inline");
+                    });
+                } else {
+                    self.sideline_toggle_rect = None;
                 }
 
                 egui::ScrollArea::vertical()
@@ -1587,19 +1635,20 @@ fn default_threads() -> u32 {
 }
 
 /// Load persisted preferences from the config file: (show_game_list,
-/// games_panel_width, engine_threads, engine_hash). Missing keys fall back
-/// to the defaults.
-fn load_prefs() -> (bool, Option<f32>, u32, u32) {
+/// games_panel_width, engine_threads, engine_hash, sidelines_expanded).
+/// Missing keys fall back to the defaults.
+fn load_prefs() -> (bool, Option<f32>, u32, u32, bool) {
     load_prefs_from(&config_path())
 }
 
 /// Path-explicit variant (tests use this to avoid racing over the
 /// process-global `PGNREADER_CONFIG` env var).
-fn load_prefs_from(path: &Option<std::path::PathBuf>) -> (bool, Option<f32>, u32, u32) {
+fn load_prefs_from(path: &Option<std::path::PathBuf>) -> (bool, Option<f32>, u32, u32, bool) {
     let mut show = true;
     let mut width = None;
     let mut threads = default_threads();
     let mut hash = DEFAULT_HASH_MB;
+    let mut expanded = true;
     if let Some(path) = path {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
@@ -1611,24 +1660,28 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> (bool, Option<f32>, u32
                     threads = v.trim().parse().unwrap_or(threads);
                 } else if let Some(v) = line.strip_prefix("engine_hash=") {
                     hash = v.trim().parse().unwrap_or(hash);
+                } else if let Some(v) = line.strip_prefix("sidelines_expanded=") {
+                    expanded = v.trim() == "true";
                 }
             }
         }
     }
-    (show, width, threads, hash)
+    (show, width, threads, hash, expanded)
 }
 
-fn save_prefs(show: bool, width: Option<f32>, threads: u32, hash: u32) {
-    save_prefs_to(&config_path(), show, width, threads, hash)
+fn save_prefs(show: bool, width: Option<f32>, threads: u32, hash: u32, expanded: bool) {
+    save_prefs_to(&config_path(), show, width, threads, hash, expanded)
 }
 
 /// Path-explicit variant (see [`load_prefs_from`]).
+#[allow(clippy::too_many_arguments)]
 fn save_prefs_to(
     path: &Option<std::path::PathBuf>,
     show: bool,
     width: Option<f32>,
     threads: u32,
     hash: u32,
+    expanded: bool,
 ) {
     let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
@@ -1640,6 +1693,7 @@ fn save_prefs_to(
     }
     text += &format!("engine_threads={}\n", threads);
     text += &format!("engine_hash={}\n", hash);
+    text += &format!("sidelines_expanded={}\n", expanded);
     let _ = std::fs::write(path, text);
 }
 
@@ -1675,17 +1729,18 @@ impl VariationEntry {
     }
 }
 
-/// One inline sideline row: one ply of an off-path alternative's displayed
-/// line, rendered under the move it branches from (ChessBase style). The
-/// sideline's root alternative gets the `└` marker; continuation plies are
-/// indented weak rows. Clicking any row jumps into the sideline at that ply.
+/// One inline sideline row: one node of an off-path alternative's displayed
+/// subtree, rendered under the move it branches from (ChessBase style). The
+/// sideline's root alternative gets the `└` marker; deeper rows are indented
+/// weak rows. Clicking any row jumps into the sideline at that node.
 struct SidelineRow {
     /// The path node whose children include the sideline's root (the row
     /// block this belongs to).
     branch: usize,
-    /// The sideline's full displayed chain (root alternative first).
-    chain: Vec<usize>,
-    /// Position within `chain` (0 = the alternative move itself).
+    /// Path from the sideline's root to this row's node (inclusive) — the
+    /// chain `select_sideline` replays to jump here.
+    ancestors: Vec<usize>,
+    /// Tree depth within the sideline's subtree (0 = the alternative move).
     depth: u32,
     /// Move number shown on the row.
     number: u32,
@@ -1713,9 +1768,9 @@ fn sideline_row_ui(
     let root = s.depth == 0;
     ui.horizontal(|ui| {
         if !root {
-            // Indent continuation plies under the └ root row (the labels are
-            // monospace, so two spaces keep the columns aligned).
-            ui.label(RichText::new("  ").weak());
+            // Indent deeper rows under the └ root row (the labels are
+            // monospace, so two spaces per level keep the columns aligned).
+            ui.label(RichText::new(" ".repeat(s.depth as usize * 2)).weak());
         }
         ui.label(RichText::new(format!("{}.", s.number)).monospace().weak());
         for column in 0..2 {
@@ -1740,7 +1795,7 @@ fn sideline_row_ui(
                     let r = r.on_hover_text(hint);
                     label_rect = r.rect;
                     if r.clicked() {
-                        choice = Some((s.branch, s.chain[..=s.depth as usize].to_vec()));
+                        choice = Some((s.branch, s.ancestors.clone()));
                     }
                 } else {
                     ui.label(" ");
@@ -2538,11 +2593,11 @@ mod tests {
             app.board.as_mut().unwrap().forward();
         }
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
-        assert_eq!(app.sideline_count, 7, "a6 + Nf6 sidelines with lines");
+        assert_eq!(app.sideline_count, 8, "a6 + Nf6 sidelines with lines");
         assert_eq!(
             app.sideline_sans,
             vec![
-                "a6", "Ba4", "Nf6", "O-O", // a6 follows the mainline (capped at 4)
+                "a6", "Ba4", "Nf6", "O-O", "Be7", // a6 follows the mainline (depth-capped)
                 "Nf6", "Ba4", "Nd4", // the Nf6 sideline's own line
             ]
         );
@@ -2572,8 +2627,8 @@ mod tests {
             assert_eq!(b.path.len(), depth_before + 1, "path extended into it");
         }
         // After entering, the other branch (a6) shows with its line.
-        assert_eq!(app.sideline_count, 4);
-        assert_eq!(app.sideline_sans, vec!["a6", "Ba4", "Nf6", "O-O"]);
+        assert_eq!(app.sideline_count, 5);
+        assert_eq!(app.sideline_sans, vec!["a6", "Ba4", "Nf6", "O-O", "Be7"]);
 
         // Clicking a *continuation* ply jumps into the sideline that deep:
         // back on the mainline's a6, click the Nd4 row of the Nf6 sideline.
@@ -2701,21 +2756,85 @@ mod tests {
         );
         let _ = std::fs::remove_file(cfg.as_ref().unwrap());
 
-        save_prefs_to(&cfg, true, Some(321.0), 7, 512);
-        let (show, width, threads, hash) = load_prefs_from(&cfg);
+        save_prefs_to(&cfg, true, Some(321.0), 7, 512, false);
+        let (show, width, threads, hash, expanded) = load_prefs_from(&cfg);
         assert!(show);
         assert_eq!(width, Some(321.0));
         assert_eq!(threads, 7);
         assert_eq!(hash, 512);
+        assert!(!expanded);
 
         // Missing file -> defaults.
         let _ = std::fs::remove_file(cfg.as_ref().unwrap());
-        let (show, width, threads, hash) = load_prefs_from(&cfg);
+        let (show, width, threads, hash, expanded) = load_prefs_from(&cfg);
         assert!(show);
         assert_eq!(width, None);
         assert_eq!(threads, default_threads());
         assert_eq!(hash, DEFAULT_HASH_MB);
         assert!((1..=16).contains(&threads));
+        assert!(expanded, "sidelines default to expanded");
+    }
+
+    /// `[FEN]`-free fixture whose Nf6 sideline contains its own sub-variation
+    /// branch: `(3...Nf6 4.Ba4 (4.d4 exd4 5.c3) 4...Nd4)`.
+    const SUBVAR_PGN: &str = "[Event \"subvar\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+        1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 (4.d4 exd4 5.c3) 4...Nd4) 4.Ba4 Nf6 *\n";
+
+    /// Expanded sidelines show the alternative's full sub-variation subtree
+    /// (bounded); the "vars" toggle switches to the compact root + main-line
+    /// view; clicking a deep row jumps into the sideline at that node.
+    #[test]
+    fn variation_sidelines_expand_sub_variations() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-subvar-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(SUBVAR_PGN);
+
+        // Expanded by default: the Nf6 sideline shows its whole subtree —
+        // Nf6 → Ba4 → Nd4, then the d4 branch → exd4 → c3.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.sidelines_expanded, "expanded by default");
+        assert_eq!(app.sideline_count, 6);
+        assert_eq!(
+            app.sideline_sans,
+            vec!["Nf6", "Ba4", "Nd4", "d4", "exd4", "c3"]
+        );
+        assert_eq!(app.sideline_depths, vec![0, 1, 2, 1, 2, 3]);
+
+        // Compact mode: root + main-line chain only (the longest branch is
+        // the d4 line: Nf6 → d4 → exd4 → c3).
+        app.sidelines_expanded = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 4);
+        assert_eq!(app.sideline_sans, vec!["Nf6", "d4", "exd4", "c3"]);
+
+        // Clicking the "vars" toggle flips back to expanded.
+        let rect = app.sideline_toggle_rect.expect("toggle rect recorded");
+        click_at(&ctx, &mut app, rect.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.sidelines_expanded, "toggle click flips to expanded");
+        assert_eq!(app.sideline_count, 6);
+
+        // Clicking the deep exd4 row (depth 2 of the d4 branch) jumps into
+        // the sideline at that node.
+        let idx = app
+            .sideline_sans
+            .iter()
+            .position(|s| s == "exd4")
+            .expect("exd4 row");
+        let rect = app.sideline_rects[idx];
+        click_at(&ctx, &mut app, rect.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current().san.as_deref(), Some("exd4"));
+            assert_eq!(b.path.len(), 9, "root + 5 plies to Bb5 + Nf6 + d4 + exd4");
+        }
     }
 
     /// The Engine panel must render one row per MultiPV line. `poll_engine`

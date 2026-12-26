@@ -418,6 +418,47 @@ impl BoardState {
         }
     }
 
+    /// Rows of a sideline's full subtree for the expanded sideline view:
+    /// `(node, depth, ancestors)` in pre-order (a node's children follow it,
+    /// in tree order — the PGN mainline first), bounded by `max_depth` and
+    /// `max_rows`. `ancestors` is the path from the sideline root to `node`
+    /// (inclusive), so any row can reroute the game via `select_sideline`.
+    pub fn sideline_tree(
+        &self,
+        node: usize,
+        max_depth: usize,
+        max_rows: usize,
+    ) -> Vec<(usize, usize, Vec<usize>)> {
+        let mut out = Vec::new();
+        self.sideline_tree_dfs(node, 0, Vec::new(), max_depth, max_rows, &mut out);
+        out
+    }
+
+    fn sideline_tree_dfs(
+        &self,
+        node: usize,
+        depth: usize,
+        mut path: Vec<usize>,
+        max_depth: usize,
+        max_rows: usize,
+        out: &mut Vec<(usize, usize, Vec<usize>)>,
+    ) {
+        if out.len() >= max_rows {
+            return;
+        }
+        path.push(node);
+        out.push((node, depth, path.clone()));
+        if depth >= max_depth {
+            return;
+        }
+        for &c in &self.nodes[node].children {
+            self.sideline_tree_dfs(c, depth + 1, path.clone(), max_depth, max_rows, out);
+            if out.len() >= max_rows {
+                return;
+            }
+        }
+    }
+
     /// A sideline's displayed line: `node` plus its main-line continuation
     /// (the longest child at each step), at most `max_ply` moves. The second
     /// element is true when the line was truncated (more moves remain beyond
@@ -771,6 +812,57 @@ mod tests {
         b.reset();
         b.selected = Some(shakmaty::Square::E7);
         assert!(b.play_role(shakmaty::Square::E7, Role::Rook).is_err());
+    }
+
+    /// Sub-variations inside a sideline: `(3...Nf6 4.Ba4 (4.d4 exd4 5.c3)
+    /// 4...Nd4)` — the Nf6 sideline itself contains a branch (4.Ba4 vs
+    /// 4.d4), the d4 line having its own continuation. (The sub-variation
+    /// can't contain ...Nf6: after 3...Nf6 the g8-knight is already on f6.)
+    const SUBVAR_PGN: &str = "[Event \"subvar\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+        1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 (4.d4 exd4 5.c3) 4...Nd4) 4.Ba4 Nf6 *\n";
+
+    #[test]
+    fn sideline_tree_covers_sub_variations_bounded() {
+        let games = crate::pgn::parse(SUBVAR_PGN).unwrap();
+        let b = BoardState::from_game(&games[0]).unwrap();
+
+        // The Nf6 sideline's subtree at the end position.
+        let bb5 = b
+            .nodes
+            .iter()
+            .position(|n| n.san.as_deref() == Some("Bb5"))
+            .unwrap();
+        let nf6 = node_with_san(&b, "Nf6", "Bb5");
+
+        let tree = b.sideline_tree(nf6, 4, 12);
+        let sans: Vec<&str> = tree
+            .iter()
+            .map(|&(n, _, _)| b.nodes[n].san.as_deref().unwrap())
+            .collect();
+        // Pre-order, mainline branch first: Nf6 → Ba4 → Nd4, then the d4
+        // branch → exd4 → c3.
+        assert_eq!(sans, vec!["Nf6", "Ba4", "Nd4", "d4", "exd4", "c3"]);
+        let depths: Vec<usize> = tree.iter().map(|&(_, d, _)| d).collect();
+        assert_eq!(depths, vec![0, 1, 2, 1, 2, 3]);
+        // Ancestors reroute correctly: the exd4 row's ancestors are
+        // [Nf6, d4, exd4] — replaying them from the branch lands on exd4.
+        let exd4_row = tree
+            .iter()
+            .position(|&(n, _, _)| b.nodes[n].san.as_deref() == Some("exd4"))
+            .unwrap();
+        let games2 = crate::pgn::parse(SUBVAR_PGN).unwrap();
+        let mut b2 = BoardState::from_game(&games2[0]).unwrap();
+        assert!(b2.select_sideline(bb5, &tree[exd4_row].2));
+        assert_eq!(b2.current().san.as_deref(), Some("exd4"));
+
+        // Bounds hold: depth cap stops recursion, row cap stops emission.
+        assert_eq!(b.sideline_tree(nf6, 1, 12).len(), 3); // Nf6 + its 2 children
+        assert_eq!(b.sideline_tree(nf6, 4, 4).len(), 4);
+        // The compact chain follows the longest branch (the d4 line).
+        let (chain, truncated) = b.sideline_line(nf6, 4);
+        assert_eq!(chain.len(), 4);
+        assert!(!truncated, "c3 ends the chain at a leaf");
     }
 
     #[test]
