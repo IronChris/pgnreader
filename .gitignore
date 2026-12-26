@@ -1,1 +1,5 @@
 target/
+
+# Local session/handoff docs — kept out of the public repo
+handoff.md
+NEXT_SESSION_PROMPT.md
