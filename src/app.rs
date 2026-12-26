@@ -7,6 +7,7 @@
 //! Interaction model (lichess-like):
 //! * click a piece to select it (legal destinations are highlighted),
 //! * click a destination to play it — off-mainline moves create branches,
+//!   pawn moves to the promotion rank open a piece picker (Q/R/N/B),
 //! * click a move in the list to jump there,
 //! * arrow keys step through the game,
 //! * ChessBase-style variation browser: a combo box in the Moves panel lists
@@ -142,6 +143,15 @@ pub struct App {
     /// list scroll the current entry into view on the next frame.
     games_scroll_request: bool,
     board: Option<BoardState>,
+    /// A pawn move to the promotion rank awaiting a piece choice (the
+    /// picker window is open).
+    pending_promotion: Option<PendingPromotion>,
+    /// Promotion-picker metrics for the headless tests: whether the picker
+    /// is open, and the on-screen rects of its Q/R/N/B buttons.
+    promo_pending: bool,
+    promo_rects: Vec<egui::Rect>,
+    /// Screen rect of the board (headless tests compute square centers).
+    board_rect: Option<egui::Rect>,
     /// True when a system font with chess glyphs was loaded; otherwise
     /// pieces are drawn as letters.
     uses_chess_font: bool,
@@ -186,6 +196,10 @@ impl App {
             last_saved_prefs: (saved_show, saved_width),
             games_scroll_request: false,
             board: None,
+            pending_promotion: None,
+            promo_pending: false,
+            promo_rects: Vec::new(),
+            board_rect: None,
             uses_chess_font,
             engine: None,
             engine_enabled: false,
@@ -346,6 +360,12 @@ impl App {
                     if i.key_pressed(egui::Key::Period) {
                         board.cycle_alternative(1);
                     }
+                }
+                // Escape closes the promotion picker.
+                if i.key_pressed(egui::Key::Escape) && self.pending_promotion.is_some() {
+                    self.pending_promotion = None;
+                }
+                if let Some(board) = self.board.as_mut() {
                     if i.key_pressed(egui::Key::Home) {
                         board.reset();
                     }
@@ -1103,6 +1123,7 @@ impl App {
                 // board
                 let (rect, response) = ui
                     .allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::click());
+                self.board_rect = Some(rect);
                 let clicked = handle_board_painting(
                     ui,
                     board,
@@ -1116,14 +1137,94 @@ impl App {
                     if board.selected == Some(square) {
                         board.selected = None;
                     } else if board.selected.is_some() {
-                        let _ = board.play(square);
+                        let from = board.selected.expect("just checked");
+                        let choices = board.promotion_choices(from, square);
+                        if choices.is_empty() {
+                            let _ = board.play(square);
+                        } else if self.pending_promotion.is_none() {
+                            // Promotion: open the piece picker instead of
+                            // auto-queening.
+                            let white = board
+                                .position()
+                                .board()
+                                .piece_at(from)
+                                .map(|p| p.color == Color::White)
+                                .unwrap_or(false);
+                            self.pending_promotion = Some(PendingPromotion {
+                                from,
+                                to: square,
+                                white,
+                            });
+                            board.selected = None;
+                        }
                     } else if piece_is_mine(board, square) {
                         board.selected = Some(square);
                     }
                 }
             });
         });
+
+        // Promotion picker: centered window with the four piece glyphs
+        // (colored like the promoting side). Cancel or Escape dismisses.
+        if let Some(pending) = self.pending_promotion {
+            let mut chosen = None;
+            let mut cancel = false;
+            let mut rects = Vec::new();
+            egui::Window::new("Promote pawn")
+                .id(egui::Id::new("promotion_picker"))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for role in [Role::Queen, Role::Rook, Role::Knight, Role::Bishop] {
+                            let glyph = GLYPHS[usize::from(role) - 1];
+                            let color = if pending.white {
+                                WHITE_PIECE
+                            } else {
+                                BLACK_PIECE
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(glyph.to_string()).size(28.0).color(color),
+                            )
+                            .min_size(egui::vec2(44.0, 44.0));
+                            let r = ui.add(btn);
+                            rects.push(r.rect);
+                            if r.clicked() {
+                                chosen = Some(role);
+                            }
+                        }
+                    });
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            self.promo_rects = rects;
+            if cancel {
+                self.pending_promotion = None;
+            } else if let Some(role) = chosen {
+                if let Some(b) = self.board.as_mut() {
+                    // Never lose the move: fall back to auto-queen if the
+                    // role somehow became illegal.
+                    if b.play_promotion(pending.from, pending.to, role).is_err() {
+                        // Queen is always a legal promotion when any is.
+                        let _ = b.play_promotion(pending.from, pending.to, Role::Queen);
+                    }
+                }
+                self.pending_promotion = None;
+            }
+        }
+        self.promo_pending = self.pending_promotion.is_some();
     }
+}
+
+/// A pawn move to the promotion rank awaiting a piece choice.
+#[derive(Debug, Clone, Copy)]
+struct PendingPromotion {
+    from: Square,
+    to: Square,
+    /// True when the promoting pawn is White (picker glyph color).
+    white: bool,
 }
 
 /// True if `square` holds a piece of the side to move.
@@ -2021,6 +2122,12 @@ mod tests {
 
     // -- variation browser ------------------------------------------------------
 
+    /// `[FEN]` fixture: white pawn on e7, e8 empty — one click from
+    /// promoting (black king on h8; f8 would be an illegal position).
+    const PROMO_PGN: &str = "[Event \"promo\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
+        [FEN \"7k/4P3/8/8/8/8/8/4K3 w - - 0 1\"]\n\n*\n";
+
     /// Synthetic PGN with a Berlin-style sideline: after 3.Bb5 the game
     /// continues 3...a6 (main) with (3...Nf6 ...) as the sideline. Used by
     /// the variation-browser tests below (always runs — no external fixture).
@@ -2292,6 +2399,82 @@ mod tests {
             app.side_content_h,
             app.side_view_h
         );
+    }
+
+    /// Promotion picker: clicking a pawn to the promotion rank opens the
+    /// picker instead of auto-queening; choosing a piece plays that
+    /// promotion (board + move list), and Escape cancels without moving.
+    /// Uses a `[FEN]` fixture (pawn on e7) so the whole flow is simulated
+    /// with real clicks on the board and the picker buttons.
+    #[test]
+    fn promotion_picker_opens_and_promotes() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-promo-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(PROMO_PGN);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Square centers from the recorded board rect (board not flipped).
+        let board_rect = app.board_rect.expect("board rect recorded");
+        let cell = board_rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            board_rect.min
+                + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        let e7 = center(4, 6);
+        let e8 = center(4, 7);
+
+        // Click e7 (select pawn), then e8 -> picker opens, no auto-queen.
+        click_at(&ctx, &mut app, e7);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert_eq!(app.board.as_ref().unwrap().selected, Some(Square::E7));
+        click_at(&ctx, &mut app, e8);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.promo_pending, "picker must open on a promotion");
+        assert_eq!(app.promo_rects.len(), 4, "Q/R/N/B buttons");
+        assert_eq!(
+            app.board.as_ref().unwrap().current().ply,
+            0,
+            "the move must wait for the choice (no auto-queen)"
+        );
+
+        // Escape cancels: picker closes, pawn stays on e7.
+        press_key(&ctx, &mut app, egui::Key::Escape, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(!app.promo_pending, "Escape must close the picker");
+        assert_eq!(app.board.as_ref().unwrap().current().ply, 0);
+
+        // Reopen and pick the knight (third button): e8=N underpromotion.
+        click_at(&ctx, &mut app, e7);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        click_at(&ctx, &mut app, e8);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.promo_pending);
+        let knight_btn = app.promo_rects[2].center();
+        click_at(&ctx, &mut app, knight_btn);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(!app.promo_pending, "picker closes after the choice");
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current().ply, 1, "promotion played");
+            assert_eq!(
+                b.current().san.as_deref(),
+                Some("e8=N"),
+                "knight underpromotion via the picker"
+            );
+            // The move list follows: one row, e8=N.
+            let table = b.move_table();
+            assert_eq!(table.len(), 1);
+            assert_eq!(
+                table[0].white.as_ref().unwrap().san,
+                "e8=N",
+                "move list shows the promotion"
+            );
+        }
     }
 
     /// Free-play branches (not just PGN variations) must show in the combo:

@@ -250,10 +250,47 @@ impl BoardState {
     }
 
     /// Play a user move from the selected square to `to`. Promotions
-    /// auto-queen (a promotion picker is a future improvement).
-    /// Replays an existing child node when the same move was already played
-    /// from this position (no duplicate branches).
+    /// auto-queen; use [`promotion_choices`] + [`play_role`] to let the user
+    /// pick the piece (the UI does). Replays an existing child node when the
+    /// same move was already played from this position (no duplicate
+    /// branches).
     pub fn play(&mut self, to: Square) -> Result<(), String> {
+        self.play_inner(to, None)
+    }
+
+    /// Play a user move choosing the promotion piece explicitly (the move
+    /// must be one of [`promotion_choices`]); errors for non-promotion
+    /// moves or an illegal role. Dedup works per role (the UCI carries the
+    /// promotion suffix), so e8=N and e8=Q are distinct branches.
+    pub fn play_role(&mut self, to: Square, role: Role) -> Result<(), String> {
+        self.play_inner(to, Some(role))
+    }
+
+    /// Play a promotion with an explicit origin square. The picker UI clears
+    /// the board selection while its window is open, so [`play_role`]'s
+    /// selected-square origin is not available here.
+    pub fn play_promotion(&mut self, from: Square, to: Square, role: Role) -> Result<(), String> {
+        self.selected = Some(from);
+        self.play_inner(to, Some(role))
+    }
+
+    /// Roles a pawn on `from` can promote to when moving to `to`. Empty for
+    /// every non-promotion move.
+    pub fn promotion_choices(&self, from: Square, to: Square) -> Vec<Role> {
+        let mut roles = Vec::new();
+        for m in self.position().legal_moves() {
+            if m.from() == Some(from) && m.to() == to {
+                if let Some(r) = m.promotion() {
+                    if !roles.contains(&r) {
+                        roles.push(r);
+                    }
+                }
+            }
+        }
+        roles
+    }
+
+    fn play_inner(&mut self, to: Square, role: Option<Role>) -> Result<(), String> {
         let from = match self.selected {
             Some(f) => f,
             None => return Ok(()),
@@ -271,7 +308,16 @@ impl BoardState {
             self.selected = None;
             return Err("not a legal move".to_string());
         }
-        let mv = if candidates.len() > 1 {
+        let mv = if let Some(role) = role {
+            match candidates.iter().find(|m| m.promotion() == Some(role)) {
+                Some(&m) => m,
+                None => {
+                    self.selected = None;
+                    return Err("not a promotion to that piece".to_string());
+                }
+            }
+        } else if candidates.len() > 1 {
+            // auto-queen fallback (programmatic callers / tests)
             candidates
                 .iter()
                 .find(|m| m.promotion() == Some(Role::Queen))
@@ -632,6 +678,56 @@ mod tests {
 
         // Selecting a non-alternative child is rejected.
         assert!(!b.select_alternative(0), "root node is not an alternative");
+    }
+
+    /// PGN with a `[FEN]` start: white pawn on e7, e8 empty — one click
+    /// away from promoting (black king on h8: the e7 pawn attacks f8, so
+    /// f8 would be an illegal position). Shared by the promotion tests.
+    const PROMO_PGN: &str = "[Event \"promo\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
+        [FEN \"7k/4P3/8/8/8/8/8/4K3 w - - 0 1\"]\n\n*\n";
+
+    #[test]
+    fn promotion_roles_and_per_role_dedup() {
+        let games = crate::pgn::parse(PROMO_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+
+        // e7-e8 offers all four promotion roles; other moves offer none.
+        b.selected = Some(shakmaty::Square::E7);
+        let choices = b.promotion_choices(shakmaty::Square::E7, shakmaty::Square::E8);
+        assert_eq!(choices.len(), 4);
+        for r in [Role::Queen, Role::Rook, Role::Knight, Role::Bishop] {
+            assert!(choices.contains(&r), "missing promotion role {r:?}");
+        }
+        assert!(b
+            .promotion_choices(shakmaty::Square::E1, shakmaty::Square::D2)
+            .is_empty());
+
+        // Underpromotion: play_role picks the knight.
+        b.play_role(shakmaty::Square::E8, Role::Knight).unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("e8=N"));
+
+        // A different role is its own branch (dedup is per role, UCI carries
+        // the promotion suffix).
+        let after_n = b.nodes.len();
+        b.reset();
+        b.selected = Some(shakmaty::Square::E7);
+        b.play_role(shakmaty::Square::E8, Role::Queen).unwrap();
+        assert_eq!(b.nodes.len(), after_n + 1, "e8=Q is its own branch");
+        assert_eq!(b.current().san.as_deref(), Some("e8=Q+"));
+
+        // Auto-queen via play() reuses the existing e8=Q branch.
+        let after_q = b.nodes.len();
+        b.reset();
+        b.selected = Some(shakmaty::Square::E7);
+        b.play(shakmaty::Square::E8).unwrap();
+        assert_eq!(b.nodes.len(), after_q, "auto-queen dedups");
+        assert_eq!(b.current().san.as_deref(), Some("e8=Q+"));
+
+        // A role that isn't offered is rejected.
+        b.reset();
+        b.selected = Some(shakmaty::Square::E7);
+        assert!(b.play_role(shakmaty::Square::E7, Role::Rook).is_err());
     }
 
     #[test]
