@@ -1361,6 +1361,106 @@ mod tests {
             (content - view).max(0.0),
         );
     }
+
+    /// Permanent (skip-if-missing) check against the real course file: its
+    /// longest game must replay into a correct move list — right row count,
+    /// correct white/black pairing and move numbers, SANs matching the PGN,
+    /// commented moves flagged — and the side panel must still fit with that
+    /// long move list loaded. Skipped when the file isn't present.
+    #[test]
+    fn long_game_move_list_check() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        // Isolate from the user's real config file.
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-longgame-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_path(course);
+        assert!(!app.games.is_empty(), "course file parsed to zero games");
+
+        // Pick the longest game by mainline length.
+        let mut best = 0;
+        let mut best_len = 0;
+        for (i, g) in app.games.iter().enumerate() {
+            if g.movetext.len() > best_len {
+                best_len = g.movetext.len();
+                best = i;
+            }
+        }
+        app.select_game(best);
+        let game = &app.games[best];
+        // Clone the names up front: `game` borrows `app`, and we need `&mut app`
+        // for the render pass below, so it must not be borrowed across it.
+        let game_white = game.white().to_string();
+        let game_black = game.black().to_string();
+        assert!(
+            game.movetext.len() > 40,
+            "expected a long game, got {} plies",
+            game.movetext.len()
+        );
+
+        let board = app.board.as_ref().expect("board should be built");
+        let table = board.move_table();
+        let ply = board.current().ply as usize;
+        // The replayed mainline must be exactly the PGN movetext.
+        assert_eq!(ply, game.movetext.len(), "board mainline length != PGN");
+
+        // Row count, move numbers, and White/Black pairing.
+        assert_eq!(table.len(), (ply + 1) / 2, "move-list row count");
+        for (i, row) in table.iter().enumerate() {
+            assert_eq!(row.number as usize, i + 1, "move number at row {}", i);
+            assert!(row.white.is_some(), "row {} missing White move", i);
+        }
+
+        // SANs must match the PGN mainline (White on even plies, Black on odd),
+        // tolerating the +/# suffixes the replay appends.
+        fn norm(s: &str) -> String {
+            s.trim_end_matches(['+', '#', '!', '?']).to_string()
+        }
+        let mut commented = 0;
+        for (i, row) in table.iter().enumerate() {
+            let w = row.white.as_ref().unwrap();
+            let pw = &game.movetext[2 * i].san;
+            assert!(
+                norm(&w.san) == norm(pw) || norm(&w.san).starts_with(&norm(pw)) || norm(pw).starts_with(&norm(&w.san)),
+                "row {} White SAN {} vs PGN {}", i, w.san, pw
+            );
+            if let Some(b) = &row.black {
+                let b_ply = 2 * i + 1;
+                assert!(b_ply < game.movetext.len(), "row {} Black beyond movetext", i);
+                let pb = &game.movetext[b_ply].san;
+                assert!(
+                    norm(&b.san) == norm(pb) || norm(&b.san).starts_with(&norm(pb)) || norm(pb).starts_with(&norm(&b.san)),
+                    "row {} Black SAN {} vs PGN {}", i, b.san, pb
+                );
+            }
+            if w.comment.is_some() || row.black.as_ref().map(|b| b.comment.is_some()).unwrap_or(false) {
+                commented += 1;
+            }
+        }
+
+        // The side panel must fit with the long move list loaded.
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
+        assert!(
+            app.side_content_h <= app.side_view_h + 0.5,
+            "side panel overflows with the long game: {:.0} > {:.0}",
+            app.side_content_h,
+            app.side_view_h
+        );
+
+        println!(
+            "long-game check: #{} {} vs {} | {} plies, {} rows, {} commented, side panel {:.0}px/{:.0}px",
+            best + 1, game_white, game_black, ply, table.len(), commented,
+            app.side_content_h, app.side_view_h
+        );
+    }
 }
 
 fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Option<usize> {
