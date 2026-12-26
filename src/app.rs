@@ -41,6 +41,12 @@ const PIECE_FONT: &str = "chess_pieces";
 /// its hint text) usable.
 const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
 
+/// Height caps for the side panel's two internal scroll areas. Together they
+/// set the worst-case side-panel height; `cap_headroom_guard` fails if growing
+/// either past the remaining headroom would reintroduce scrolling.
+const MOVE_LIST_MAX_HEIGHT: f32 = 280.0;
+const COMMENT_BOX_MAX_HEIGHT: f32 = 170.0;
+
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
 fn install_piece_font(ctx: &egui::Context) -> bool {
@@ -687,7 +693,7 @@ impl App {
                 let current = board.current_idx();
                 egui::ScrollArea::vertical()
                     .id_salt("moves")
-                    .max_height(280.0)
+                    .max_height(MOVE_LIST_MAX_HEIGHT)
                     .show(ui, |ui| {
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
@@ -773,7 +779,7 @@ impl App {
                     ui.label(RichText::new("COMMENT").strong().size(14.0).color(header));
                     egui::ScrollArea::vertical()
                         .id_salt("comment_box")
-                        .max_height(170.0)
+                        .max_height(COMMENT_BOX_MAX_HEIGHT)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.add(
@@ -1303,6 +1309,56 @@ mod tests {
              default, or the caps un-trimmed?)",
             content,
             view
+        );
+    }
+
+    /// Guard against scrolling sneaking back in: the move-list and comment-box
+    /// height caps share one fixed headroom budget inside the side panel. This
+    /// renders the worst case (both caps saturated) and asserts the panel still
+    /// fits. If either cap is grown past the remaining headroom the worst case
+    /// overflows and this fails. Prints the exact per-cap growth budget.
+    #[test]
+    fn cap_headroom_guard() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-capguard-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(&worst_case_pgn());
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
+
+        let view = app.side_view_h;
+        let content = app.side_content_h;
+        let headroom = view - content;
+
+        // The fixture must actually saturate the move-list cap, otherwise this
+        // guard wouldn't be exercising the capped state. (At the 14px font a
+        // 280px list shows ~14 rows; the fixture has 32.)
+        let move_rows = app.board.as_ref().map(|b| b.move_table().len()).unwrap_or(0);
+        assert!(
+            move_rows > 14,
+            "fixture should saturate the move-list cap (rows={})",
+            move_rows
+        );
+
+        println!(
+            "CAP GUARD: move_cap={}px comment_cap={}px | content={:.0}px view={:.0}px headroom={:.0}px (per-cap growth budget)",
+            MOVE_LIST_MAX_HEIGHT, COMMENT_BOX_MAX_HEIGHT, content, view, headroom
+        );
+
+        assert!(
+            headroom >= 0.0,
+            "move-list ({:.0}px) and/or comment-box ({:.0}px) cap grew past the \
+             available headroom — worst-case scrolling would return (content \
+             {:.0}px > view {:.0}px, overflow {:.0}px). Trim a cap or reclaim \
+             space elsewhere in the panel.",
+            MOVE_LIST_MAX_HEIGHT,
+            COMMENT_BOX_MAX_HEIGHT,
+            content,
+            view,
+            (content - view).max(0.0),
         );
     }
 }
