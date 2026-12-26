@@ -117,6 +117,11 @@ const MAX_SIDELINE_DEPTH: usize = 8;
 /// Rows allowed per sideline = depth × this (depth 4 → 12, the old cap).
 const SIDELINE_ROWS_PER_DEPTH: usize = 3;
 
+/// Safety row cap for a sideline the user explicitly expanded in full
+/// ("[+]" on its root row): renders the whole subtree, but never an
+/// unbounded number of rows.
+const SIDELINE_FULL_EXPAND_ROWS: usize = 500;
+
 /// Pointer travel (px) that turns a press on a piece into a drag.
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 
@@ -191,11 +196,20 @@ pub struct App {
     sideline_sans: Vec<String>,
     sideline_depths: Vec<u32>,
     sideline_rects: Vec<egui::Rect>,
+    /// Root node of each sideline row whose "[+]"/"[−]" full-expand button
+    /// was rendered (headless click tests target these).
+    sideline_expand_roots: Vec<usize>,
+    /// Rect of each "[+]"/"[−]" button (parallel to `sideline_expand_roots`).
+    sideline_expand_rects: Vec<egui::Rect>,
     /// Expand sidelines to their full sub-variation subtrees (vs the compact
     /// root + main-line chain). Persisted.
     sidelines_expanded: bool,
     /// How deep expanded sidelines nest (persisted `sideline_depth`).
     sideline_depth: usize,
+    /// Sideline root nodes the user expanded in full ("[+]"), rendered past
+    /// the depth slider. Keyed by node id, so cleared on game change
+    /// (session-only; not persisted).
+    expanded_sidelines: std::collections::HashSet<usize>,
     /// Rect of the "vars" expand/collapse toggle (headless click tests);
     /// None when no sideline row is rendered.
     sideline_toggle_rect: Option<egui::Rect>,
@@ -296,8 +310,11 @@ impl App {
             sideline_sans: Vec::new(),
             sideline_depths: Vec::new(),
             sideline_rects: Vec::new(),
+            sideline_expand_roots: Vec::new(),
+            sideline_expand_rects: Vec::new(),
             sidelines_expanded: saved.sidelines_expanded,
             sideline_depth: saved.sideline_depth,
+            expanded_sidelines: std::collections::HashSet::new(),
             sideline_toggle_rect: None,
             moves_scroll_offset: 0.0,
             moves_hovered_node: None,
@@ -369,6 +386,8 @@ impl App {
         self.engine_info = EngineInfo::default();
         // Force the move list to follow the (new) current move on the next frame.
         self.last_moves_current = None;
+        // Node ids are per-board; per-sideline full expansions no longer map.
+        self.expanded_sidelines.clear();
         if let Some(game) = self.games.get(self.game_index) {
             match BoardState::from_game(game) {
                 Ok(b) => {
@@ -978,6 +997,9 @@ impl App {
         let mut scroll_offset = 0.0_f32; // move-list scroll offset (metric)
         let mut hovered_node: Option<usize> = None; // hovered move/sideline (metric)
         let mut cell_rects: Vec<(usize, egui::Rect)> = Vec::new(); // move cell rects (metric)
+        let mut side_toggle: Option<usize> = None; // sideline root to expand/collapse
+        let mut expand_roots: Vec<usize> = Vec::new(); // roots with a [+]/[−] button
+        let mut expand_rects: Vec<egui::Rect> = Vec::new(); // their button rects
 
         // Variation browser: snapshot the alternatives around the current
         // position (siblings of the current move when the cursor sits inside
@@ -1035,17 +1057,25 @@ impl App {
                         if Some(c) == successor {
                             continue; // the active line already shows it
                         }
-                        // The sideline's rows: (node, depth, ancestors).
-                        let rows: Vec<(usize, usize, Vec<usize>)> = if expanded {
-                            b.sideline_tree(c, depth, depth * SIDELINE_ROWS_PER_DEPTH)
-                        } else {
+                        // Per-sideline on-demand expansion: a root the user
+                        // marked "[+]" renders its whole subtree (past the
+                        // depth slider, bounded by a safety row cap); otherwise
+                        // the global depth/row caps apply.
+                        let full = self.expanded_sidelines.contains(&c);
+                        let rows: Vec<(usize, usize, Vec<usize>)> = if !expanded {
                             let chain = b.sideline_line(c, SIDELINE_MAX_PLY).0;
                             chain
                                 .iter()
                                 .enumerate()
                                 .map(|(i, &n)| (n, i, chain[..=i].to_vec()))
                                 .collect()
+                        } else if full {
+                            b.sideline_tree(c, usize::MAX, SIDELINE_FULL_EXPAND_ROWS)
+                        } else {
+                            b.sideline_tree(c, depth, depth * SIDELINE_ROWS_PER_DEPTH)
                         };
+                        // Truncated = the subtree has nodes the caps hid.
+                        let truncated = expanded && rows.len() < b.subtree_size(c);
                         // Full (uncapped) main line for the hover tooltip.
                         let full_line = b
                             .sideline_line(c, usize::MAX)
@@ -1054,18 +1084,21 @@ impl App {
                             .map(|&n| b.nodes[n].san.clone().unwrap_or_else(|| "?".to_string()))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        for (n, depth, ancestors) in &rows {
+                        for (n, d, ancestors) in &rows {
                             let cn = &b.nodes[*n];
-                            let root = *depth == 0;
+                            let root = *d == 0;
                             out.push(SidelineRow {
                                 branch: ni,
+                                root: c,
                                 ancestors: ancestors.clone(),
-                                depth: *depth as u32,
+                                depth: *d as u32,
                                 number: cn.ply.div_ceil(2),
                                 after,
                                 san: cn.san.clone().unwrap_or_else(|| "?".to_string()),
                                 white: cn.ply % 2 == 1,
                                 is_main: root && main == Some(c),
+                                truncated: root && truncated,
+                                expanded_full: root && full,
                                 full_line: full_line.clone(),
                                 comment: if root { cn.comment.clone() } else { None },
                             });
@@ -1206,15 +1239,21 @@ impl App {
                             while side_cursor < sidelines.len()
                                 && sidelines[side_cursor].after <= row.number
                             {
-                                let (choice, rect, hovered) =
-                                    sideline_row_ui(ui, &sidelines[side_cursor]);
-                                if choice.is_some() {
-                                    side_choice = choice;
+                                let o = sideline_row_ui(ui, &sidelines[side_cursor]);
+                                if o.choice.is_some() {
+                                    side_choice = o.choice;
                                 }
-                                if hovered.is_some() {
-                                    hovered_node = hovered;
+                                if o.hovered.is_some() {
+                                    hovered_node = o.hovered;
                                 }
-                                side_rects.push(rect);
+                                if o.toggle.is_some() {
+                                    side_toggle = o.toggle;
+                                }
+                                if o.expand_rect != egui::Rect::NOTHING {
+                                    expand_roots.push(sidelines[side_cursor].root);
+                                    expand_rects.push(o.expand_rect);
+                                }
+                                side_rects.push(o.label_rect);
                                 side_cursor += 1;
                             }
                         }
@@ -1222,15 +1261,21 @@ impl App {
                         // the root, or a branch whose row is row 1) render
                         // after the last row.
                         while side_cursor < sidelines.len() {
-                            let (choice, rect, hovered) =
-                                sideline_row_ui(ui, &sidelines[side_cursor]);
-                            if choice.is_some() {
-                                side_choice = choice;
+                            let o = sideline_row_ui(ui, &sidelines[side_cursor]);
+                            if o.choice.is_some() {
+                                side_choice = o.choice;
                             }
-                            if hovered.is_some() {
-                                hovered_node = hovered;
+                            if o.hovered.is_some() {
+                                hovered_node = o.hovered;
                             }
-                            side_rects.push(rect);
+                            if o.toggle.is_some() {
+                                side_toggle = o.toggle;
+                            }
+                            if o.expand_rect != egui::Rect::NOTHING {
+                                expand_roots.push(sidelines[side_cursor].root);
+                                expand_rects.push(o.expand_rect);
+                            }
+                            side_rects.push(o.label_rect);
                             side_cursor += 1;
                         }
                         // Scroll the current move into view. Must happen inside
@@ -1257,6 +1302,8 @@ impl App {
         self.moves_scroll_offset = scroll_offset;
         self.moves_hovered_node = hovered_node;
         self.moves_cell_rects = cell_rects;
+        self.sideline_expand_roots = expand_roots;
+        self.sideline_expand_rects = expand_rects;
 
         if let Some(child) = var_choice {
             if let Some(board) = self.board.as_mut() {
@@ -1266,6 +1313,12 @@ impl App {
         if let Some((branch, chain)) = side_choice {
             if let Some(board) = self.board.as_mut() {
                 board.select_sideline(branch, &chain);
+            }
+        }
+        // Per-sideline on-demand expansion toggle ("[+]"/"[−]").
+        if let Some(root) = side_toggle {
+            if !self.expanded_sidelines.remove(&root) {
+                self.expanded_sidelines.insert(root);
             }
         }
         if let Some(target) = goto {
@@ -2143,6 +2196,9 @@ struct SidelineRow {
     /// The path node whose children include the sideline's root (the row
     /// block this belongs to).
     branch: usize,
+    /// The sideline's root node (the alternative move); keys the per-sideline
+    /// full expansion.
+    root: usize,
     /// Path from the sideline's root to this row's node (inclusive) — the
     /// chain `select_sideline` replays to jump here.
     ancestors: Vec<usize>,
@@ -2157,21 +2213,37 @@ struct SidelineRow {
     white: bool,
     /// Root row only: the alternative is the main line's child.
     is_main: bool,
+    /// Root row only: the sideline has descendants hidden by the depth/row
+    /// caps (a "[+]" expand affordance applies).
+    truncated: bool,
+    /// Root row only: the sideline is rendered in full (user-expanded).
+    expanded_full: bool,
     /// Hover text: the sideline's full (uncapped) line.
     full_line: String,
     comment: Option<String>,
 }
 
-/// Result of rendering one inline sideline row: the reroute choice (branch,
-/// chain prefix up to and including this row) when clicked, the label's rect
-/// (recorded for headless click tests), and the hovered node (hover metric).
-type SidelineRowOutcome = (Option<(usize, Vec<usize>)>, egui::Rect, Option<usize>);
+/// Result of rendering one inline sideline row.
+struct SidelineRowOutcome {
+    /// Reroute choice (branch, chain prefix) when the row label was clicked.
+    choice: Option<(usize, Vec<usize>)>,
+    /// The label's rect (recorded for headless click tests).
+    label_rect: egui::Rect,
+    /// The hovered node (hover metric).
+    hovered: Option<usize>,
+    /// The sideline root to expand/collapse when "[+]"/"[−]" was clicked.
+    toggle: Option<usize>,
+    /// The "[+]"/"[−]" button's rect (`Rect::NOTHING` when none rendered).
+    expand_rect: egui::Rect,
+}
 
 /// Render one inline sideline row.
 fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
     let mut choice = None;
     let mut label_rect = egui::Rect::NOTHING;
     let mut hovered = None;
+    let mut toggle = None;
+    let mut expand_rect = egui::Rect::NOTHING;
     let root = s.depth == 0;
     ui.horizontal(|ui| {
         if !root {
@@ -2212,8 +2284,32 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
                 }
             });
         }
+        // Per-sideline on-demand expansion: a truncated sideline offers "[+]"
+        // to render its whole subtree past the depth slider; an expanded one
+        // offers "[−]" to collapse back. Separate from the row's jump click.
+        if root && (s.truncated || s.expanded_full) {
+            let (label, hint) = if s.expanded_full {
+                ("[−]", "Collapse this sideline to the depth setting")
+            } else {
+                (
+                    "[+]",
+                    "Expand this sideline in full (past the depth setting)",
+                )
+            };
+            let btn = ui.small_button(label);
+            expand_rect = btn.rect;
+            if btn.on_hover_text(hint).clicked() {
+                toggle = Some(s.root);
+            }
+        }
     });
-    (choice, label_rect, hovered)
+    SidelineRowOutcome {
+        choice,
+        label_rect,
+        hovered,
+        toggle,
+        expand_rect,
+    }
 }
 
 /// Scroll animation for the move-list auto-follow. egui already eases
@@ -3553,6 +3649,63 @@ mod tests {
             vec!["Nf6", "Ba4", "Nd4", "d4", "exd4"],
             "depth 2 clips the depth-3 c3"
         );
+    }
+
+    /// On-demand sideline rendering past the depth slider: a sideline clipped
+    /// by the depth cap shows a "[+]" on its root row; clicking it (a real
+    /// simulated click on the button) renders the sideline's whole subtree,
+    /// and "[−]" collapses it back.
+    #[test]
+    fn sideline_on_demand_full_expand() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-onexpand-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(SUBVAR_PGN);
+        assert!(app.sidelines_expanded);
+
+        // Depth 2 clips the d4 branch's c3 (depth 3), so its sideline root
+        // (Nf6) is truncated and offers a "[+]".
+        app.sideline_depth = 2;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 5, "depth 2 clips c3");
+        assert_eq!(
+            app.sideline_expand_roots.len(),
+            1,
+            "the truncated sideline offers [+]: {:?}",
+            app.sideline_expand_roots
+        );
+        let root = app.sideline_expand_roots[0];
+        let button = app.sideline_expand_rects[0];
+        assert!(button.is_positive(), "the [+] button has a rect");
+
+        // Clicking the "[+]" button renders the sideline in full (c3 appears).
+        click_at(&ctx, &mut app, button.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            app.expanded_sidelines.contains(&root),
+            "clicking [+] expands the sideline: {:?}",
+            app.expanded_sidelines
+        );
+        assert_eq!(app.sideline_count, 6, "full expansion reveals c3");
+        assert!(
+            app.sideline_sans.contains(&"c3".to_string()),
+            "c3 now visible: {:?}",
+            app.sideline_sans
+        );
+
+        // "[−]" collapses it back to the depth-2 view.
+        let button = app.sideline_expand_rects[0];
+        click_at(&ctx, &mut app, button.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            !app.expanded_sidelines.contains(&root),
+            "clicking [−] collapses the sideline"
+        );
+        assert_eq!(app.sideline_count, 5, "back to the depth-2 view");
     }
 
     /// The Engine panel must render one row per MultiPV line. `poll_engine`

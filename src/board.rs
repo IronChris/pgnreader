@@ -459,6 +459,17 @@ impl BoardState {
         }
     }
 
+    /// Total node count of the subtree rooted at `node` (the node itself plus
+    /// all descendants). Used to tell whether a sideline's rendered rows were
+    /// clipped by the depth/row caps (rendered < total ⇒ more to show).
+    pub fn subtree_size(&self, node: usize) -> usize {
+        1 + self.nodes[node]
+            .children
+            .iter()
+            .map(|&c| self.subtree_size(c))
+            .sum::<usize>()
+    }
+
     /// A sideline's displayed line: `node` plus its main-line continuation
     /// (the longest child at each step), at most `max_ply` moves. The second
     /// element is true when the line was truncated (more moves remain beyond
