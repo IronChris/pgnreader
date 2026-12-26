@@ -20,6 +20,9 @@ pub struct MultiPvLine {
     pub score_cp: Option<i32>,
     /// Mate in N (positive = White mates, negative = Black mates).
     pub score_mate: Option<i32>,
+    /// Win/draw/loss in per-mille, White's perspective (only present when
+    /// the engine's `UCI_ShowWDL` option is on).
+    pub wdl: Option<(i32, i32, i32)>,
     /// This line's best move (its PV's first move), UCI form.
     pub bestmove: Option<String>,
     pub pv: Vec<String>,
@@ -56,6 +59,9 @@ pub struct EngineInfo {
     /// Best move in UCI form, e.g. "e2e4".
     pub bestmove: Option<String>,
     pub pv: Vec<String>,
+    /// Win/draw/loss in per-mille, White's perspective (mirrors line 1;
+    /// only present when `UCI_ShowWDL` is on).
+    pub wdl: Option<(i32, i32, i32)>,
     /// All MultiPV lines reported for this position (line 1 first). With
     /// MultiPV off this holds a single line mirroring the top-level fields.
     pub lines: Vec<MultiPvLine>,
@@ -65,6 +71,17 @@ impl EngineInfo {
     /// Human-readable score, e.g. "+1.24", "-0.40", "M5", "-M3".
     pub fn score_text(&self) -> Option<String> {
         score_text(self.score_cp, self.score_mate)
+    }
+
+    /// Human-readable win/draw/loss, e.g. "4.6% / 94.7% / 0.7%".
+    pub fn wdl_text(&self) -> Option<String> {
+        let (w, d, l) = self.wdl?;
+        Some(format!(
+            "{:.1}% / {:.1}% / {:.1}%",
+            w as f32 / 10.0,
+            d as f32 / 10.0,
+            l as f32 / 10.0
+        ))
     }
 
     /// White's winning chance in 0..=1 for the eval bar (logistic in cp).
@@ -339,6 +356,13 @@ fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
         );
     }
 
+    // Win/draw/loss (per-mille) — only present with UCI_ShowWDL on; the
+    // engine reports them for the side to move, so flip for Black.
+    let mut wdl = None;
+    if let Some((w, d, l)) = wdl_after(line) {
+        wdl = Some(if white_to_move { (w, d, l) } else { (l, d, w) });
+    }
+
     // MultiPV line index (engines omit the keyword for the single line).
     let k = int_after(line, " multipv ").unwrap_or(1).max(1) as usize;
     while info.lines.len() < k {
@@ -354,6 +378,9 @@ fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
             l.bestmove = p.first().cloned();
             l.pv = p.clone();
         }
+        if let Some(w) = wdl {
+            l.wdl = Some(w);
+        }
     }
 
     // Line 1 mirrors into the top-level fields (classic single-line layout).
@@ -365,7 +392,21 @@ fn parse_info_line(line: &str, info: &Mutex<EngineInfo>) {
         if let Some(p) = pv {
             info.pv = p;
         }
+        if let Some(w) = wdl {
+            info.wdl = Some(w);
+        }
     }
+}
+
+/// Parse the three per-mille win/draw/loss integers after " wdl " (only
+/// present when the engine's `UCI_ShowWDL` option is on).
+fn wdl_after(line: &str) -> Option<(i32, i32, i32)> {
+    let pos = line.find(" wdl ")? + " wdl ".len();
+    let mut it = line[pos..].split_whitespace();
+    let w = it.next()?.parse().ok()?;
+    let d = it.next()?.parse().ok()?;
+    let l = it.next()?.parse().ok()?;
+    Some((w, d, l))
 }
 
 /// Parse the integer following a space-delimited keyword, e.g.
@@ -468,6 +509,49 @@ mod tests {
         assert_eq!(snap.lines[0].bestmove.as_deref(), Some("e2e4"));
     }
 
+    /// WDL parsing: per-mille win/draw/loss land on the line and (for the
+    /// first line) the top level, are normalized to White's perspective, and
+    /// render as percentages.
+    #[test]
+    fn parses_wdl_from_info_lines() {
+        let white_to_move = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let info = Mutex::new(EngineInfo {
+            fen: white_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line(
+            "info depth 10 multipv 1 score cp 24 wdl 46 947 7 nodes 1 pv e2e4 e7e5",
+            &info,
+        );
+        {
+            let snap = info.lock().unwrap();
+            assert_eq!(snap.wdl, Some((46, 947, 7)));
+            assert_eq!(snap.lines[0].wdl, Some((46, 947, 7)));
+            assert_eq!(snap.wdl_text().unwrap(), "4.6% / 94.7% / 0.7%");
+        }
+
+        // Black to move: the engine reports for the side to move, so W/L swap.
+        let black_to_move = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        let info = Mutex::new(EngineInfo {
+            fen: black_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line(
+            "info depth 8 multipv 1 score cp 24 wdl 46 947 7 pv e7e5",
+            &info,
+        );
+        let snap = info.lock().unwrap();
+        assert_eq!(snap.wdl, Some((7, 947, 46)), "black-to-move WDL flips");
+
+        // No `wdl` keyword (UCI_ShowWDL off) leaves it None.
+        let info = Mutex::new(EngineInfo {
+            fen: white_to_move.to_string(),
+            ..Default::default()
+        });
+        parse_info_line("info depth 5 score cp 12 pv e2e4", &info);
+        assert!(info.lock().unwrap().wdl.is_none());
+    }
+
     /// Integration test: requires a Stockfish binary; skipped otherwise.
     #[test]
     fn engine_returns_bestmove_and_eval() {
@@ -525,6 +609,41 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "engine timed out after setoption: {:?}",
+                snap
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Integration test (skip-if-no-binary): with `UCI_ShowWDL` on, the
+    /// engine reports per-mille win/draw/loss summing to ~1000.
+    #[test]
+    fn engine_show_wdl_reports_wdl() {
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish binary found");
+            return;
+        };
+        let engine = Engine::start(&binary).expect("start engine");
+        engine.set_option("UCI_ShowWDL", "true");
+        let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        engine.analyze(startfen, 8, 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let snap = engine.snapshot();
+            if snap.bestmove.is_some() && snap.depth >= 6 {
+                let (w, d, l) = snap.wdl.expect("wdl present with UCI_ShowWDL on");
+                let sum = w + d + l;
+                assert!(
+                    (990..=1010).contains(&sum),
+                    "wdl should sum to ~1000 per-mille, got {sum} ({w}/{d}/{l})"
+                );
+                assert!(snap.wdl_text().is_some());
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "engine timed out: {:?}",
                 snap
             );
             std::thread::sleep(Duration::from_millis(50));

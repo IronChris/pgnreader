@@ -159,10 +159,9 @@ pub struct App {
     games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
-    /// Last persisted (show_game_list, games_panel_width, engine_threads,
-    /// engine_hash, sidelines_expanded) tuple, used to detect changes worth
-    /// writing back to the config file.
-    last_saved_prefs: (bool, Option<f32>, u32, u32, bool),
+    /// Last persisted preferences, used to detect changes worth writing back
+    /// to the config file.
+    last_saved_prefs: Prefs,
     /// Set when the game changes via navigation keys/buttons; makes the game
     /// list scroll the current entry into view on the next frame.
     games_scroll_request: bool,
@@ -187,12 +186,14 @@ pub struct App {
     engine_depth: u32,
     /// MultiPV: number of candidate lines the engine reports (1 = classic).
     engine_multipv: u32,
-    /// UCI spin options applied to the running engine (persisted).
+    /// UCI options applied to the running engine (persisted).
     engine_threads: u32,
     engine_hash: u32,
-    /// The (threads, hash) pair last sent to the engine; re-sent on change
-    /// and on every fresh engine start.
-    engine_opts_applied: Option<(u32, u32)>,
+    engine_ponder: bool,
+    engine_show_wdl: bool,
+    /// The (threads, hash, ponder, show_wdl) tuple last sent to the engine;
+    /// re-sent on change and on every fresh engine start.
+    engine_opts_applied: Option<(u32, u32, bool, bool)>,
     /// Last (fen, multipv) sent to the engine; a change re-triggers analysis
     /// (the depth slider keeps the old behavior: it applies to the next
     /// position, since restarting the search mid-drag would thrash).
@@ -215,7 +216,7 @@ impl App {
 
     /// Constructor usable without eframe (tests drive a bare `egui::Context`).
     pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
-        let (saved_show, saved_width, saved_threads, saved_hash, saved_expanded) = load_prefs();
+        let saved = load_prefs();
         let uses_chess_font = install_piece_font(ctx);
         bump_base_font(ctx);
         let mut app = App {
@@ -231,19 +232,13 @@ impl App {
             sideline_sans: Vec::new(),
             sideline_depths: Vec::new(),
             sideline_rects: Vec::new(),
-            sidelines_expanded: saved_expanded,
+            sidelines_expanded: saved.sidelines_expanded,
             sideline_toggle_rect: None,
             moves_content_h: 0.0,
-            show_game_list: saved_show,
+            show_game_list: saved.show_game_list,
             game_filter: String::new(),
-            games_panel_width: saved_width,
-            last_saved_prefs: (
-                saved_show,
-                saved_width,
-                saved_threads,
-                saved_hash,
-                saved_expanded,
-            ),
+            games_panel_width: saved.games_panel_width,
+            last_saved_prefs: saved.clone(),
             games_scroll_request: false,
             board: None,
             pending_promotion: None,
@@ -258,8 +253,10 @@ impl App {
             engine_multipv: 1,
             engine_request: None,
             engine_lines_shown: 0,
-            engine_threads: saved_threads,
-            engine_hash: saved_hash,
+            engine_threads: saved.engine_threads,
+            engine_hash: saved.engine_hash,
+            engine_ponder: saved.engine_ponder,
+            engine_show_wdl: saved.engine_show_wdl,
             engine_opts_applied: None,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
@@ -357,12 +354,19 @@ impl App {
             self.engine_opts_applied = None;
         }
 
-        // Apply UCI options (Threads/Hash) on start and on every change.
+        // Apply UCI options (Threads/Hash/Ponder/WDL) on start and on change.
         if let Some(engine) = self.engine.as_ref() {
-            let opts = (self.engine_threads, self.engine_hash);
+            let opts = (
+                self.engine_threads,
+                self.engine_hash,
+                self.engine_ponder,
+                self.engine_show_wdl,
+            );
             if self.engine_opts_applied != Some(opts) {
                 engine.set_option("Threads", &opts.0.to_string());
                 engine.set_option("Hash", &opts.1.to_string());
+                engine.set_option("Ponder", if opts.2 { "true" } else { "false" });
+                engine.set_option("UCI_ShowWDL", if opts.3 { "true" } else { "false" });
                 self.engine_opts_applied = Some(opts);
             }
         }
@@ -380,6 +384,19 @@ impl App {
                 self.engine_info = snap;
                 ctx.request_repaint();
             }
+        }
+    }
+
+    /// Snapshot of the persisted preferences from the current field values.
+    fn current_prefs(&self) -> Prefs {
+        Prefs {
+            show_game_list: self.show_game_list,
+            games_panel_width: self.games_panel_width,
+            engine_threads: self.engine_threads,
+            engine_hash: self.engine_hash,
+            sidelines_expanded: self.sidelines_expanded,
+            engine_ponder: self.engine_ponder,
+            engine_show_wdl: self.engine_show_wdl,
         }
     }
 
@@ -525,16 +542,10 @@ impl App {
                 self.games_panel_width = Some(w);
             }
         }
-        // Persist visibility + width + engine options whenever any changes.
-        let prefs = (
-            self.show_game_list,
-            self.games_panel_width,
-            self.engine_threads,
-            self.engine_hash,
-            self.sidelines_expanded,
-        );
+        // Persist preferences whenever any of them change.
+        let prefs = self.current_prefs();
         if self.last_saved_prefs != prefs {
-            save_prefs(prefs.0, prefs.1, prefs.2, prefs.3, prefs.4);
+            save_prefs(&prefs);
             self.last_saved_prefs = prefs;
         }
         self.side_panel(ctx);
@@ -1191,6 +1202,9 @@ impl App {
                                 .size(18.0),
                         );
                     }
+                    if let Some(wdl) = info.wdl_text() {
+                        ui.label(RichText::new(format!("WDL: {}", wdl)).small().weak());
+                    }
                     if info.lines.len() > 1 {
                         // MultiPV: one compact row per candidate line.
                         lines_shown = info.lines.len();
@@ -1235,6 +1249,12 @@ impl App {
                                 .text("Hash (MB)"),
                         )
                         .on_hover_text("UCI Hash (pin table, MB) — Stockfish defaults to 16");
+                        ui.checkbox(&mut self.engine_ponder, "Ponder")
+                            .on_hover_text(
+                                "Let the engine ponder (think) while it is the opponent's turn",
+                            );
+                        ui.checkbox(&mut self.engine_show_wdl, "Show W/D/L")
+                            .on_hover_text("Win/draw/loss percentages (Stockfish UCI_ShowWDL)");
                     });
             });
         self.engine_lines_shown = lines_shown;
@@ -1815,66 +1835,85 @@ fn default_threads() -> u32 {
         .clamp(1, 16)
 }
 
-/// Load persisted preferences from the config file: (show_game_list,
-/// games_panel_width, engine_threads, engine_hash, sidelines_expanded).
-/// Missing keys fall back to the defaults.
-fn load_prefs() -> (bool, Option<f32>, u32, u32, bool) {
+/// Persisted preferences (the config file, one `key=value` per line).
+#[derive(Debug, Clone, PartialEq)]
+struct Prefs {
+    show_game_list: bool,
+    games_panel_width: Option<f32>,
+    engine_threads: u32,
+    engine_hash: u32,
+    sidelines_expanded: bool,
+    engine_ponder: bool,
+    engine_show_wdl: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            show_game_list: true,
+            games_panel_width: None,
+            engine_threads: default_threads(),
+            engine_hash: DEFAULT_HASH_MB,
+            sidelines_expanded: true,
+            engine_ponder: false,
+            engine_show_wdl: false,
+        }
+    }
+}
+
+/// Load persisted preferences from the config file. Missing keys fall back
+/// to the [`Prefs::default`] values.
+fn load_prefs() -> Prefs {
     load_prefs_from(&config_path())
 }
 
 /// Path-explicit variant (tests use this to avoid racing over the
 /// process-global `PGNREADER_CONFIG` env var).
-fn load_prefs_from(path: &Option<std::path::PathBuf>) -> (bool, Option<f32>, u32, u32, bool) {
-    let mut show = true;
-    let mut width = None;
-    let mut threads = default_threads();
-    let mut hash = DEFAULT_HASH_MB;
-    let mut expanded = true;
+fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
+    let mut prefs = Prefs::default();
     if let Some(path) = path {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 if let Some(v) = line.strip_prefix("show_game_list=") {
-                    show = v.trim() == "true";
+                    prefs.show_game_list = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("games_panel_width=") {
-                    width = v.trim().parse().ok();
+                    prefs.games_panel_width = v.trim().parse().ok();
                 } else if let Some(v) = line.strip_prefix("engine_threads=") {
-                    threads = v.trim().parse().unwrap_or(threads);
+                    prefs.engine_threads = v.trim().parse().unwrap_or(prefs.engine_threads);
                 } else if let Some(v) = line.strip_prefix("engine_hash=") {
-                    hash = v.trim().parse().unwrap_or(hash);
+                    prefs.engine_hash = v.trim().parse().unwrap_or(prefs.engine_hash);
                 } else if let Some(v) = line.strip_prefix("sidelines_expanded=") {
-                    expanded = v.trim() == "true";
+                    prefs.sidelines_expanded = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("engine_ponder=") {
+                    prefs.engine_ponder = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
+                    prefs.engine_show_wdl = v.trim() == "true";
                 }
             }
         }
     }
-    (show, width, threads, hash, expanded)
+    prefs
 }
 
-fn save_prefs(show: bool, width: Option<f32>, threads: u32, hash: u32, expanded: bool) {
-    save_prefs_to(&config_path(), show, width, threads, hash, expanded)
+fn save_prefs(prefs: &Prefs) {
+    save_prefs_to(&config_path(), prefs)
 }
 
 /// Path-explicit variant (see [`load_prefs_from`]).
-#[allow(clippy::too_many_arguments)]
-fn save_prefs_to(
-    path: &Option<std::path::PathBuf>,
-    show: bool,
-    width: Option<f32>,
-    threads: u32,
-    hash: u32,
-    expanded: bool,
-) {
+fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut text = format!("show_game_list={}\n", show);
-    if let Some(w) = width {
+    let mut text = format!("show_game_list={}\n", prefs.show_game_list);
+    if let Some(w) = prefs.games_panel_width {
         text += &format!("games_panel_width={:.1}\n", w);
     }
-    text += &format!("engine_threads={}\n", threads);
-    text += &format!("engine_hash={}\n", hash);
-    text += &format!("sidelines_expanded={}\n", expanded);
+    text += &format!("engine_threads={}\n", prefs.engine_threads);
+    text += &format!("engine_hash={}\n", prefs.engine_hash);
+    text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
+    text += &format!("engine_ponder={}\n", prefs.engine_ponder);
+    text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
     let _ = std::fs::write(path, text);
 }
 
@@ -3025,10 +3064,10 @@ mod tests {
         }
     }
 
-    /// Preferences roundtrip: engine_threads / engine_hash persist through
-    /// save/load, and missing keys fall back to the defaults
-    /// (parallelism-clamped threads, DEFAULT_HASH_MB). Uses the path-
-    /// explicit variants so it cannot race the env-var-based tests.
+    /// Preferences roundtrip: every field (including the new ponder / WDL
+    /// toggles) persists through save/load, and a missing file falls back to
+    /// the defaults. Uses the path-explicit variants so it cannot race the
+    /// env-var-based tests.
     #[test]
     fn prefs_roundtrip_engine_options() {
         let cfg = Some(
@@ -3036,23 +3075,25 @@ mod tests {
         );
         let _ = std::fs::remove_file(cfg.as_ref().unwrap());
 
-        save_prefs_to(&cfg, true, Some(321.0), 7, 512, false);
-        let (show, width, threads, hash, expanded) = load_prefs_from(&cfg);
-        assert!(show);
-        assert_eq!(width, Some(321.0));
-        assert_eq!(threads, 7);
-        assert_eq!(hash, 512);
-        assert!(!expanded);
+        let saved = Prefs {
+            show_game_list: true,
+            games_panel_width: Some(321.0),
+            engine_threads: 7,
+            engine_hash: 512,
+            sidelines_expanded: false,
+            engine_ponder: true,
+            engine_show_wdl: true,
+        };
+        save_prefs_to(&cfg, &saved);
+        assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
 
         // Missing file -> defaults.
         let _ = std::fs::remove_file(cfg.as_ref().unwrap());
-        let (show, width, threads, hash, expanded) = load_prefs_from(&cfg);
-        assert!(show);
-        assert_eq!(width, None);
-        assert_eq!(threads, default_threads());
-        assert_eq!(hash, DEFAULT_HASH_MB);
-        assert!((1..=16).contains(&threads));
-        assert!(expanded, "sidelines default to expanded");
+        let loaded = load_prefs_from(&cfg);
+        assert_eq!(loaded, Prefs::default());
+        assert!(loaded.sidelines_expanded, "sidelines default to expanded");
+        assert!(!loaded.engine_ponder && !loaded.engine_show_wdl);
+        assert!((1..=16).contains(&loaded.engine_threads));
     }
 
     /// `[FEN]`-free fixture whose Nf6 sideline contains its own sub-variation
@@ -3147,6 +3188,7 @@ mod tests {
             score_mate: None,
             bestmove: Some("e2e4".to_string()),
             pv: vec!["e2e4".to_string()],
+            wdl: Some((46, 947, 7)),
             lines: vec![line("e2e4", 30), line("g1f3", 17), line("d2d4", 15)],
         };
 
