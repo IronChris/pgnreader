@@ -418,6 +418,49 @@ impl BoardState {
         }
     }
 
+    /// A sideline's displayed line: `node` plus its main-line continuation
+    /// (the longest child at each step), at most `max_ply` moves. The second
+    /// element is true when the line was truncated (more moves remain beyond
+    /// the cap). Used to render sidelines with their continuations, the way
+    /// ChessBase shows variations inline.
+    pub fn sideline_line(&self, node: usize, max_ply: usize) -> (Vec<usize>, bool) {
+        let mut chain = vec![node];
+        while chain.len() < max_ply {
+            let last = *chain.last().expect("chain is never empty");
+            match self.main_line_child(last) {
+                Some(c) => chain.push(c),
+                None => break,
+            }
+        }
+        let last = *chain.last().expect("chain is never empty");
+        let truncated = chain.len() >= max_ply && !self.nodes[last].children.is_empty();
+        (chain, truncated)
+    }
+
+    /// Jump into a sideline at any of its plies: truncate the path to the
+    /// branch node `branch` and replay `chain` (`chain[0]` must be a child
+    /// of `branch`, each later entry a child of its predecessor). Validated
+    /// before mutating, so a bad chain leaves the path untouched.
+    pub fn select_sideline(&mut self, branch: usize, chain: &[usize]) -> bool {
+        let Some(pos) = self.path.iter().position(|&x| x == branch) else {
+            return false;
+        };
+        if chain.is_empty() {
+            return false;
+        }
+        let mut parent = branch;
+        for &n in chain {
+            if !self.nodes[parent].children.contains(&n) {
+                return false;
+            }
+            parent = n;
+        }
+        self.path.truncate(pos + 1);
+        self.path.extend_from_slice(chain);
+        self.selected = None;
+        true
+    }
+
     /// Reroute through an alternative at any branching node `node` on the
     /// current path (inline sideline rows): truncate the path to `node` and
     /// continue through `child`. Returns false when `node` is not on the
@@ -728,6 +771,50 @@ mod tests {
         b.reset();
         b.selected = Some(shakmaty::Square::E7);
         assert!(b.play_role(shakmaty::Square::E7, Role::Rook).is_err());
+    }
+
+    #[test]
+    fn sideline_line_and_deep_jump() {
+        let games = crate::pgn::parse(VAR_PGN).unwrap();
+        let b = BoardState::from_game(&games[0]).unwrap();
+
+        let bb5 = b
+            .nodes
+            .iter()
+            .position(|n| n.san.as_deref() == Some("Bb5"))
+            .unwrap();
+        let nf6 = node_with_san(&b, "Nf6", "Bb5");
+        let a6 = node_with_san(&b, "a6", "Bb5");
+
+        // The Nf6 sideline's line runs to its leaf: Nf6 → Ba4 → Nd4.
+        let (chain, truncated) = b.sideline_line(nf6, 4);
+        assert_eq!(chain.len(), 3);
+        assert!(!truncated, "leaf-bound line is not truncated");
+        let sans: Vec<&str> = chain
+            .iter()
+            .map(|&n| b.nodes[n].san.as_deref().unwrap())
+            .collect();
+        assert_eq!(sans, vec!["Nf6", "Ba4", "Nd4"]);
+
+        // The a6 sideline follows the mainline and gets cut at the cap.
+        let (chain, truncated) = b.sideline_line(a6, 4);
+        assert_eq!(chain.len(), 4);
+        assert!(truncated, "mainline continuation exceeds the cap");
+
+        // Jumping into the Nf6 sideline at its last ply replays the whole
+        // line from the branch point.
+        let mut b = b;
+        let (nf6_chain, _) = b.sideline_line(nf6, 4);
+        let last = *nf6_chain.last().unwrap();
+        assert!(b.select_sideline(bb5, &nf6_chain));
+        assert_eq!(b.current_idx(), last);
+        assert_eq!(b.path.len(), 9, "root + 5 plies to Bb5 + 3 sideline plies");
+
+        // A bad chain is rejected and leaves the path untouched.
+        let before = b.path.clone();
+        assert!(!b.select_sideline(bb5, &[a6, 0]), "off-tree node rejected");
+        assert!(!b.select_sideline(bb5, &[]), "empty chain rejected");
+        assert_eq!(b.path, before);
     }
 
     #[test]

@@ -56,6 +56,11 @@ const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
 const MOVE_LIST_MAX_HEIGHT: f32 = 280.0;
 const COMMENT_BOX_MAX_HEIGHT: f32 = 170.0;
 
+/// Maximum plies a sideline row shows of its continuation (the alternative
+/// plus its main-line continuation). Keeps variation-heavy games readable;
+/// jumping into the sideline reveals the rest.
+const SIDELINE_MAX_PLY: usize = 4;
+
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
 fn install_piece_font(ctx: &egui::Context) -> bool {
@@ -120,10 +125,12 @@ pub struct App {
     var_options: Vec<String>,
     var_selected: Option<usize>,
     /// Inline sideline rows recorded each frame (headless-test metrics):
-    /// count, SAN labels in render order, and each row's label rect (for
-    /// simulating clicks).
+    /// count, SAN labels in render order, each row's depth within its
+    /// sideline's line (0 = the alternative move), and each row's label rect
+    /// (for simulating clicks).
     sideline_count: usize,
     sideline_sans: Vec<String>,
+    sideline_depths: Vec<u32>,
     sideline_rects: Vec<egui::Rect>,
     /// Laid-out content height of the move-list scroll area, in points,
     /// recorded each frame. Far exceeds the viewport when a long game is
@@ -197,6 +204,7 @@ impl App {
             var_selected: None,
             sideline_count: 0,
             sideline_sans: Vec::new(),
+            sideline_depths: Vec::new(),
             sideline_rects: Vec::new(),
             moves_content_h: 0.0,
             show_game_list: saved_show,
@@ -789,7 +797,7 @@ impl App {
     fn moves_panel(&mut self, ui: &mut egui::Ui) {
         let mut goto: Option<usize> = None;
         let mut var_choice: Option<usize> = None;
-        let mut side_choice: Option<(usize, usize)> = None;
+        let mut side_choice: Option<(usize, Vec<usize>)> = None;
         let mut comment_shown: Option<String> = None;
         let mut content_h = 0.0_f32; // laid-out move-list content height (metric)
         let mut side_rects: Vec<egui::Rect> = Vec::new();
@@ -825,8 +833,9 @@ impl App {
             .and_then(|m| m.entries.iter().find(|e| e.is_current).map(|e| e.node));
 
         // Inline sidelines (ChessBase style): every node on the current path
-        // with 2+ children shows its off-path children as indented rows under
-        // that move. Rendered *inside* the capped move-list scroll area, so
+        // with 2+ children shows its off-path children — each with its
+        // (capped) main-line continuation — as indented rows under that move.
+        // Rendered *inside* the capped move-list scroll area, so
         // variation-heavy games never grow the side panel's height.
         let sidelines: Vec<SidelineRow> = self
             .board
@@ -845,17 +854,31 @@ impl App {
                         if Some(c) == successor {
                             continue; // the active line already shows it
                         }
-                        let cn = &b.nodes[c];
-                        out.push(SidelineRow {
-                            branch: ni,
-                            node: c,
-                            number: cn.ply.div_ceil(2),
-                            after,
-                            san: cn.san.clone().unwrap_or_else(|| "?".to_string()),
-                            white: cn.ply % 2 == 1,
-                            is_main: main == Some(c),
-                            comment: cn.comment.clone(),
-                        });
+                        // The sideline's displayed line + its full (uncapped)
+                        // line for the hover tooltip.
+                        let chain = b.sideline_line(c, SIDELINE_MAX_PLY).0;
+                        let full_line = b
+                            .sideline_line(c, usize::MAX)
+                            .0
+                            .iter()
+                            .map(|&n| b.nodes[n].san.clone().unwrap_or_else(|| "?".to_string()))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        for (depth, &n) in chain.iter().enumerate() {
+                            let cn = &b.nodes[n];
+                            out.push(SidelineRow {
+                                branch: ni,
+                                chain: chain.clone(),
+                                depth: depth as u32,
+                                number: cn.ply.div_ceil(2),
+                                after,
+                                san: cn.san.clone().unwrap_or_else(|| "?".to_string()),
+                                white: cn.ply % 2 == 1,
+                                is_main: depth == 0 && main == Some(c),
+                                full_line: full_line.clone(),
+                                comment: if depth == 0 { cn.comment.clone() } else { None },
+                            });
+                        }
                     }
                 }
                 out
@@ -863,6 +886,7 @@ impl App {
             .unwrap_or_default();
         self.sideline_count = sidelines.len();
         self.sideline_sans = sidelines.iter().map(|s| s.san.clone()).collect();
+        self.sideline_depths = sidelines.iter().map(|s| s.depth).collect();
 
         egui::CollapsingHeader::new("Moves")
             .default_open(true)
@@ -986,9 +1010,9 @@ impl App {
                 board.select_alternative(child);
             }
         }
-        if let Some((branch, child)) = side_choice {
+        if let Some((branch, chain)) = side_choice {
             if let Some(board) = self.board.as_mut() {
-                board.select_alternative_at(branch, child);
+                board.select_sideline(branch, &chain);
             }
         }
         if let Some(target) = goto {
@@ -1567,13 +1591,18 @@ impl VariationEntry {
     }
 }
 
-/// One inline sideline row: an alternative to a move *on the current path*,
-/// rendered indented under that move's row (ChessBase style).
+/// One inline sideline row: one ply of an off-path alternative's displayed
+/// line, rendered under the move it branches from (ChessBase style). The
+/// sideline's root alternative gets the `└` marker; continuation plies are
+/// indented weak rows. Clicking any row jumps into the sideline at that ply.
 struct SidelineRow {
-    /// The path node whose children include `node` (the row it follows).
+    /// The path node whose children include the sideline's root (the row
+    /// block this belongs to).
     branch: usize,
-    /// The alternative node itself.
-    node: usize,
+    /// The sideline's full displayed chain (root alternative first).
+    chain: Vec<usize>,
+    /// Position within `chain` (0 = the alternative move itself).
+    depth: u32,
     /// Move number shown on the row.
     number: u32,
     /// Insert after the move-table row with this number.
@@ -1581,36 +1610,53 @@ struct SidelineRow {
     san: String,
     /// Which column: White moves (odd ply) left, Black right.
     white: bool,
-    /// True when `node` is the main line's child of `branch`.
+    /// Root row only: the alternative is the main line's child.
     is_main: bool,
+    /// Hover text: the sideline's full (uncapped) line.
+    full_line: String,
     comment: Option<String>,
 }
 
-/// Render one inline sideline row; returns the reroute choice (branch, child)
-/// when clicked, plus the label's rect (recorded for headless click tests).
-fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> (Option<(usize, usize)>, egui::Rect) {
+/// Render one inline sideline row; returns the reroute choice (branch, chain
+/// prefix up to and including this row) when clicked, plus the label's rect
+/// (recorded for headless click tests).
+fn sideline_row_ui(
+    ui: &mut egui::Ui,
+    s: &SidelineRow,
+) -> (Option<(usize, Vec<usize>)>, egui::Rect) {
     let mut choice = None;
     let mut label_rect = egui::Rect::NOTHING;
+    let root = s.depth == 0;
     ui.horizontal(|ui| {
+        if !root {
+            // Indent continuation plies under the └ root row (the labels are
+            // monospace, so two spaces keep the columns aligned).
+            ui.label(RichText::new("  ").weak());
+        }
         ui.label(RichText::new(format!("{}.", s.number)).monospace().weak());
         for column in 0..2 {
             ui.scope(|ui| {
                 ui.set_width(72.0);
                 if (column == 0) == s.white {
                     let star = if s.is_main { " ★" } else { "" };
-                    let text = RichText::new(format!("└ {}{star}", s.san))
+                    let prefix = if root { "└ " } else { "" };
+                    let text = RichText::new(format!("{prefix}{}{star}", s.san))
                         .monospace()
                         .weak();
                     let r = ui.selectable_label(false, text);
-                    let mut hint = String::from(if s.is_main { "main line" } else { "variation" });
+                    let mut hint = format!(
+                        "{}: {}",
+                        if s.is_main { "main line" } else { "variation" },
+                        s.full_line
+                    );
                     if let Some(c) = &s.comment {
                         hint.push('\n');
                         hint.push_str(c);
                     }
-                    let r = r.on_hover_text(&hint);
+                    let r = r.on_hover_text(hint);
                     label_rect = r.rect;
                     if r.clicked() {
-                        choice = Some((s.branch, s.node));
+                        choice = Some((s.branch, s.chain[..=s.depth as usize].to_vec()));
                     }
                 } else {
                     ui.label(" ");
@@ -2375,8 +2421,9 @@ mod tests {
     }
 
     /// Inline sidelines: off-path alternatives along the displayed line must
-    /// render as indented rows (inside the capped move-list scroll area), and
-    /// clicking one must reroute the board *and* the move list through it.
+    /// render as indented rows *with their continuations* (inside the capped
+    /// move-list scroll area), and clicking any ply of a sideline must jump
+    /// the board *and* the move list into it at that ply.
     #[test]
     fn variation_sidelines_render_inline_and_click() {
         let cfg =
@@ -2390,32 +2437,42 @@ mod tests {
 
         // At the end of the mainline the combo is hidden (the leaf does not
         // branch), but the 3.Bb5 branch on the path still shows its Nf6
-        // sideline inline.
+        // sideline — now with its continuation (Nf6 → Ba4 → Nd4).
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert_eq!(app.var_alt_count, 0, "combo stays hidden at the leaf");
-        assert_eq!(app.sideline_count, 1, "the Nf6 sideline shows inline");
-        assert_eq!(app.sideline_sans, vec!["Nf6".to_string()]);
+        assert_eq!(app.sideline_count, 3, "sideline shown with its line");
+        assert_eq!(
+            app.sideline_sans,
+            vec!["Nf6".to_string(), "Ba4".to_string(), "Nd4".to_string()]
+        );
+        assert_eq!(app.sideline_depths, vec![0, 1, 2]);
 
-        // At the branch point (3.Bb5) both alternatives are sidelines, and
-        // the combo is active too.
+        // At the branch point (3.Bb5) both alternatives are sidelines, each
+        // with its (capped) continuation; the combo is active too.
         app.board.as_mut().unwrap().reset();
         for _ in 0..5 {
             app.board.as_mut().unwrap().forward();
         }
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 7, "a6 + Nf6 sidelines with lines");
         assert_eq!(
-            app.sideline_count, 2,
-            "a6 and Nf6 both inline at the branch"
+            app.sideline_sans,
+            vec![
+                "a6", "Ba4", "Nf6", "O-O", // a6 follows the mainline (capped at 4)
+                "Nf6", "Ba4", "Nd4", // the Nf6 sideline's own line
+            ]
         );
         assert_eq!(app.var_alt_count, 2);
 
-        // Click the Nf6 sideline row -> the path extends through it (board
-        // and move list follow).
+        // Click the Nf6 sideline's root row -> enter the variation (board
+        // and move list follow). Both lines contain "Nf6"; the root row is
+        // the one at depth 0 of the second sideline.
         let idx = app
             .sideline_sans
             .iter()
-            .position(|s| s == "Nf6")
-            .expect("Nf6 sideline row");
+            .zip(app.sideline_depths.iter())
+            .position(|(s, d)| s == "Nf6" && *d == 0)
+            .expect("Nf6 sideline root row");
         let rect = app.sideline_rects[idx];
         assert!(rect.is_positive(), "sideline row rect recorded");
         let depth_before = app.board.as_ref().unwrap().path.len();
@@ -2430,9 +2487,38 @@ mod tests {
             );
             assert_eq!(b.path.len(), depth_before + 1, "path extended into it");
         }
-        // After entering the sideline, the other branch (a6) shows inline.
-        assert_eq!(app.sideline_count, 1);
-        assert_eq!(app.sideline_sans, vec!["a6".to_string()]);
+        // After entering, the other branch (a6) shows with its line.
+        assert_eq!(app.sideline_count, 4);
+        assert_eq!(app.sideline_sans, vec!["a6", "Ba4", "Nf6", "O-O"]);
+
+        // Clicking a *continuation* ply jumps into the sideline that deep:
+        // back on the mainline's a6, click the Nd4 row of the Nf6 sideline.
+        app.board.as_mut().unwrap().reset();
+        for _ in 0..6 {
+            app.board.as_mut().unwrap().forward();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let idx = app
+            .sideline_sans
+            .iter()
+            .position(|s| s == "Nd4")
+            .expect("Nd4 continuation row");
+        let rect = app.sideline_rects[idx];
+        click_at(&ctx, &mut app, rect.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(
+                b.current().san.as_deref(),
+                Some("Nd4"),
+                "deep sideline jump lands on the clicked ply"
+            );
+            assert_eq!(
+                b.path.len(),
+                9,
+                "rerouted: root + 5 plies to Bb5 + 3 sideline plies"
+            );
+        }
 
         // The side panel must still fit — sideline rows live inside the
         // capped move-list scroll area and never grow the panel.
