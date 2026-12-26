@@ -96,4 +96,6 @@ Stockfish (optional, for the engine panel): `brew install stockfish`, or set
 - **Promotions auto-queen.** A promotion piece picker is a natural next step.
 - **Variations are stored but only the active path is listed.** The tree
   supports branches (free play keeps them); showing variation columns in the
-  move list is future work.
+  move list is future work. Variation *semantics* follow the PGN standard: a
+  `(...)` group after move M is an alternative to M and branches from the
+  position *before* M (Berlin Defense: `3.Bb5 a6 (3...Nf6) 4.Ba4`).
