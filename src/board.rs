@@ -27,6 +27,17 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
+/// The set of alternative moves around the current position (variation
+/// browser): `parent` is the node the alternatives branch from, `children`
+/// are the alternative nodes (always ≥2), and `current` is the child the
+/// path goes through when the cursor sits inside one of the branches.
+#[derive(Debug, Clone)]
+pub struct Alternatives {
+    pub parent: usize,
+    pub children: Vec<usize>,
+    pub current: Option<usize>,
+}
+
 /// One row of the two-column move list.
 #[derive(Debug, Clone)]
 pub struct MoveRow {
@@ -308,6 +319,107 @@ impl BoardState {
         Ok(())
     }
 
+    // -- variations / alternatives ---------------------------------------------
+
+    /// Alternatives at (or around) the current position, for the variation
+    /// browser: the siblings of the current move when the cursor sits inside
+    /// a branch (the ChessBase case — 2+ children at the parent node), else
+    /// the branching moves from the current position itself. Works for both
+    /// PGN variations and free-play branches, since both live in `children`.
+    pub fn alternatives(&self) -> Option<Alternatives> {
+        let cur = self.current_idx();
+        if let Some(p) = self.nodes[cur].parent {
+            if self.nodes[p].children.len() > 1 {
+                return Some(Alternatives {
+                    parent: p,
+                    children: self.nodes[p].children.clone(),
+                    current: Some(cur),
+                });
+            }
+        }
+        if self.nodes[cur].children.len() > 1 {
+            return Some(Alternatives {
+                parent: cur,
+                children: self.nodes[cur].children.clone(),
+                current: None,
+            });
+        }
+        None
+    }
+
+    /// Route the path through the given alternative child: when `child` is a
+    /// child of the current node the path extends into it; when it is a
+    /// sibling of the current move (the cursor is inside a variation) the
+    /// path swaps to it. Returns false when `child` is not an alternative
+    /// of the current position.
+    pub fn select_alternative(&mut self, child: usize) -> bool {
+        let cur = self.current_idx();
+        if self.nodes[cur].children.contains(&child) {
+            self.path.push(child);
+            self.selected = None;
+            true
+        } else if let Some(p) = self.nodes[cur].parent {
+            if self.nodes[p].children.contains(&child) {
+                self.path.pop();
+                self.path.push(child);
+                self.selected = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Cycle to the previous (`delta` < 0) / next (`delta` > 0) alternative at
+    /// the current position, wrapping around. Standing at the branch point
+    /// itself (no current child), the first press enters the first / last
+    /// alternative. No-op when there is no branching.
+    pub fn cycle_alternative(&mut self, delta: i32) {
+        let Some(alt) = self.alternatives() else {
+            return;
+        };
+        let n = alt.children.len() as i32;
+        let idx = alt
+            .current
+            .and_then(|c| alt.children.iter().position(|&x| x == c))
+            .map(|i| i as i32);
+        let next = match idx {
+            Some(i) => (i + delta).rem_euclid(n),
+            None => {
+                if delta > 0 {
+                    0
+                } else {
+                    n - 1
+                }
+            }
+        };
+        self.select_alternative(alt.children[next as usize]);
+    }
+
+    /// The child considered the main line: the one with the longest
+    /// continuation. The PGN mainline is replayed before any variation, so
+    /// ties go to the earliest child (tree order = PGN order).
+    pub fn main_line_child(&self, node: usize) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None; // (subtree length, child)
+        for &c in &self.nodes[node].children {
+            let len = self.subtree_len(c);
+            if best.map(|(bl, _)| len > bl).unwrap_or(true) {
+                best = Some((len, c));
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    fn subtree_len(&self, node: usize) -> usize {
+        1 + self.nodes[node]
+            .children
+            .iter()
+            .map(|&c| self.subtree_len(c))
+            .sum::<usize>()
+    }
+
     // -- undo / redo / flip ---------------------------------------------------
 
     pub fn undo(&mut self) {
@@ -433,6 +545,106 @@ mod tests {
         assert_eq!(b.current().san.as_deref(), Some("Nf3"));
         b.redo();
         assert_eq!(b.current().san.as_deref(), Some("Nc6"));
+    }
+
+    /// PGN with a Berlin-style sideline: `3...Nf6` is an alternative to the
+    /// played `3...a6`. Shared by the variation tests below.
+    const VAR_PGN: &str = "[Event \"Variation test\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+        1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 Nd4) 4.Ba4 Nf6 5.O-O Be7 *\n";
+
+    /// Index of the node with the given SAN on the path from the root of the
+    /// first branch (helper for the tests).
+    fn node_with_san(b: &BoardState, san: &str, parent_san: &str) -> usize {
+        let parent = b
+            .nodes
+            .iter()
+            .position(|n| n.san.as_deref() == Some(parent_san))
+            .expect("parent node exists");
+        *b.nodes[parent]
+            .children
+            .iter()
+            .find(|&&c| b.nodes[c].san.as_deref() == Some(san))
+            .expect("variation child exists")
+    }
+
+    #[test]
+    fn pgn_variations_are_browsable() {
+        let games = crate::pgn::parse(VAR_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+
+        // At the end of the mainline there is no branching: no alternatives.
+        assert!(
+            b.alternatives().is_none(),
+            "leaf position has no alternatives"
+        );
+
+        // Step back into 3...a6 (inside the mainline, at the branch origin's
+        // child): alternatives are the two moves after 3.Bb5, current = a6.
+        while b.current().san.as_deref() != Some("a6") {
+            b.backward();
+        }
+        let a6 = b.current_idx();
+        let bb5 = b.nodes[a6].parent.unwrap();
+        let alt = b.alternatives().expect("alternatives inside a branch");
+        assert_eq!(alt.parent, bb5);
+        assert_eq!(alt.children.len(), 2);
+        assert_eq!(alt.current, Some(a6));
+
+        // The main line is the longer continuation (a6 -> Ba4 -> Nf6 -> O-O -> Be7).
+        assert_eq!(b.main_line_child(bb5), Some(a6));
+
+        // Cycling forward swaps to the Nf6 sideline; the move list path
+        // follows (same depth, different child).
+        let nf6 = node_with_san(&b, "Nf6", "Bb5");
+        assert!(nf6 != a6);
+        b.cycle_alternative(1);
+        assert_eq!(b.current_idx(), nf6);
+        assert_eq!(b.path.len(), 7, "cycling swaps the move, keeps the depth");
+        // ... and wraps around back to a6.
+        b.cycle_alternative(1);
+        assert_eq!(b.current_idx(), a6);
+        b.cycle_alternative(-1);
+        assert_eq!(b.current_idx(), nf6);
+
+        // At the branch point itself (3.Bb5), alternatives are this
+        // position's children with no current; the first cycle enters one.
+        b.goto(b.path.iter().position(|&n| n == bb5).unwrap());
+        let alt = b.alternatives().expect("branch point has alternatives");
+        assert_eq!(alt.parent, bb5);
+        assert_eq!(alt.current, None);
+        b.cycle_alternative(1);
+        assert_eq!(b.current_idx(), alt.children[0]);
+        b.cycle_alternative(-1);
+        assert_eq!(b.current_idx(), alt.children[1]);
+
+        // Selecting a non-alternative child is rejected.
+        assert!(!b.select_alternative(0), "root node is not an alternative");
+    }
+
+    #[test]
+    fn free_play_branches_are_browsable() {
+        let games = crate::pgn::parse(include_str!("../examples/opera_game.pgn")).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+
+        // Branch at the root: play 1.d4 after the mainline's 1.e4 exists.
+        b.reset();
+        b.selected = Some(shakmaty::Square::D2);
+        b.play(shakmaty::Square::D4).unwrap();
+        let d4 = b.current_idx();
+        let alt = b.alternatives().expect("root now branches");
+        assert_eq!(alt.parent, 0);
+        assert_eq!(alt.children.len(), 2);
+        assert_eq!(alt.current, Some(d4));
+        // The PGN mainline move (e4) is the marked main line.
+        assert_eq!(b.main_line_child(0), Some(1));
+
+        // Cycle to the other branch (e4) and back.
+        b.cycle_alternative(-1);
+        assert_eq!(b.current_idx(), 1);
+        assert_eq!(b.nodes[1].san.as_deref(), Some("e4"));
+        b.cycle_alternative(1);
+        assert_eq!(b.current_idx(), d4);
     }
 
     #[test]

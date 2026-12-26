@@ -8,7 +8,10 @@
 //! * click a piece to select it (legal destinations are highlighted),
 //! * click a destination to play it — off-mainline moves create branches,
 //! * click a move in the list to jump there,
-//! * arrow keys step through the game.
+//! * arrow keys step through the game,
+//! * ChessBase-style variation browser: a combo box in the Moves panel lists
+//!   the alternative moves at the current position (PGN variations and
+//!   free-play branches alike); Ctrl+←/→ or `,` / `.` cycle through them.
 
 use crate::board::{BoardState, MoveCell};
 use crate::engine::{Engine, EngineInfo};
@@ -107,6 +110,12 @@ pub struct App {
     /// (navigation), the move list scrolls that move into view; while it is
     /// stable, manual scrolling of the list is left alone.
     last_moves_current: Option<usize>,
+    /// Variation-browser state recorded each frame for the headless tests:
+    /// number of alternatives the combo offers (0 = hidden), the labels shown
+    /// in it, and the node it marks as the current line's move.
+    var_alt_count: usize,
+    var_options: Vec<String>,
+    var_selected: Option<usize>,
     /// Laid-out content height of the move-list scroll area, in points,
     /// recorded each frame. Far exceeds the viewport when a long game is
     /// loaded, which is how the deep-row layout check proves every row is
@@ -156,6 +165,9 @@ impl App {
             side_view_h: 0.0,
             side_content_h: 0.0,
             last_moves_current: None,
+            var_alt_count: 0,
+            var_options: Vec::new(),
+            var_selected: None,
             moves_content_h: 0.0,
             show_game_list: saved_show,
             game_filter: String::new(),
@@ -302,10 +314,26 @@ impl App {
             ctx.input(|i| {
                 if let Some(board) = self.board.as_mut() {
                     if i.key_pressed(egui::Key::ArrowLeft) {
-                        board.backward();
+                        if i.modifiers.ctrl {
+                            // ChessBase-style: cycle to the previous variation.
+                            board.cycle_alternative(-1);
+                        } else {
+                            board.backward();
+                        }
                     }
                     if i.key_pressed(egui::Key::ArrowRight) {
-                        board.forward();
+                        if i.modifiers.ctrl {
+                            board.cycle_alternative(1);
+                        } else {
+                            board.forward();
+                        }
+                    }
+                    // `,` / `.` cycle variations too (same action as Ctrl+arrows).
+                    if i.key_pressed(egui::Key::Comma) {
+                        board.cycle_alternative(-1);
+                    }
+                    if i.key_pressed(egui::Key::Period) {
+                        board.cycle_alternative(1);
                     }
                     if i.key_pressed(egui::Key::Home) {
                         board.reset();
@@ -713,8 +741,39 @@ impl App {
 
     fn moves_panel(&mut self, ui: &mut egui::Ui) {
         let mut goto: Option<usize> = None;
+        let mut var_choice: Option<usize> = None;
         let mut comment_shown: Option<String> = None;
         let mut content_h = 0.0_f32; // laid-out move-list content height (metric)
+
+        // Variation browser: snapshot the alternatives around the current
+        // position (siblings of the current move when the cursor sits inside
+        // a branch, else this position's branching children) and offer a
+        // ChessBase-style combo above the move list. Works for PGN variations
+        // and free-play branches alike — both live in `Node.children`.
+        let menu: Option<VariationMenu> = self.board.as_ref().and_then(|b| {
+            let alt = b.alternatives()?;
+            Some(VariationMenu {
+                main: b.main_line_child(alt.parent),
+                entries: alt
+                    .children
+                    .iter()
+                    .map(|&c| VariationEntry {
+                        node: c,
+                        san: b.nodes[c].san.clone().unwrap_or_else(|| "?".to_string()),
+                        is_current: alt.current == Some(c),
+                    })
+                    .collect(),
+            })
+        });
+        // Metrics for the headless tests (combo visibility + contents).
+        self.var_alt_count = menu.as_ref().map(|m| m.entries.len()).unwrap_or(0);
+        self.var_options = menu
+            .as_ref()
+            .map(|m| m.entries.iter().map(|e| e.label(m.main)).collect())
+            .unwrap_or_default();
+        self.var_selected = menu
+            .as_ref()
+            .and_then(|m| m.entries.iter().find(|e| e.is_current).map(|e| e.node));
 
         egui::CollapsingHeader::new("Moves")
             .default_open(true)
@@ -728,6 +787,31 @@ impl App {
                 // a move, game switching); while it is stable, leave any manual
                 // scrolling of the list alone instead of fighting it every frame.
                 let follow = self.last_moves_current != Some(current);
+
+                // Variation combo: only rendered when the position branches
+                // (≥2 alternatives). The current line's move is marked; the
+                // main line is flagged so sidelines are recognizable.
+                if let Some(m) = &menu {
+                    let selected_label = m
+                        .entries
+                        .iter()
+                        .find(|e| e.is_current)
+                        .or_else(|| m.entries.first())
+                        .map(|e| e.label(m.main))
+                        .unwrap_or_default();
+                    let resp = egui::ComboBox::from_id_salt("variations")
+                        .selected_text(format!("Var: {selected_label}"))
+                        .show_ui(ui, |ui| {
+                            for e in &m.entries {
+                                if ui.selectable_label(e.is_current, e.label(m.main)).clicked() {
+                                    var_choice = Some(e.node);
+                                }
+                            }
+                        });
+                    resp.response.on_hover_text(
+                        "Alternative moves at this position\nCycle: Ctrl+←/→ or , / .",
+                    );
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("moves")
@@ -784,6 +868,11 @@ impl App {
         self.moves_content_h = content_h;
         self.last_moves_current = self.board.as_ref().map(|b| b.current_idx());
 
+        if let Some(child) = var_choice {
+            if let Some(board) = self.board.as_mut() {
+                board.select_alternative(child);
+            }
+        }
         if let Some(target) = goto {
             if let Some(board) = self.board.as_mut() {
                 if let Some(pos) = board.path.iter().position(|&n| n == target) {
@@ -1229,6 +1318,35 @@ fn trunc(s: &str, n: usize) -> String {
         let t: String = s.chars().take(n.saturating_sub(1)).collect();
         format!("{}…", t)
     }
+}
+
+/// One entry of the variation combo: an alternative move at the current
+/// position (a PGN sideline or a free-play branch).
+struct VariationEntry {
+    node: usize,
+    san: String,
+    /// True when the current path continues through this alternative.
+    is_current: bool,
+}
+
+impl VariationEntry {
+    /// Combo label: current move marked with a dot, main line flagged.
+    fn label(&self, main: Option<usize>) -> String {
+        let marker = if self.is_current { '●' } else { ' ' };
+        let tail = if main == Some(self.node) {
+            "  (main)"
+        } else {
+            ""
+        };
+        format!("{marker}{}{tail}", self.san)
+    }
+}
+
+/// Snapshot of the alternatives around the current position for the combo.
+struct VariationMenu {
+    /// The child considered the main line (longest continuation).
+    main: Option<usize>,
+    entries: Vec<VariationEntry>,
 }
 
 /// Render one move as a clickable list entry; returns its `Response` so the
@@ -1763,5 +1881,227 @@ mod tests {
             MOVE_LIST_MAX_HEIGHT,
             commented
         );
+    }
+
+    // -- variation browser ------------------------------------------------------
+
+    /// Synthetic PGN with a Berlin-style sideline: after 3.Bb5 the game
+    /// continues 3...a6 (main) with (3...Nf6 ...) as the sideline. Used by
+    /// the variation-browser tests below (always runs — no external fixture).
+    const VAR_PGN: &str = "[Event \"Variation test\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+        1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 Nd4) 4.Ba4 Nf6 5.O-O Be7 *\n";
+
+    /// Send a single key press as one headless frame. The event is consumed
+    /// on that frame, so follow with plain `run_frames` for the rest.
+    fn press_key(ctx: &egui::Context, app: &mut App, key: egui::Key, ctrl: bool) {
+        let mods = egui::Modifiers {
+            ctrl,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            modifiers: mods,
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update_with(ctx));
+    }
+
+    /// The combo must appear exactly when the position branches: hidden at a
+    /// leaf and at non-branching positions, and listing both alternatives
+    /// (with the main line flagged) once inside the sideline's branch —
+    /// marking the move the current line continues through.
+    #[test]
+    fn variation_combo_lists_alternatives_and_marks_current() {
+        let cfg = std::env::temp_dir().join(format!("pgnreader-var-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(VAR_PGN);
+
+        // End of the mainline: leaf, no branching -> combo hidden.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.var_alt_count, 0, "combo must be hidden at a leaf");
+        assert!(app.var_options.is_empty());
+
+        // Non-branching mid-game position (after 3.Nf3): also hidden.
+        app.board.as_mut().unwrap().reset();
+        for _ in 0..3 {
+            app.board.as_mut().unwrap().forward();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.var_alt_count, 0,
+            "combo must be hidden with <= 1 alternative"
+        );
+
+        // Branch point (3.Bb5): both alternatives listed, main line flagged,
+        // nothing marked current (the path stops at the branch point).
+        for _ in 0..2 {
+            app.board.as_mut().unwrap().forward();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.var_alt_count, 2, "3.Bb5 must offer a6 and Nf6");
+        assert_eq!(app.var_selected, None, "branch point has no current child");
+        let opts = app.var_options.join(" | ");
+        assert!(
+            opts.contains("a6") && opts.contains("(main)"),
+            "opts: {opts}"
+        );
+        assert!(opts.contains("Nf6"), "opts: {opts}");
+        assert!(
+            !opts.contains('●'),
+            "nothing is current at the branch point"
+        );
+
+        // Into the mainline move 3...a6: the combo marks it as current.
+        app.board.as_mut().unwrap().forward();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let a6 = app.board.as_ref().unwrap().current_idx();
+        assert_eq!(app.var_alt_count, 2);
+        assert_eq!(app.var_selected, Some(a6), "current move must be marked");
+        assert!(
+            app.var_options
+                .iter()
+                .any(|o| o.contains('●') && o.contains("a6")),
+            "opts: {:?}",
+            app.var_options
+        );
+    }
+
+    /// ChessBase-style keyboard cycling: Ctrl+←/→ and `,`/`.` swap the
+    /// current move to the next/previous alternative (wrapping, keeping the
+    /// move-list depth), and plain arrows still step through the game.
+    #[test]
+    fn variation_keyboard_cycling_switches_variations() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-varkey-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(VAR_PGN);
+
+        // Step to 3...a6 (inside the mainline, at the sideline's branch).
+        app.board.as_mut().unwrap().reset();
+        for _ in 0..6 {
+            app.board.as_mut().unwrap().forward();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("a6")
+        );
+        let a6 = app.board.as_ref().unwrap().current_idx();
+        let nf6 = app.board.as_ref().unwrap().nodes[a6].parent.and_then(|p| {
+            app.board.as_ref().unwrap().nodes[p]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| app.board.as_ref().unwrap().nodes[c].san.as_deref() == Some("Nf6"))
+        });
+        let nf6 = nf6.expect("Nf6 sideline exists");
+        let depth = app.board.as_ref().unwrap().path.len();
+
+        // Ctrl+ArrowRight: swap into the Nf6 sideline at the same depth.
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, true);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current_idx(), nf6, "Ctrl+Right must enter the sideline");
+            assert_eq!(b.path.len(), depth, "cycling swaps the move, keeps depth");
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.var_selected, Some(nf6), "combo marks the new current");
+
+        // '.' wraps forward back to a6; ',' wraps back to Nf6.
+        press_key(&ctx, &mut app, egui::Key::Period, false);
+        assert_eq!(
+            app.board.as_ref().unwrap().current_idx(),
+            a6,
+            "'.' cycles next"
+        );
+        press_key(&ctx, &mut app, egui::Key::Comma, false);
+        assert_eq!(
+            app.board.as_ref().unwrap().current_idx(),
+            nf6,
+            "',' cycles prev"
+        );
+
+        // Ctrl+ArrowLeft: back to a6.
+        press_key(&ctx, &mut app, egui::Key::ArrowLeft, true);
+        assert_eq!(
+            app.board.as_ref().unwrap().current_idx(),
+            a6,
+            "Ctrl+Left cycles prev"
+        );
+
+        // Plain arrows must NOT cycle: ArrowRight steps into 4.Ba4, ArrowLeft
+        // steps back to a6 (no collision with the variation shortcuts).
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("Ba4"),
+            "plain Right must step forward, not cycle"
+        );
+        press_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("a6"),
+            "plain Left must step back, not cycle"
+        );
+    }
+
+    /// Free-play branches (not just PGN variations) must show in the combo:
+    /// playing 1.d4 over the Opera game's 1.e4 makes the root branch, and the
+    /// keyboard cycles between the two first moves.
+    #[test]
+    fn variation_free_play_branch_shows_combo() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-varfree-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+
+        // Free-play branch at the root: 1.d4 next to the mainline's 1.e4.
+        {
+            let b = app.board.as_mut().unwrap();
+            b.reset();
+            b.selected = Some(shakmaty::Square::D2);
+            b.play(shakmaty::Square::D4).unwrap();
+        }
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let d4 = app.board.as_ref().unwrap().current_idx();
+        assert_eq!(app.var_alt_count, 2, "root must offer e4 and d4");
+        assert_eq!(app.var_selected, Some(d4), "free-play move marked current");
+        let opts = app.var_options.join(" | ");
+        assert!(
+            opts.contains("e4") && opts.contains("(main)"),
+            "opts: {opts}"
+        );
+        assert!(opts.contains("d4"), "opts: {opts}");
+
+        // ',' cycles back to the mainline's 1.e4 and updates the board.
+        press_key(&ctx, &mut app, egui::Key::Comma, false);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current_idx(), 1, "cycled to the e4 node");
+            assert_eq!(b.current().san.as_deref(), Some("e4"));
+        }
     }
 }
