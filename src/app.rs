@@ -5,7 +5,8 @@
 //! the current FEN at the bottom.
 //!
 //! Interaction model (lichess-like):
-//! * click a piece to select it (legal destinations are highlighted),
+//! * click a piece to select it (legal destinations are highlighted), or
+//!   drag it — the piece follows the cursor and drops on a legal square,
 //! * click a destination to play it — off-mainline moves create branches,
 //!   pawn moves to the promotion rank open a piece picker (Q/R/N/B),
 //! * click a move in the list to jump there,
@@ -66,6 +67,9 @@ const SIDELINE_MAX_PLY: usize = 4;
 /// jumping into a sideline reveals the rest.
 const SIDELINE_MAX_DEPTH: usize = 4;
 const SIDELINE_MAX_SIDELINE_ROWS: usize = 12;
+
+/// Pointer travel (px) that turns a press on a piece into a drag.
+const DRAG_THRESHOLD_PX: f32 = 4.0;
 
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
@@ -166,6 +170,8 @@ pub struct App {
     /// A pawn move to the promotion rank awaiting a piece choice (the
     /// picker window is open).
     pending_promotion: Option<PendingPromotion>,
+    /// A piece currently being dragged (press held on it).
+    piece_drag: Option<PieceDrag>,
     /// Promotion-picker metrics for the headless tests: whether the picker
     /// is open, and the on-screen rects of its Q/R/N/B buttons.
     promo_pending: bool,
@@ -241,6 +247,7 @@ impl App {
             games_scroll_request: false,
             board: None,
             pending_promotion: None,
+            piece_drag: None,
             promo_pending: false,
             promo_rects: Vec::new(),
             board_rect: None,
@@ -1281,44 +1288,86 @@ impl App {
                 ui.separator();
 
                 // board
-                let (rect, response) = ui
-                    .allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::click());
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(board_size, board_size), egui::Sense::drag());
                 self.board_rect = Some(rect);
-                let clicked = handle_board_painting(
+                let paint = handle_board_painting(
                     ui,
                     board,
                     engine_info.as_ref(),
                     rect,
-                    &response,
                     self.uses_chess_font,
+                    self.piece_drag.as_ref(),
                 );
-                if let Some(square) = clicked {
-                    // second click on own piece re-selects; otherwise try move
-                    if board.selected == Some(square) {
-                        board.selected = None;
-                    } else if board.selected.is_some() {
-                        let from = board.selected.expect("just checked");
-                        let choices = board.promotion_choices(from, square);
-                        if choices.is_empty() {
-                            let _ = board.play(square);
-                        } else if self.pending_promotion.is_none() {
-                            // Promotion: open the piece picker instead of
-                            // auto-queening.
-                            let white = board
-                                .position()
-                                .board()
-                                .piece_at(from)
-                                .map(|p| p.color == Color::White)
-                                .unwrap_or(false);
-                            self.pending_promotion = Some(PendingPromotion {
-                                from,
-                                to: square,
-                                white,
-                            });
+
+                // Press on one of my pieces starts a potential drag and
+                // selects it (so the legal-move dots show during the drag).
+                if let (Some(sq), Some(p)) = (paint.pressed, paint.pointer) {
+                    if piece_is_mine(board, sq) {
+                        let was_selected = board.selected == Some(sq);
+                        if !was_selected {
+                            board.selected = Some(sq);
+                        }
+                        self.piece_drag = Some(PieceDrag {
+                            from: sq,
+                            press_pos: p,
+                            pointer: p,
+                            active: false,
+                            was_selected,
+                        });
+                    }
+                }
+                // Track the pointer while a drag is held; cancel it if the
+                // pointer leaves the board.
+                let mut cancel_drag = false;
+                if let Some(drag) = self.piece_drag.as_mut() {
+                    match paint.pointer {
+                        Some(p) => {
+                            drag.pointer = p;
+                            if !drag.active && p.distance(drag.press_pos) > DRAG_THRESHOLD_PX {
+                                drag.active = true;
+                            }
+                        }
+                        None => cancel_drag = true,
+                    }
+                }
+                if cancel_drag {
+                    self.piece_drag = None;
+                }
+                // Release: a real drag drops on the release square; a plain
+                // press+release keeps the click-to-move behavior.
+                if paint.release {
+                    if let Some(drag) = self.piece_drag.take() {
+                        if drag.active {
+                            if let Some(sq) = paint.released {
+                                if sq != drag.from && board.legal_targets(drag.from).contains(&sq) {
+                                    play_or_offer_promotion(
+                                        board,
+                                        &mut self.pending_promotion,
+                                        drag.from,
+                                        sq,
+                                    );
+                                }
+                                // Invalid/off-board drop: the piece returns;
+                                // keep the selection so a click can finish it.
+                            }
+                        } else if drag.was_selected && paint.released == Some(drag.from) {
+                            // Simple click on the already-selected piece:
+                            // toggle the selection off.
                             board.selected = None;
                         }
-                    } else if piece_is_mine(board, square) {
-                        board.selected = Some(square);
+                        // Otherwise: a simple click selecting a piece (the
+                        // press already selected it) — keep it.
+                    } else if let Some(sq) = paint.released {
+                        // Click on a non-piece square (or a stray release).
+                        if board.selected == Some(sq) {
+                            board.selected = None;
+                        } else if board.selected.is_some() {
+                            let from = board.selected.expect("just checked");
+                            play_or_offer_promotion(board, &mut self.pending_promotion, from, sq);
+                        } else if piece_is_mine(board, sq) {
+                            board.selected = Some(sq);
+                        }
                     }
                 }
             });
@@ -1387,6 +1436,58 @@ struct PendingPromotion {
     white: bool,
 }
 
+/// A piece being dragged: the press is held on `from`, pointer tracked.
+#[derive(Debug, Clone, Copy)]
+struct PieceDrag {
+    from: Square,
+    /// Pointer position at press (drag-threshold reference).
+    press_pos: egui::Pos2,
+    /// Current pointer position (the ghost piece follows it).
+    pointer: egui::Pos2,
+    /// True once the pointer moved past the drag threshold.
+    active: bool,
+    /// Whether `from` was already selected at press (a simple click on it
+    /// then toggles the selection off).
+    was_selected: bool,
+}
+
+/// Pointer interaction with the board for one frame (drag & drop +
+/// click-to-move).
+struct BoardPaint {
+    /// Press started over this square.
+    pressed: Option<Square>,
+    /// A release happened over the board widget (any position).
+    release: bool,
+    /// Release over this square (None if released off-board).
+    released: Option<Square>,
+    /// Current pointer position while interacting (press/drag) over the board.
+    pointer: Option<egui::Pos2>,
+}
+
+/// Play `from`→`to`, or open the promotion picker when it promotes. The
+/// picker state is passed in explicitly so this stays a free function (it
+/// is called while `board` borrows `App::board`).
+fn play_or_offer_promotion(
+    board: &mut BoardState,
+    pending: &mut Option<PendingPromotion>,
+    from: Square,
+    to: Square,
+) {
+    if board.promotion_choices(from, to).is_empty() {
+        board.selected = Some(from);
+        let _ = board.play(to);
+    } else if pending.is_none() {
+        let white = board
+            .position()
+            .board()
+            .piece_at(from)
+            .map(|p| p.color == Color::White)
+            .unwrap_or(false);
+        *pending = Some(PendingPromotion { from, to, white });
+        board.selected = None;
+    }
+}
+
 /// True if `square` holds a piece of the side to move.
 fn piece_is_mine(board: &BoardState, square: Square) -> bool {
     board
@@ -1397,15 +1498,16 @@ fn piece_is_mine(board: &BoardState, square: Square) -> bool {
         .unwrap_or(false)
 }
 
-/// Paint the board, handle the click, return the clicked square (if any).
+/// Paint the board and report this frame's pointer interaction (press /
+/// release / current pointer) for drag & drop and click-to-move.
 fn handle_board_painting(
     ui: &mut egui::Ui,
     board: &BoardState,
     engine: Option<&EngineInfo>,
     rect: egui::Rect,
-    response: &egui::Response,
     uses_chess_font: bool,
-) -> Option<Square> {
+    drag: Option<&PieceDrag>,
+) -> BoardPaint {
     let cell = rect.width() / 8.0;
     let painter = ui.painter();
 
@@ -1419,6 +1521,19 @@ fn handle_board_painting(
             rect.min + egui::vec2(col as f32 * cell, row as f32 * cell),
             egui::vec2(cell, cell),
         )
+    };
+    let square_at_pos = |pos: egui::Pos2| -> Option<Square> {
+        let col = ((pos.x - rect.min.x) / cell).floor();
+        let row = ((pos.y - rect.min.y) / cell).floor();
+        if !(0.0..8.0).contains(&col) || !(0.0..8.0).contains(&row) {
+            return None;
+        }
+        let (file, rank) = if board.flipped {
+            (7 - col as u32, row as u32)
+        } else {
+            (col as u32, 7 - row as u32)
+        };
+        Some(Square::new(file + rank * 8))
     };
     let center_of = |sq: Square| -> egui::Pos2 {
         let (file, rank) = (sq.file().to_u32(), sq.rank().to_u32());
@@ -1500,6 +1615,13 @@ fn handle_board_painting(
     for file in 0..8 {
         for rank in 0..8 {
             let sq = Square::new(file + rank * 8);
+            // The dragged piece is "in hand": hide it from the board while
+            // its ghost follows the pointer.
+            if let Some(d) = drag {
+                if d.active && sq == d.from && rect.contains(d.pointer) {
+                    continue;
+                }
+            }
             if let Some(piece) = board.position().board().piece_at(sq) {
                 let idx = usize::from(piece.role) - 1;
                 let (glyph, font_id) = if uses_chess_font {
@@ -1554,23 +1676,82 @@ fn handle_board_painting(
         }
     }
 
-    // click handling
-    let mut clicked = None;
-    if response.clicked() {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            let col = ((pointer.x - rect.min.x) / cell).floor();
-            let row = ((pointer.y - rect.min.y) / cell).floor();
-            if (0.0..8.0).contains(&col) && (0.0..8.0).contains(&row) {
-                let (file, rank) = if board.flipped {
-                    (7 - col as u32, row as u32)
+    // Dragged piece: lighten the square under the cursor and draw the ghost
+    // (with a soft shadow) on top of everything.
+    if let Some(d) = drag {
+        if d.active && rect.contains(d.pointer) {
+            if let Some(sq) = square_at_pos(d.pointer) {
+                let r = square_at(sq.file().to_u32(), sq.rank().to_u32());
+                painter.rect_filled(r, 0.0, Color32::from_rgba_premultiplied(255, 255, 255, 46));
+            }
+            if let Some(piece) = board.position().board().piece_at(d.from) {
+                let idx = usize::from(piece.role) - 1;
+                let (glyph, font_id) = if uses_chess_font {
+                    (
+                        GLYPHS[idx].to_string(),
+                        egui::FontId::new(cell * 0.8, egui::FontFamily::Name(PIECE_FONT.into())),
+                    )
                 } else {
-                    (col as u32, 7 - row as u32)
+                    (
+                        LETTERS[idx].to_string(),
+                        egui::FontId::proportional(cell * 0.6),
+                    )
                 };
-                clicked = Some(Square::new(file + rank * 8));
+                let color = match piece.color {
+                    Color::White => WHITE_PIECE,
+                    Color::Black => BLACK_PIECE,
+                };
+                painter.text(
+                    d.pointer + egui::vec2(1.5, 2.0),
+                    egui::Align2::CENTER_CENTER,
+                    glyph.clone(),
+                    font_id.clone(),
+                    Color32::from_black_alpha(90),
+                );
+                painter.text(
+                    d.pointer,
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    font_id,
+                    color,
+                );
             }
         }
     }
-    clicked
+
+    // Pointer interaction for drag & drop + click-to-move. egui 0.29's
+    // `Response` has no clean press/release edges, so read the global pointer
+    // state; `square_at_pos` returns None off-board, which scopes the edges
+    // to the board.
+    let ctx = ui.ctx();
+    let pb = egui::PointerButton::Primary;
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    // Call `square_at_pos` directly (not via `and_then`): it is used at
+    // several sites, so passing it by value/move would not compile, and both
+    // `|p| square_at_pos(p)` and `&square_at_pos` trip clippy lints.
+    let pressed = if ctx.input(|i| i.pointer.button_pressed(pb)) {
+        match pointer {
+            Some(p) => square_at_pos(p),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let release = ctx.input(|i| i.pointer.button_released(pb));
+    let released = if release {
+        match pointer {
+            Some(p) => square_at_pos(p),
+            None => None,
+        }
+    } else {
+        None
+    };
+    BoardPaint {
+        pressed,
+        release,
+        released,
+        pointer,
+    }
 }
 
 fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&EngineInfo>) {
@@ -2533,6 +2714,105 @@ mod tests {
             Some("a6"),
             "plain Left must step back, not cycle"
         );
+    }
+
+    /// Simulate a piece drag: press at `from`, move to `to` in `steps`
+    /// frames, release at `to`.
+    fn drag_to(ctx: &egui::Context, app: &mut App, from: egui::Pos2, to: egui::Pos2, steps: usize) {
+        let frame = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update_with(ctx));
+        };
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(from), press(from, true)],
+        );
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let p = from + (to - from) * t;
+            frame(ctx, app, vec![egui::Event::PointerMoved(p)]);
+        }
+        frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(to), press(to, false)],
+        );
+    }
+
+    /// Drag & drop: dragging a piece to a legal square plays the move
+    /// (board + move list follow); an illegal drop cancels but keeps the
+    /// selection; plain clicks still select/deselect (no regression).
+    #[test]
+    fn drag_and_drop_pieces() {
+        let cfg = std::env::temp_dir().join(format!("pgnreader-dnd-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        // `from_game` parks the cursor at the game's end; rewind to the
+        // start position so the pieces are on their initial squares.
+        app.board.as_mut().unwrap().reset();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        let rect = app.board_rect.expect("board rect recorded");
+        let cell = rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            rect.min + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        let e2 = center(4, 1);
+        let e4 = center(4, 3);
+        let e5 = center(4, 4);
+
+        // Plain clicks still select / deselect (click-to-move regression).
+        click_at(&ctx, &mut app, e2);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert_eq!(app.board.as_ref().unwrap().selected, Some(Square::E2));
+        click_at(&ctx, &mut app, e2);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert_eq!(app.board.as_ref().unwrap().selected, None);
+
+        // Drag e2 → e4 plays the move.
+        drag_to(&ctx, &mut app, e2, e4, 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current().san.as_deref(), Some("e4"), "drag-drop plays");
+            assert_eq!(b.path.len(), 2);
+            assert_eq!(b.selected, None, "selection cleared after the move");
+            assert!(app.piece_drag.is_none(), "drag state cleared");
+        }
+
+        // Undo, then drag to an illegal square: no move, selection kept.
+        app.board.as_mut().unwrap().reset();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        drag_to(&ctx, &mut app, e2, e5, 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert_eq!(b.current().ply, 0, "illegal drop plays nothing");
+            assert_eq!(
+                b.selected,
+                Some(Square::E2),
+                "selection kept for a click finish"
+            );
+            assert!(app.piece_drag.is_none(), "drag state cleared");
+        }
     }
 
     /// Simulate a mouse click at `pos`: one frame with the button pressed,
