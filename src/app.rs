@@ -108,6 +108,15 @@ const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
 const MOVE_LIST_MAX_HEIGHT: f32 = 280.0;
 const COMMENT_BOX_MAX_HEIGHT: f32 = 170.0;
 
+/// Rail width for side-panel sliders that **share a row** (egui's default
+/// `spacing.slider_width` of 100px makes each slider ~190px of min width
+/// with its value + label, so two of them forced the whole side panel to
+/// ~410px instead of its declared 300 — squeezing the board). These sliders
+/// keep their value readout and drag/keyboard interaction; only the rail is
+/// narrower. Applied as a scoped style override, so full-width sliders
+/// elsewhere (e.g. the UCI options section) keep the comfortable default.
+const SIDE_ROW_SLIDER_WIDTH: f32 = 40.0;
+
 /// Maximum plies a sideline row shows of its continuation in compact mode
 /// (the alternative plus its main-line continuation).
 const SIDELINE_MAX_PLY: usize = 4;
@@ -1135,6 +1144,11 @@ impl App {
                 // layout guards (no-variation fixtures) are untouched.
                 if menu.is_some() || !sidelines.is_empty() {
                     ui.horizontal(|ui| {
+                        // Same narrow-rail override as the Engine slider row:
+                        // the sideline Depth slider shares this row with the
+                        // variation combo and the "vars" toggle, and a
+                        // default-width slider would widen the panel again.
+                        ui.style_mut().spacing.slider_width = SIDE_ROW_SLIDER_WIDTH;
                         if let Some(m) = &menu {
                             let selected_label = m
                                 .entries
@@ -1401,6 +1415,13 @@ impl App {
                 // eat into the side panel's tight headroom budget (the
                 // collapsed-fit layout guards).
                 ui.horizontal(|ui| {
+                    // Narrow rails: two default-width (100px) sliders plus
+                    // their value/label text demanded ~392px of min width,
+                    // which pushed the whole side panel to ~426px instead of
+                    // its declared 300px and squeezed the board. The scoped
+                    // style override keeps this row within the panel's width
+                    // without hiding or clipping anything.
+                    ui.style_mut().spacing.slider_width = SIDE_ROW_SLIDER_WIDTH;
                     ui.add(egui::Slider::new(&mut self.engine_depth, 1..=22).text("Depth"));
                     ui.add(egui::Slider::new(&mut self.engine_multipv, 1..=5).text("Lines"))
                         .on_hover_text(
