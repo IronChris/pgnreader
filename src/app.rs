@@ -3837,4 +3837,43 @@ mod tests {
             assert_eq!(b.current().san.as_deref(), Some("e4"));
         }
     }
+
+    /// Regression guard for the side panel's *width* budget (the sibling of
+    /// the height guards): the panel is declared 300px wide, but wide
+    /// content min-widths push it wider and squeeze the central board — the
+    /// Engine Depth+Lines slider row once forced it to ~426px, shrinking the
+    /// board from 534px to 414px at this window size (see the slider-rail
+    /// fix). If some future widget inflates the side panel's min-width again,
+    /// the board drops below the floor below and this fails.
+    #[test]
+    fn board_gets_enough_space() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-boardw-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        app.games_panel_width = Some(300.0);
+        app.show_game_list = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 4);
+
+        let board_w = app
+            .board_rect
+            .map(|r| r.width())
+            .expect("board rect recorded");
+        println!("BOARD WIDTH @1200x800 (games=300): {board_w:.0}px");
+        // Post-fix measurement: 534px (games panel 300 + side panel 300 at a
+        // 1200px window). The pre-fix regression measured 414px. A generous
+        // 34px margin absorbs sub-pixel/style drift without letting the old
+        // ~126px squeeze back in unnoticed.
+        assert!(
+            board_w >= 500.0,
+            "board must keep the space reclaimed by the compact side panel: \n\
+             got {board_w:.0}px, expected >= 500px (was 534px after the fix, \n\
+             414px when the side panel ballooned to ~426px — did some side-panel \n\
+             widget start demanding a huge min-width again?)",
+        );
+    }
 }
