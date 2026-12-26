@@ -66,9 +66,32 @@ fn install_piece_font(ctx: &egui::Context) -> bool {
     false
 }
 
+/// App-wide base font size. egui's default body text is 12.5px, which is a
+/// touch small on a desktop; every text style is scaled so the body lands on
+/// this value while keeping the relative hierarchy (headings stay larger,
+/// small text stays small).
+const BASE_FONT_SIZE: f32 = 14.0;
+const DEFAULT_BODY_SIZE: f32 = 12.5;
+
+/// Scale every text style (in both the light and dark themes) by the ratio of
+/// [`BASE_FONT_SIZE`] to egui's default body size. Using `all_styles_mut`
+/// means the bigger font survives a light/dark theme switch.
+fn bump_base_font(ctx: &egui::Context) {
+    let factor = BASE_FONT_SIZE / DEFAULT_BODY_SIZE;
+    ctx.all_styles_mut(|style| {
+        for font_id in style.text_styles.values_mut() {
+            font_id.size *= factor;
+        }
+    });
+}
+
 pub struct App {
     games: Vec<PgnGame>,
     game_index: usize,
+    /// Side-panel layout metrics (visible and content height, in points),
+    /// recorded each frame; used by the layout regression test.
+    side_view_h: f32,
+    side_content_h: f32,
     /// Visibility of the left-hand game list panel.
     show_game_list: bool,
     /// Current (possibly user-dragged) width of the game list panel.
@@ -106,9 +129,12 @@ impl App {
     pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
         let (saved_show, saved_width) = load_prefs();
         let uses_chess_font = install_piece_font(ctx);
+        bump_base_font(ctx);
         let mut app = App {
             games: Vec::new(),
             game_index: 0,
+            side_view_h: 0.0,
+            side_content_h: 0.0,
             show_game_list: saved_show,
             game_filter: String::new(),
             games_panel_width: saved_width,
@@ -596,6 +622,7 @@ impl App {
         egui::SidePanel::right("side")
             .default_width(300.0)
             .show(ctx, |ui| {
+                let view_h = ui.available_height();
                 // Scroll the whole column so the comment box (and the other
                 // stacked sections) can never push the lower panels out of
                 // reach on short windows.
@@ -610,7 +637,9 @@ impl App {
                         self.engine_panel(ui);
                         ui.separator();
                         self.pgn_panel(ui);
+                        self.side_content_h = ui.min_rect().height();
                     });
+                self.side_view_h = view_h;
             });
     }
 
@@ -1179,6 +1208,78 @@ mod tests {
             (GAMES_PANEL_MIN_WIDTH - 0.5..=600.5).contains(&regrown),
             "regrown panel width {} out of range",
             regrown
+        );
+    }
+
+    /// Layout regression test: with the base font at 14px, how tall is the
+    /// side panel in the true worst case — a long game where *every* move
+    /// carries a long comment, measured at the final position, so the move
+    /// list (capped) and the comment box (capped) are both at maximum height
+    /// at once? Prints the numbers so we can judge whether the engine/PGN
+    /// sections get cramped. Deterministic (no external file needed).
+    #[test]
+    fn side_panel_layout_at_base_font() {
+        // Isolate from the user's real config file.
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-layout-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+
+        // A legal knight-shuffle game; every move gets a long comment so the
+        // final position shows a capped comment box over a capped move list.
+        let long = "annotated line. ".repeat(60);
+        let mut moves = String::new();
+        for _ in 0..16 {
+            for san in ["Nf3", "Nf6", "Ng1", "Ng8"] {
+                moves.push_str(&format!("{} {{{}}} ", san, long));
+            }
+        }
+        let pgn = format!(
+            "[Event \"Mastering the Isolated Pawn\"][Site \"localhost\"][Date \"2026.09.15\"]\n\
+             [Round \"3\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
+             [ECO \"D41\"][WhiteElo \"2400\"][BlackElo \"2500\"]\n\n{}*\n",
+            moves
+        );
+        app.load_text(&pgn);
+        // Loading lands on the final position: move list full + comment shown.
+
+        // The default window size the app opens with.
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
+
+        let view = app.side_view_h;
+        let content = app.side_content_h;
+        let overflow = (content - view).max(0.0);
+        let comment_len = app
+            .board
+            .as_ref()
+            .and_then(|b| b.current().comment.as_deref())
+            .map(|c| c.chars().count())
+            .unwrap_or(0);
+        let move_rows = app.board.as_ref().map(|b| b.move_table().len()).unwrap_or(0);
+        println!(
+            "SIDE PANEL @14px font (worst case): content={:.0}px  view={:.0}px  overflow={:.0}px  (~{:.1} screenfuls)  [comment={} chars, move_rows={}]",
+            content,
+            view,
+            overflow,
+            content / view.max(1.0),
+            comment_len,
+            move_rows
+        );
+        assert!(
+            view > 0.0 && content > 0.0,
+            "layout metrics were not recorded"
+        );
+        // Robustness bound: even the worst case must not need more than one
+        // extra screenful of scrolling (guards against a section accidentally
+        // blowing the panel up). Current worst case overflows by ~96px.
+        assert!(
+            overflow <= view,
+            "side panel worst-case overflow {:.0}px exceeds one screenful ({:.0}px)",
+            overflow,
+            view
         );
     }
 }
