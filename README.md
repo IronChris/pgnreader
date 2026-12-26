@@ -27,6 +27,11 @@ PGN paste on the right, toolbar on top, live FEN in the status bar.*
   to Stockfish, shows eval (centipawns or mate, White's perspective), best
   move + PV, draws the best-move arrow on the board, and renders a live eval
   bar. Binary auto-discovery (`$PGNREADER_ENGINE`, `PATH`, Homebrew paths).
+- **Game list panel** — searchable, resizable (drag the border), with a
+  filter box; clicking jumps to a game, and `[` / `]` navigation auto-scrolls
+  the current game into view. Panel width and visibility persist between
+  sessions (`~/Library/Application Support/pgnreader/config` on macOS,
+  `~/.config/pgnreader/config` on Linux).
 - **Game metadata** — White, Black, Result, Event, Site, Date, Round, ECO,
   Elos; multi-game navigation with `[` / `]`.
 

@@ -67,8 +67,13 @@ pub struct App {
     game_index: usize,
     /// Visibility of the left-hand game list panel.
     show_game_list: bool,
+    /// Current (possibly user-dragged) width of the game list panel.
+    games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
+    /// Last persisted (show_game_list, games_panel_width) pair, used to
+    /// detect changes worth writing back to the config file.
+    last_saved_prefs: (bool, Option<f32>),
     /// Set when the game changes via navigation keys/buttons; makes the game
     /// list scroll the current entry into view on the next frame.
     games_scroll_request: bool,
@@ -90,12 +95,15 @@ pub struct App {
 
 impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+        let (saved_show, saved_width) = load_prefs();
         let uses_chess_font = install_piece_font(&_cc.egui_ctx);
         let mut app = App {
             games: Vec::new(),
             game_index: 0,
-            show_game_list: true,
+            show_game_list: saved_show,
             game_filter: String::new(),
+            games_panel_width: saved_width,
+            last_saved_prefs: (saved_show, saved_width),
             games_scroll_request: false,
             board: None,
             uses_chess_font,
@@ -295,9 +303,22 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.status_bar(ctx);
         if self.show_game_list {
-            egui::SidePanel::left("games")
-                .default_width(300.0)
+            // Resizable: the user drags the panel border; egui remembers the
+            // width within the session, and we mirror it into
+            // `games_panel_width` so it can be persisted across sessions.
+            let panel = egui::SidePanel::left("games")
+                .resizable(true)
+                .default_width(self.games_panel_width.unwrap_or(300.0))
                 .show(ctx, |ui| self.games_panel(ui));
+            let w = panel.response.rect.width();
+            if w > 0.0 && self.games_panel_width.map(|p| (p - w).abs() > 0.5).unwrap_or(true) {
+                self.games_panel_width = Some(w);
+            }
+        }
+        // Persist visibility + width whenever either changes.
+        if self.last_saved_prefs != (self.show_game_list, self.games_panel_width) {
+            save_prefs(self.show_game_list, self.games_panel_width);
+            self.last_saved_prefs = (self.show_game_list, self.games_panel_width);
         }
         self.side_panel(ctx);
         self.central(ctx);
@@ -937,6 +958,64 @@ fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&Engine
         Color32::TRANSPARENT,
         Stroke::new(1.0_f32, Color32::from_gray(90)),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Preferences persistence (plain key=value file, no dependencies)
+// ---------------------------------------------------------------------------
+
+fn config_path() -> Option<std::path::PathBuf> {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/pgnreader"))
+    } else if cfg!(windows) {
+        std::env::var("APPDATA")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join("pgnreader"))
+    } else {
+        std::env::var("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .ok()
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".config/pgnreader"))
+            })
+    }?;
+    Some(base.join("config"))
+}
+
+/// Load (show_game_list, games_panel_width) from the config file.
+fn load_prefs() -> (bool, Option<f32>) {
+    let Some(path) = config_path() else {
+        return (true, None);
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (true, None);
+    };
+    let mut show = true;
+    let mut width = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("show_game_list=") {
+            show = v.trim() == "true";
+        } else if let Some(v) = line.strip_prefix("games_panel_width=") {
+            width = v.trim().parse().ok();
+        }
+    }
+    (show, width)
+}
+
+fn save_prefs(show: bool, width: Option<f32>) {
+    let Some(path) = config_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = format!("show_game_list={}\n", show);
+    if let Some(w) = width {
+        text += &format!("games_panel_width={:.1}\n", w);
+    }
+    let _ = std::fs::write(path, text);
 }
 
 /// Truncate a string to at most `n` characters (with an ellipsis).
