@@ -450,3 +450,28 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod downloads_check {
+    #[test]
+    fn replays_all_downloads_games() {
+        let path = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        let Ok(text) = std::fs::read_to_string(path) else {
+            eprintln!("SKIP: file not present");
+            return;
+        };
+        let games = super::parse(&text).unwrap();
+        println!("games: {}", games.len());
+        let mut errs = 0;
+        for (i, g) in games.iter().enumerate() {
+            if let Err(e) = crate::board::BoardState::from_game(g) {
+                errs += 1;
+                if errs <= 8 {
+                    println!("game {} ({} vs {}): {}", i, g.white(), g.black(), e);
+                }
+            }
+        }
+        println!("replay errors: {} / {}", errs, games.len());
+        assert_eq!(errs, 0, "some games failed to replay");
+    }
+}

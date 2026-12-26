@@ -146,10 +146,13 @@ impl BoardState {
             });
             self.nodes[cur].children.push(child);
 
-            // recurse into variations attached to this move
+            // PGN semantics: a variation following move M is an *alternative*
+            // to M and branches from M's origin node (the position *before*
+            // M was played) — e.g. in "3.Bb5 a6 (3...Nf6) 4.Ba4" the Berlin
+            // variation branches after 3.Bb5, not after a6.
             for (vi, var) in m.variations.iter().enumerate() {
-                self.extend_line(child, var)
-                    .map_err(|e| format!("variation after `{}` (#{}): {}", m.san, vi + 1, e))?;
+                self.extend_line(cur, var)
+                    .map_err(|e| format!("variation of `{}` (#{}): {}", m.san, vi + 1, e))?;
             }
             cur = child;
         }
