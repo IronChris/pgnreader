@@ -98,9 +98,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(_cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<String>) -> Self {
+        Self::new_with_ctx(&cc.egui_ctx, args)
+    }
+
+    /// Constructor usable without eframe (tests drive a bare `egui::Context`).
+    pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
         let (saved_show, saved_width) = load_prefs();
-        let uses_chess_font = install_piece_font(&_cc.egui_ctx);
+        let uses_chess_font = install_piece_font(ctx);
         let mut app = App {
             games: Vec::new(),
             game_index: 0,
@@ -231,6 +236,14 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_with(ctx);
+    }
+}
+
+impl App {
+    /// Frame body, split out from `eframe::App::update` so headless tests can
+    /// drive it with a bare `egui::Context`.
+    pub fn update_with(&mut self, ctx: &egui::Context) {
         self.poll_engine(ctx);
 
         // Global keyboard shortcuts (only when no text input has focus).
@@ -974,6 +987,10 @@ fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&Engine
 // ---------------------------------------------------------------------------
 
 fn config_path() -> Option<std::path::PathBuf> {
+    // Test/automation override: keeps tests from touching the real config.
+    if let Ok(p) = std::env::var("PGNREADER_CONFIG") {
+        return Some(std::path::PathBuf::from(p));
+    }
     let base = if cfg!(target_os = "macos") {
         std::env::var("HOME")
             .ok()
@@ -1034,6 +1051,75 @@ fn trunc(s: &str, n: usize) -> String {
     } else {
         let t: String = s.chars().take(n.saturating_sub(1)).collect();
         format!("{}…", t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPERA: &str = include_str!("../examples/opera_game.pgn");
+
+    /// Drive `frames` headless egui frames at the given window size.
+    fn run_frames(ctx: &egui::Context, app: &mut App, w: f32, h: f32, frames: usize) {
+        for _ in 0..frames {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(w, h),
+            ));
+            ctx.run(input, |ctx| app.update_with(ctx));
+        }
+    }
+
+    /// Regression test for the games-panel width clamp: after the window is
+    /// shrunk, the panel must be pulled back in to at most half the window
+    /// width (and never below the minimum).
+    #[test]
+    fn games_panel_width_is_pulled_back_when_window_shrinks() {
+        // Isolate from the user's real config file.
+        let cfg = std::env::temp_dir().join(format!("pgnreader-test-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        assert!(app.show_game_list, "panel should be visible by default");
+
+        // Wide window: the panel opens at its default width, well within half.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        let wide = app.games_panel_width.expect("panel width recorded");
+        assert!(
+            (wide - 300.0).abs() < 1.0,
+            "expected default width ~300, got {}",
+            wide
+        );
+
+        // Shrink the window to 500px wide: half of that is 250, so the
+        // max-width clamp must pull the 300px panel back in.
+        run_frames(&ctx, &mut app, 500.0, 400.0, 3);
+        let narrow = app.games_panel_width.expect("panel width recorded");
+        assert!(
+            narrow <= 250.0 + 0.5,
+            "panel width {} was not pulled back to <= half of 500",
+            narrow
+        );
+        assert!(
+            narrow >= GAMES_PANEL_MIN_WIDTH - 0.5,
+            "panel width {} collapsed below the {}px minimum",
+            narrow,
+            GAMES_PANEL_MIN_WIDTH
+        );
+
+        // Grow again: the width stays within the clamp range.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        let regrown = app.games_panel_width.expect("panel width recorded");
+        assert!(
+            (GAMES_PANEL_MIN_WIDTH - 0.5..=600.5).contains(&regrown),
+            "regrown panel width {} out of range",
+            regrown
+        );
     }
 }
 
