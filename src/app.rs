@@ -708,26 +708,48 @@ impl App {
     /// essay-length ones) scroll inside a capped-height area; the text is
     /// selectable so it can be copied.
     fn comment_box(ui: &mut egui::Ui, comment: &str) {
-        const ACCENT: Color32 = Color32::from_rgb(226, 168, 52); // amber
+        // Theme-aware sticky-note palette: a solid warm background with
+        // high-contrast text in both light and dark themes. (egui's default
+        // body text is only 12.5px, so the comment is bumped up to 16px.)
+        let dark = ui.visuals().dark_mode;
+        let (bg, border, header, text) = if dark {
+            (
+                Color32::from_rgb(62, 48, 20),    // deep warm brown
+                Color32::from_rgb(244, 196, 92),  // bright amber
+                Color32::from_rgb(255, 212, 112), // brighter amber header
+                Color32::from_rgb(248, 243, 232), // near-white
+            )
+        } else {
+            (
+                Color32::from_rgb(255, 247, 222), // pale cream
+                Color32::from_rgb(191, 136, 16),  // strong amber
+                Color32::from_rgb(140, 92, 8),    // dark amber header
+                Color32::from_rgb(38, 30, 14),    // near-black brown
+            )
+        };
         let frame = egui::Frame::none()
-            .fill(Color32::from_rgba_premultiplied(120, 92, 24, 50))
-            .stroke(egui::Stroke::new(1.5_f32, ACCENT))
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.5_f32, border))
             .rounding(egui::Rounding::same(10.0))
             .inner_margin(egui::Margin::symmetric(12.0, 10.0));
         frame.show(ui, |ui| {
             ui.horizontal_top(|ui| {
-                // Amber dot marker.
+                // Dot marker.
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, ACCENT);
+                ui.painter().circle_filled(rect.center(), 4.5, border);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("COMMENT").small().strong().color(ACCENT));
+                    ui.label(RichText::new("COMMENT").strong().size(14.0).color(header));
                     egui::ScrollArea::vertical()
                         .id_salt("comment_box")
-                        .max_height(200.0)
+                        .max_height(220.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.add(egui::Label::new(comment).wrap().selectable(true));
+                            ui.add(
+                                egui::Label::new(RichText::new(comment).size(16.0).color(text))
+                                    .wrap()
+                                    .selectable(true),
+                            );
                         });
                 });
             });
@@ -1169,8 +1191,14 @@ fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Optio
     }
     // Tint moves that carry a comment amber so annotated positions are
     // discoverable in the list (the full text shows in the comment box).
+    // Use a theme-aware amber so the tint stays readable in both themes.
     if cell.comment.is_some() {
-        text = text.color(Color32::from_rgb(226, 168, 52));
+        let amber = if ui.visuals().dark_mode {
+            Color32::from_rgb(244, 196, 92)
+        } else {
+            Color32::from_rgb(176, 122, 8)
+        };
+        text = text.color(amber);
     }
     let resp = ui.selectable_label(active, text);
     let resp = match &cell.comment {
