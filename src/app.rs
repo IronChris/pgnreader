@@ -65,6 +65,10 @@ fn install_piece_font(ctx: &egui::Context) -> bool {
 pub struct App {
     games: Vec<PgnGame>,
     game_index: usize,
+    /// Visibility of the left-hand game list panel.
+    show_game_list: bool,
+    /// Filter text for the game list (matches White/Black/Event/Result).
+    game_filter: String,
     board: Option<BoardState>,
     /// True when a system font with chess glyphs was loaded; otherwise
     /// pieces are drawn as letters.
@@ -87,6 +91,8 @@ impl App {
         let mut app = App {
             games: Vec::new(),
             game_index: 0,
+            show_game_list: true,
+            game_filter: String::new(),
             board: None,
             uses_chess_font,
             engine: None,
@@ -282,6 +288,11 @@ impl eframe::App for App {
 
         self.top_bar(ctx);
         self.status_bar(ctx);
+        if self.show_game_list {
+            egui::SidePanel::left("games")
+                .default_width(300.0)
+                .show(ctx, |ui| self.games_panel(ui));
+        }
         self.side_panel(ctx);
         self.central(ctx);
     }
@@ -293,6 +304,13 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if ui
+                    .button("☰ Games")
+                    .on_hover_text("Show/hide the game list")
+                    .clicked()
+                {
+                    self.show_game_list = !self.show_game_list;
+                }
                 if ui
                     .button("Open…")
                     .on_hover_text("Open a PGN file (O)")
@@ -445,6 +463,64 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Left panel: searchable list of all games in the file; click to jump.
+    fn games_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Games");
+            ui.label(RichText::new(format!("({})", self.games.len())).weak());
+        });
+        ui.add(egui::TextEdit::singleline(&mut self.game_filter).hint_text("Filter by name / event / result…"));
+        ui.separator();
+
+        let filter = self.game_filter.trim().to_lowercase();
+        let mut clicked: Option<usize> = None;
+        let games = &self.games;
+        let current = self.game_index;
+        egui::ScrollArea::vertical()
+            .id_salt("game_list")
+            .show(ui, |ui| {
+                for (i, g) in games.iter().enumerate() {
+                    if !filter.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {}",
+                            g.white(),
+                            g.black(),
+                            g.event(),
+                            g.result_str()
+                        )
+                        .to_lowercase();
+                        if !hay.contains(&filter) {
+                            continue;
+                        }
+                    }
+                    let selected = i == current;
+                    let label = format!(
+                        "{}. {} – {} {}",
+                        i + 1,
+                        trunc(g.white(), 24),
+                        trunc(g.black(), 24),
+                        g.result_str()
+                    );
+                    let resp = ui.selectable_label(selected, label);
+                    let resp = resp.on_hover_text(format!(
+                        "{} vs {}\n{} · {} · {}",
+                        g.white(),
+                        g.black(),
+                        g.event(),
+                        g.date(),
+                        g.round()
+                    ));
+                    if resp.clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+
+        if let Some(i) = clicked {
+            self.select_game(i);
+        }
     }
 
     fn side_panel(&mut self, ctx: &egui::Context) {
@@ -835,6 +911,16 @@ fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&Engine
         Color32::TRANSPARENT,
         Stroke::new(1.0_f32, Color32::from_gray(90)),
     );
+}
+
+/// Truncate a string to at most `n` characters (with an ellipsis).
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(n.saturating_sub(1)).collect();
+        format!("{}…", t)
+    }
 }
 
 fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Option<usize> {
