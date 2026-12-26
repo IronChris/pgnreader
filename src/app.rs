@@ -98,6 +98,10 @@ pub struct App {
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
     side_content_h: f32,
+    /// Node index of the current move as of the last frame. When it changes
+    /// (navigation), the move list scrolls that move into view; while it is
+    /// stable, manual scrolling of the list is left alone.
+    last_moves_current: Option<usize>,
     /// Visibility of the left-hand game list panel.
     show_game_list: bool,
     /// Current (possibly user-dragged) width of the game list panel.
@@ -141,6 +145,7 @@ impl App {
             game_index: 0,
             side_view_h: 0.0,
             side_content_h: 0.0,
+            last_moves_current: None,
             show_game_list: saved_show,
             game_filter: String::new(),
             games_panel_width: saved_width,
@@ -190,6 +195,8 @@ impl App {
 
     fn rebuild_board(&mut self) {
         self.engine_info = EngineInfo::default();
+        // Force the move list to follow the (new) current move on the next frame.
+        self.last_moves_current = None;
         if let Some(game) = self.games.get(self.game_index) {
             match BoardState::from_game(game) {
                 Ok(b) => {
@@ -691,10 +698,16 @@ impl App {
                     return;
                 };
                 let current = board.current_idx();
+                // Follow the current move when it *changes* (stepping, clicking
+                // a move, game switching); while it is stable, leave any manual
+                // scrolling of the list alone instead of fighting it every frame.
+                let follow = self.last_moves_current != Some(current);
+
                 egui::ScrollArea::vertical()
                     .id_salt("moves")
                     .max_height(MOVE_LIST_MAX_HEIGHT)
                     .show(ui, |ui| {
+                        let mut current_resp: Option<egui::Response> = None;
                         for row in board.move_table() {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -705,26 +718,45 @@ impl App {
                                 ui.scope(|ui| {
                                     ui.set_width(72.0);
                                     if let Some(cell) = &row.white {
-                                        if let Some(target) = move_button(ui, cell, current) {
-                                            goto = Some(target);
+                                        let resp = move_button(ui, cell, current);
+                                        if resp.clicked() {
+                                            goto = Some(cell.node);
+                                        }
+                                        if cell.node == current {
+                                            current_resp = Some(resp);
                                         }
                                     }
                                 });
                                 ui.scope(|ui| {
                                     ui.set_width(72.0);
                                     if let Some(cell) = &row.black {
-                                        if let Some(target) = move_button(ui, cell, current) {
-                                            goto = Some(target);
+                                        let resp = move_button(ui, cell, current);
+                                        if resp.clicked() {
+                                            goto = Some(cell.node);
+                                        }
+                                        if cell.node == current {
+                                            current_resp = Some(resp);
                                         }
                                     }
                                 });
                             });
                         }
+                        // Scroll the current move into view. Must happen inside
+                        // the scroll area's content pass (minimal alignment so
+                        // stepping doesn't yank the list around).
+                        if follow {
+                            if let Some(resp) = &current_resp {
+                                resp.scroll_to_me(None);
+                            }
+                        }
                     });
+
                 if let Some(c) = board.current().comment.as_deref() {
                     comment_shown = Some(c.to_string());
                 }
             });
+
+        self.last_moves_current = self.board.as_ref().map(|b| b.current_idx());
 
         if let Some(target) = goto {
             if let Some(board) = self.board.as_mut() {
@@ -1461,9 +1493,47 @@ mod tests {
             app.side_content_h, app.side_view_h
         );
     }
+
+    /// Auto-follow regression guard: the move list's follow trigger must reset
+    /// on load/game-switch, track the current move, re-fire when navigation
+    /// changes it, and stay quiet on idle frames (so manual scrolling of the
+    /// list is never fought). Uses the synthetic long game so it always runs.
+    #[test]
+    fn auto_follow_tracks_current_move() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-follow-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(&worst_case_pgn());
+
+        // Loading resets the trigger so the first frame scrolls to the current move.
+        assert_eq!(app.last_moves_current, None, "load must reset the follow trigger");
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
+        let cur = app.board.as_ref().unwrap().current_idx();
+        assert_eq!(app.last_moves_current, Some(cur), "must track the current move");
+
+        // Stepping changes the current move, so follow fires again.
+        for _ in 0..5 {
+            app.board.as_mut().unwrap().backward();
+        }
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
+        let cur2 = app.board.as_ref().unwrap().current_idx();
+        assert_eq!(app.last_moves_current, Some(cur2));
+        assert_ne!(cur, cur2, "stepping must change the current move (fires follow)");
+
+        // An idle frame (current unchanged) must NOT re-fire follow.
+        let before = app.last_moves_current;
+        run_frames(&ctx, &mut app, 1100.0, 720.0, 2);
+        assert_eq!(app.last_moves_current, before, "idle frame must not re-fire follow");
+    }
 }
 
-fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Option<usize> {
+/// Render one move as a clickable list entry; returns its `Response` so the
+/// caller can detect clicks and (for the current move) scroll it into view.
+fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> egui::Response {
     let active = cell.node == current_node;
     let mut text = RichText::new(&cell.san).monospace();
     if active {
@@ -1481,14 +1551,9 @@ fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Optio
         text = text.color(amber);
     }
     let resp = ui.selectable_label(active, text);
-    let resp = match &cell.comment {
+    match &cell.comment {
         Some(comment) => resp.on_hover_text(comment.as_str()),
         None => resp,
-    };
-    if resp.clicked() {
-        Some(cell.node)
-    } else {
-        None
     }
 }
 
