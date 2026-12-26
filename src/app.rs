@@ -596,13 +596,21 @@ impl App {
         egui::SidePanel::right("side")
             .default_width(300.0)
             .show(ctx, |ui| {
-                self.game_info_panel(ui);
-                ui.separator();
-                self.moves_panel(ui);
-                ui.separator();
-                self.engine_panel(ui);
-                ui.separator();
-                self.pgn_panel(ui);
+                // Scroll the whole column so the comment box (and the other
+                // stacked sections) can never push the lower panels out of
+                // reach on short windows.
+                egui::ScrollArea::vertical()
+                    .id_salt("side_panel")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.game_info_panel(ui);
+                        ui.separator();
+                        self.moves_panel(ui);
+                        ui.separator();
+                        self.engine_panel(ui);
+                        ui.separator();
+                        self.pgn_panel(ui);
+                    });
             });
     }
 
@@ -688,12 +696,42 @@ impl App {
                 }
             }
         }
-        if let Some(c) = comment_shown {
-            ui.group(|ui| {
-                ui.label(RichText::new("💬").small());
-                ui.label(c);
-            });
+        // Special sticky-note box, shown only when the current position
+        // (or the game preamble, at the start) carries a comment.
+        if let Some(c) = &comment_shown {
+            Self::comment_box(ui, c);
         }
+    }
+
+    /// A distinctive amber "sticky note" card showing the `{...}` comment
+    /// attached to the current position. Long comments (course files have
+    /// essay-length ones) scroll inside a capped-height area; the text is
+    /// selectable so it can be copied.
+    fn comment_box(ui: &mut egui::Ui, comment: &str) {
+        const ACCENT: Color32 = Color32::from_rgb(226, 168, 52); // amber
+        let frame = egui::Frame::none()
+            .fill(Color32::from_rgba_premultiplied(120, 92, 24, 50))
+            .stroke(egui::Stroke::new(1.5_f32, ACCENT))
+            .rounding(egui::Rounding::same(10.0))
+            .inner_margin(egui::Margin::symmetric(12.0, 10.0));
+        frame.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                // Amber dot marker.
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(rect.center(), 4.0, ACCENT);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("COMMENT").small().strong().color(ACCENT));
+                    egui::ScrollArea::vertical()
+                        .id_salt("comment_box")
+                        .max_height(200.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(comment).wrap().selectable(true));
+                        });
+                });
+            });
+        });
     }
 
     fn engine_panel(&mut self, ui: &mut egui::Ui) {
@@ -1128,6 +1166,11 @@ fn move_button(ui: &mut egui::Ui, cell: &MoveCell, current_node: usize) -> Optio
     let mut text = RichText::new(&cell.san).monospace();
     if active {
         text = text.strong();
+    }
+    // Tint moves that carry a comment amber so annotated positions are
+    // discoverable in the list (the full text shows in the comment box).
+    if cell.comment.is_some() {
+        text = text.color(Color32::from_rgb(226, 168, 52));
     }
     let resp = ui.selectable_label(active, text);
     let resp = match &cell.comment {
