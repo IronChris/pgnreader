@@ -36,6 +36,52 @@ const ARROW: Color32 = Color32::from_rgba_premultiplied(46, 174, 73, 170);
 const WHITE_PIECE: Color32 = Color32::from_rgb(250, 250, 250);
 const BLACK_PIECE: Color32 = Color32::from_rgb(28, 28, 28);
 
+/// A board color scheme. Only the two square colors vary per theme; the
+/// highlight/piece colors are theme-independent overlays.
+#[derive(Clone, Copy)]
+struct BoardTheme {
+    name: &'static str,
+    light: Color32,
+    dark: Color32,
+}
+
+/// Selectable board themes (index persisted as `board_theme`). The first
+/// entry is the historical default brown, so existing configs are unchanged.
+const BOARD_THEMES: [BoardTheme; 5] = [
+    BoardTheme {
+        name: "Brown",
+        light: Color32::from_rgb(240, 217, 181),
+        dark: Color32::from_rgb(181, 136, 99),
+    },
+    BoardTheme {
+        name: "Green",
+        light: Color32::from_rgb(235, 236, 208),
+        dark: Color32::from_rgb(119, 149, 86),
+    },
+    BoardTheme {
+        name: "Blue",
+        light: Color32::from_rgb(222, 228, 238),
+        dark: Color32::from_rgb(124, 141, 166),
+    },
+    BoardTheme {
+        name: "Grey",
+        light: Color32::from_rgb(219, 219, 219),
+        dark: Color32::from_rgb(127, 127, 127),
+    },
+    BoardTheme {
+        name: "Ivory",
+        light: Color32::from_rgb(240, 224, 173),
+        dark: Color32::from_rgb(149, 99, 62),
+    },
+];
+
+/// Per-frame board display options handed to the painter.
+struct BoardStyle {
+    light: Color32,
+    dark: Color32,
+    coordinates: bool,
+}
+
 /// Filled chess glyphs, indexed by `role - 1` (Pawn=1 .. King=6). Used for
 /// both colors; the fill color distinguishes them. Requires a font with
 /// chess coverage (see [`install_piece_font`]); egui's default Ubuntu font
@@ -189,6 +235,10 @@ pub struct App {
     /// True when a system font with chess glyphs was loaded; otherwise
     /// pieces are drawn as letters.
     uses_chess_font: bool,
+    /// Show file/rank coordinate labels on the board edges (persisted).
+    board_coordinates: bool,
+    /// Index into [`BOARD_THEMES`] (persisted).
+    board_theme: usize,
 
     engine: Option<Engine>,
     engine_enabled: bool,
@@ -259,6 +309,8 @@ impl App {
             promo_rects: Vec::new(),
             board_rect: None,
             uses_chess_font,
+            board_coordinates: saved.board_coordinates,
+            board_theme: saved.board_theme,
             engine: None,
             engine_enabled: false,
             engine_depth: 12,
@@ -399,6 +451,19 @@ impl App {
         }
     }
 
+    /// The board's display options for the current theme/coordinate setting.
+    fn board_style(&self) -> BoardStyle {
+        let theme = BOARD_THEMES
+            .get(self.board_theme)
+            .copied()
+            .unwrap_or(BOARD_THEMES[0]);
+        BoardStyle {
+            light: theme.light,
+            dark: theme.dark,
+            coordinates: self.board_coordinates,
+        }
+    }
+
     /// Snapshot of the persisted preferences from the current field values.
     fn current_prefs(&self) -> Prefs {
         Prefs {
@@ -409,6 +474,8 @@ impl App {
             sidelines_expanded: self.sidelines_expanded,
             engine_ponder: self.engine_ponder,
             engine_show_wdl: self.engine_show_wdl,
+            board_coordinates: self.board_coordinates,
+            board_theme: self.board_theme,
         }
     }
 
@@ -702,6 +769,25 @@ impl App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut self.engine_enabled, "Engine (E)");
+                    ui.checkbox(&mut self.board_coordinates, "Coords")
+                        .on_hover_text("Show file/rank labels on the board edges");
+                    // Board theme selector (right-to-left layout: appears
+                    // left of the Coords box).
+                    egui::ComboBox::from_id_salt("board_theme")
+                        .selected_text(
+                            BOARD_THEMES
+                                .get(self.board_theme)
+                                .map(|t| t.name)
+                                .unwrap_or("Brown"),
+                        )
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for (i, t) in BOARD_THEMES.iter().enumerate() {
+                                if ui.selectable_label(i == self.board_theme, t.name).clicked() {
+                                    self.board_theme = i;
+                                }
+                            }
+                        });
                 });
             });
         });
@@ -1340,6 +1426,8 @@ impl App {
     // -- board ------------------------------------------------------------------
 
     fn central(&mut self, ctx: &egui::Context) {
+        // Compute before `board` mutably borrows `self.board`.
+        let style = self.board_style();
         egui::CentralPanel::default().show(ctx, |ui| {
             let engine_info = self.engine_info_for_current().cloned();
             let Some(board) = self.board.as_mut() else {
@@ -1371,6 +1459,7 @@ impl App {
                     rect,
                     self.uses_chess_font,
                     self.piece_drag.as_ref(),
+                    &style,
                 );
 
                 // Press on one of my pieces starts a potential drag and
@@ -1580,6 +1669,7 @@ fn handle_board_painting(
     rect: egui::Rect,
     uses_chess_font: bool,
     drag: Option<&PieceDrag>,
+    style: &BoardStyle,
 ) -> BoardPaint {
     let cell = rect.width() / 8.0;
     let painter = ui.painter();
@@ -1639,7 +1729,11 @@ fn handle_board_painting(
     for file in 0..8 {
         for rank in 0..8 {
             let r = square_at(file, rank);
-            let base = if (file + rank) % 2 == 0 { DARK } else { LIGHT };
+            let base = if (file + rank) % 2 == 0 {
+                style.dark
+            } else {
+                style.light
+            };
             painter.rect_filled(r, 0.0, base);
 
             let sq = Square::new(file + rank * 8);
@@ -1660,26 +1754,32 @@ fn handle_board_painting(
                 painter.rect_filled(r, 0.0, HIGHLIGHT_CHECK);
             }
 
-            // coordinates on the edges
-            let label_color = if (file + rank) % 2 == 0 { LIGHT } else { DARK };
-            if (board.flipped && file == 0) || (!board.flipped && file == 7) {
-                // rank labels on the left/right edge
-                painter.text(
-                    r.min + egui::vec2(2.0, 1.0),
-                    egui::Align2::LEFT_TOP,
-                    format!("{}", rank + 1),
-                    egui::FontId::proportional(cell * 0.22),
-                    label_color,
-                );
-            }
-            if (board.flipped && rank == 7) || (!board.flipped && rank == 0) {
-                painter.text(
-                    r.min + egui::vec2(cell - 2.0, r.height() - cell * 0.26),
-                    egui::Align2::LEFT_BOTTOM,
-                    format!("{}", (b'a' + file as u8) as char),
-                    egui::FontId::proportional(cell * 0.22),
-                    label_color,
-                );
+            // coordinates on the edges (toggleable)
+            if style.coordinates {
+                let label_color = if (file + rank) % 2 == 0 {
+                    style.light
+                } else {
+                    style.dark
+                };
+                if (board.flipped && file == 0) || (!board.flipped && file == 7) {
+                    // rank labels on the left/right edge
+                    painter.text(
+                        r.min + egui::vec2(2.0, 1.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{}", rank + 1),
+                        egui::FontId::proportional(cell * 0.22),
+                        label_color,
+                    );
+                }
+                if (board.flipped && rank == 7) || (!board.flipped && rank == 0) {
+                    painter.text(
+                        r.min + egui::vec2(cell - 2.0, r.height() - cell * 0.26),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("{}", (b'a' + file as u8) as char),
+                        egui::FontId::proportional(cell * 0.22),
+                        label_color,
+                    );
+                }
             }
         }
     }
@@ -1898,6 +1998,8 @@ struct Prefs {
     sidelines_expanded: bool,
     engine_ponder: bool,
     engine_show_wdl: bool,
+    board_coordinates: bool,
+    board_theme: usize,
 }
 
 impl Default for Prefs {
@@ -1910,6 +2012,8 @@ impl Default for Prefs {
             sidelines_expanded: true,
             engine_ponder: false,
             engine_show_wdl: false,
+            board_coordinates: true,
+            board_theme: 0,
         }
     }
 }
@@ -1941,6 +2045,10 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.engine_ponder = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
                     prefs.engine_show_wdl = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("board_coordinates=") {
+                    prefs.board_coordinates = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("board_theme=") {
+                    prefs.board_theme = v.trim().parse().unwrap_or(prefs.board_theme);
                 }
             }
         }
@@ -1967,6 +2075,8 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
     text += &format!("engine_ponder={}\n", prefs.engine_ponder);
     text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
+    text += &format!("board_coordinates={}\n", prefs.board_coordinates);
+    text += &format!("board_theme={}\n", prefs.board_theme);
     let _ = std::fs::write(path, text);
 }
 
@@ -2975,6 +3085,43 @@ mod tests {
         assert_eq!(app.moves_hovered_node, None, "hover clears when away");
     }
 
+    /// Board theme + coordinate toggle: `board_style()` reflects the chosen
+    /// theme/coordinates, an out-of-range theme index falls back to the first,
+    /// and rendering with a non-default theme / coordinates off does not panic.
+    #[test]
+    fn board_theme_and_coordinates() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-theme-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Default: brown theme (index 0), coordinates on.
+        let style = app.board_style();
+        assert!(style.coordinates, "coordinates default on");
+        assert_eq!(style.light, BOARD_THEMES[0].light);
+        assert_eq!(style.dark, BOARD_THEMES[0].dark);
+
+        // Switch to the green theme and hide coordinates; rendering must not
+        // panic and the style must reflect the change.
+        app.board_theme = 1;
+        app.board_coordinates = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let style = app.board_style();
+        assert!(!style.coordinates);
+        assert_eq!(style.light, BOARD_THEMES[1].light);
+        assert_eq!(style.dark, BOARD_THEMES[1].dark);
+        assert!(app.board_rect.is_some(), "board still renders");
+
+        // An out-of-range theme index falls back to the first theme.
+        app.board_theme = usize::MAX;
+        assert_eq!(app.board_style().light, BOARD_THEMES[0].light);
+    }
+
     /// Drag & drop: dragging a piece to a legal square plays the move
     /// (board + move list follow); an illegal drop cancels but keeps the
     /// selection; plain clicks still select/deselect (no regression).
@@ -3266,6 +3413,8 @@ mod tests {
             sidelines_expanded: false,
             engine_ponder: true,
             engine_show_wdl: true,
+            board_coordinates: false,
+            board_theme: 2,
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
