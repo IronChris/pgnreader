@@ -27,7 +27,16 @@ use shakmaty::{Color, Position, Role, Square};
 // Board palette (lichess-ish brown).
 const LIGHT: Color32 = Color32::from_rgb(240, 217, 181);
 const DARK: Color32 = Color32::from_rgb(181, 136, 99);
-const HIGHLIGHT_MOVE: Color32 = Color32::from_rgba_premultiplied(205, 210, 106, 120);
+/// Last-move marker: quiet amber — a translucent DARK tint plus a gold
+/// border as the primary cue. (The previous bright yellow-green fill washed
+/// the near-white piece glyphs into the square — white pieces became
+/// invisible on light squares/themes. Pieces paint over the squares, so a
+/// darkening tint keeps both piece colours readable on every theme, and the
+/// border stays inside the square so neighbours never clip it.)
+/// (Premultiplied by hand — egui's unmultiplied constructor is not const:
+/// tint ≈ rgba(58,42,12,64), border ≈ rgba(255,198,64,205).)
+const HIGHLIGHT_MOVE_TINT: Color32 = Color32::from_rgba_premultiplied(15, 11, 3, 64);
+const HIGHLIGHT_MOVE_BORDER: Color32 = Color32::from_rgba_premultiplied(205, 159, 51, 205);
 // Selection: a vivid, near-opaque green so the square reads as "selected"
 // on every board theme (the old low-alpha green was washed out — and nearly
 // invisible on the Green theme), plus a thick, very dark border for a
@@ -1915,7 +1924,12 @@ fn handle_board_painting(
 
             let sq = Square::new(file + rank * 8);
             if last_move.map(|(f, t)| f == sq || t == sq).unwrap_or(false) {
-                painter.rect_filled(r, 0.0, HIGHLIGHT_MOVE);
+                painter.rect_filled(r, 0.0, HIGHLIGHT_MOVE_TINT);
+                painter.rect_stroke(
+                    r.shrink(cell * 0.03),
+                    0.0,
+                    Stroke::new(cell * 0.06, HIGHLIGHT_MOVE_BORDER),
+                );
             }
             if selected == Some(sq) {
                 painter.rect_filled(r, 0.0, HIGHLIGHT_SELECT);
