@@ -263,37 +263,35 @@ impl BoardState {
 
     /// Truncate the current path to the given index (click in move list).
     pub fn goto(&mut self, idx: usize) {
-        if self.truncate_after_index(idx) {
-            self.selected = None;
-        }
+        self.truncate_after_index(idx);
     }
 
-    /// Shared truncate: cut the path after path position `idx` (a no-op
-    /// returning false when `idx` is off the end). Its only caller is `goto`
-    /// (move-list clicks pass an index, not a node), which clears the
-    /// selection itself. The node-based sibling is [`Self::truncate_after`].
+    /// The single truncate implementation: cut the path after path position
+    /// `idx` and clear the selection (a no-op returning false when `idx` is
+    /// off the end). Both truncating frontends funnel here — `goto` passes
+    /// an index directly (move-list clicks), [`Self::truncate_after`] resolves
+    /// a node to its position first.
     fn truncate_after_index(&mut self, idx: usize) -> bool {
         if idx < self.path.len() {
             self.path.truncate(idx + 1);
+            self.selected = None;
             true
         } else {
             false
         }
     }
 
-    /// Shared truncate-and-locate: cut the path after the node `node` (which
-    /// must lie on it) and clear the selection. Returns false when `node` is
-    /// not on the path, leaving it untouched. The single implementation of
-    /// "cut the path after a node": `select_alternative_at` calls it directly
-    /// (propagating the failure), `replay_path` under an assert (its callers
-    /// validate first). The index-based sibling is [`Self::truncate_after_index`].
+    /// Cut the path after the node `node` (which must lie on it): resolve the
+    /// node to its path position and delegate to [`Self::truncate_after_index`]
+    /// — the only truncate body in this type. Returns false when `node` is
+    /// not on the path, leaving it untouched. `select_alternative_at` calls
+    /// it directly (propagating the failure); `replay_path` calls it under an
+    /// assert (its callers validate first).
     fn truncate_after(&mut self, node: usize) -> bool {
         let Some(pos) = self.path.iter().position(|&x| x == node) else {
             return false;
         };
-        self.path.truncate(pos + 1);
-        self.selected = None;
-        true
+        self.truncate_after_index(pos)
     }
 
     /// Jump back to the loaded start position.
