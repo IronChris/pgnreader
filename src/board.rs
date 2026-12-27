@@ -263,10 +263,35 @@ impl BoardState {
 
     /// Truncate the current path to the given index (click in move list).
     pub fn goto(&mut self, idx: usize) {
-        if idx < self.path.len() {
-            self.path.truncate(idx + 1);
+        if self.truncate_after_index(idx) {
             self.selected = None;
         }
+    }
+
+    /// Shared truncate: cut the path after path position `idx` (a no-op
+    /// returning false when `idx` is off the end). Callers that then clear
+    /// the selection do so themselves; `truncate_after` below builds on it.
+    fn truncate_after_index(&mut self, idx: usize) -> bool {
+        if idx < self.path.len() {
+            self.path.truncate(idx + 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shared truncate-and-locate: cut the path after the node `node` (which
+    /// must lie on it) and clear the selection. Returns false when `node` is
+    /// not on the path, leaving it untouched. The single implementation of
+    /// "cut the path after a node" for `replay_path`, `goto`, and
+    /// `select_alternative_at`.
+    fn truncate_after(&mut self, node: usize) -> bool {
+        let Some(pos) = self.path.iter().position(|&x| x == node) else {
+            return false;
+        };
+        self.path.truncate(pos + 1);
+        self.selected = None;
+        true
     }
 
     /// Jump back to the loaded start position.
@@ -603,17 +628,14 @@ impl BoardState {
     }
 
     /// Shared truncate-and-extend: cut the path after `branch` (which must
-    /// lie on it) and replay `chain` from there, clearing any selection.
-    /// Callers validate `branch` and `chain` first, so this never fails.
+    /// lie on it) and replay `chain` from there. Callers validate `branch`
+    /// and `chain` first, so the truncate never fails.
     fn replay_path(&mut self, branch: usize, chain: &[usize]) {
-        let pos = self
-            .path
-            .iter()
-            .position(|&x| x == branch)
-            .expect("callers validate that branch is on the path");
-        self.path.truncate(pos + 1);
+        assert!(
+            self.truncate_after(branch),
+            "callers validate that branch is on the path"
+        );
         self.path.extend_from_slice(chain);
-        self.selected = None;
     }
 
     /// Reroute through an alternative at any branching node `node` on the
@@ -621,10 +643,9 @@ impl BoardState {
     /// continue through `child`. Returns false when `node` is not on the
     /// current path or `child` is not one of its children.
     pub fn select_alternative_at(&mut self, node: usize, child: usize) -> bool {
-        let Some(pos) = self.path.iter().position(|&x| x == node) else {
+        if !self.truncate_after(node) {
             return false;
-        };
-        self.path.truncate(pos + 1);
+        }
         self.select_alternative(child)
     }
 
