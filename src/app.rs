@@ -301,9 +301,13 @@ pub struct App {
     engine_hash: u32,
     engine_ponder: bool,
     engine_show_wdl: bool,
-    /// The (threads, hash, ponder, show_wdl) tuple last sent to the engine;
-    /// re-sent on change and on every fresh engine start.
-    engine_opts_applied: Option<(u32, u32, bool, bool)>,
+    /// UCI Skill Level (0..=20): deliberately weaker play. Default 20 =
+    /// Stockfish's own default (full strength), so applying it changes
+    /// nothing until the user lowers it. Persisted.
+    engine_skill: u32,
+    /// The (threads, hash, ponder, show_wdl, skill) tuple last sent to the
+    /// engine; re-sent on change and on every fresh engine start.
+    engine_opts_applied: Option<(u32, u32, bool, bool, u32)>,
     /// Last (fen, multipv) sent to the engine; a change re-triggers analysis
     /// (the depth slider keeps the old behavior: it applies to the next
     /// position, since restarting the search mid-drag would thrash).
@@ -379,6 +383,7 @@ impl App {
             engine_hash: saved.engine_hash,
             engine_ponder: saved.engine_ponder,
             engine_show_wdl: saved.engine_show_wdl,
+            engine_skill: saved.engine_skill,
             engine_opts_applied: None,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
@@ -478,19 +483,22 @@ impl App {
             self.engine_opts_applied = None;
         }
 
-        // Apply UCI options (Threads/Hash/Ponder/WDL) on start and on change.
+        // Apply UCI options (Threads/Hash/Ponder/WDL/Skill) on start and on
+        // change.
         if let Some(engine) = self.engine.as_ref() {
             let opts = (
                 self.engine_threads,
                 self.engine_hash,
                 self.engine_ponder,
                 self.engine_show_wdl,
+                self.engine_skill,
             );
             if self.engine_opts_applied != Some(opts) {
                 engine.set_option("Threads", &opts.0.to_string());
                 engine.set_option("Hash", &opts.1.to_string());
                 engine.set_option("Ponder", if opts.2 { "true" } else { "false" });
                 engine.set_option("UCI_ShowWDL", if opts.3 { "true" } else { "false" });
+                engine.set_option("Skill Level", &opts.4.to_string());
                 self.engine_opts_applied = Some(opts);
             }
         }
@@ -536,6 +544,7 @@ impl App {
             sideline_focus: self.sideline_focus,
             engine_ponder: self.engine_ponder,
             engine_show_wdl: self.engine_show_wdl,
+            engine_skill: self.engine_skill,
             board_coordinates: self.board_coordinates,
             board_theme: self.board_theme,
         }
@@ -1551,6 +1560,11 @@ impl App {
                                 .text("Hash (MB)"),
                         )
                         .on_hover_text("UCI Hash (pin table, MB) — Stockfish defaults to 16");
+                        ui.add(egui::Slider::new(&mut self.engine_skill, 0..=20).text("Skill"))
+                            .on_hover_text(
+                                "UCI Skill Level (0–20): deliberately weaker play — \n\
+                                 20 (the default) is full strength",
+                            );
                         ui.checkbox(&mut self.engine_ponder, "Ponder")
                             .on_hover_text(
                                 "Let the engine ponder (think) while it is the opponent's turn",
@@ -2143,6 +2157,9 @@ fn config_path() -> Option<std::path::PathBuf> {
 /// Default UCI Hash (pin table) in MB — far above Stockfish's 16 MB
 /// default, still modest on any modern machine.
 const DEFAULT_HASH_MB: u32 = 256;
+/// Stockfish's default (and maximum) UCI Skill Level — applying it by
+/// default is a no-op until the user asks for weaker play.
+const DEFAULT_SKILL_LEVEL: u32 = 20;
 
 /// Default UCI Threads: the machine's parallelism, clamped to the slider
 /// range (Stockfish itself defaults to 1).
@@ -2165,6 +2182,7 @@ struct Prefs {
     sideline_focus: bool,
     engine_ponder: bool,
     engine_show_wdl: bool,
+    engine_skill: u32,
     board_coordinates: bool,
     board_theme: usize,
 }
@@ -2181,6 +2199,7 @@ impl Default for Prefs {
             sideline_focus: true,
             engine_ponder: false,
             engine_show_wdl: false,
+            engine_skill: DEFAULT_SKILL_LEVEL,
             board_coordinates: true,
             board_theme: 0,
         }
@@ -2218,6 +2237,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.engine_ponder = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
                     prefs.engine_show_wdl = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("engine_skill=") {
+                    prefs.engine_skill = v.trim().parse().unwrap_or(prefs.engine_skill);
                 } else if let Some(v) = line.strip_prefix("board_coordinates=") {
                     prefs.board_coordinates = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("board_theme=") {
@@ -2250,6 +2271,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("sideline_focus={}\n", prefs.sideline_focus);
     text += &format!("engine_ponder={}\n", prefs.engine_ponder);
     text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
+    text += &format!("engine_skill={}\n", prefs.engine_skill);
     text += &format!("board_coordinates={}\n", prefs.board_coordinates);
     text += &format!("board_theme={}\n", prefs.board_theme);
     let _ = std::fs::write(path, text);
@@ -3647,6 +3669,7 @@ mod tests {
             sideline_focus: false,
             engine_ponder: true,
             engine_show_wdl: true,
+            engine_skill: 13,
             board_coordinates: false,
             board_theme: 2,
         };

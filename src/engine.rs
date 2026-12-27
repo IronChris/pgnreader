@@ -582,9 +582,9 @@ mod tests {
         }
     }
 
-    /// Integration test (skip-if-no-binary): setoption (Threads/Hash) on a
-    /// running engine must not disturb the UCI state machine — the next
-    /// search still completes with a bestmove and eval.
+    /// Integration test (skip-if-no-binary): setoption (Threads/Hash/Skill
+    /// Level) on a running engine must not disturb the UCI state machine —
+    /// the next search still completes with a bestmove and eval.
     #[test]
     fn engine_accepts_uci_options() {
         let Some(binary) = Engine::find_binary() else {
@@ -595,6 +595,8 @@ mod tests {
         // Sent right after start: the worker must queue them until readyok.
         engine.set_option("Threads", "2");
         engine.set_option("Hash", "64");
+        // Stockfish 19 exposes "Skill Level" (spin, 0..=20, default 20).
+        engine.set_option("Skill Level", "5");
         let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
         engine.analyze(startfen, 8, 1);
 
