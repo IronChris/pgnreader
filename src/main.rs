@@ -56,7 +56,11 @@ fn selftest() -> eframe::Result<()> {
 
     // 2. opera game replay
     let games = pgn::parse(include_str!("../examples/opera_game.pgn")).expect("parse opera");
-    let b = board::BoardState::from_game(&games[0]).expect("replay opera");
+    let mut b = board::BoardState::from_game(&games[0]).expect("replay opera");
+    // Games open at the start; step to the end for the replay check.
+    while !b.at_end() {
+        b.forward();
+    }
     println!(
         "opera game: {} plies, checkmate={}, fen={}",
         b.current().ply,

@@ -2661,6 +2661,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(&worst_case_pgn());
+        // The guards exercise the WORST case: full move list + comment box —
+        // i.e. the game-end position (games now load at the start).
+        goto_end(&mut app);
         run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
 
         let view = app.side_view_h;
@@ -2706,6 +2709,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(&worst_case_pgn());
+        // The guards exercise the WORST case: full move list + comment box —
+        // i.e. the game-end position (games now load at the start).
+        goto_end(&mut app);
         run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
 
         let view = app.side_view_h;
@@ -2741,6 +2747,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(&worst_case_pgn());
+        // The guards exercise the WORST case: full move list + comment box —
+        // i.e. the game-end position (games now load at the start).
+        goto_end(&mut app);
         run_frames(&ctx, &mut app, 1100.0, 720.0, 3);
 
         let view = app.side_view_h;
@@ -2813,6 +2822,7 @@ mod tests {
             }
         }
         app.select_game(best);
+        goto_end(&mut app); // the check exercises the full mainline
         let game = &app.games[best];
         // Clone the names up front: `game` borrows `app`, and we need `&mut app`
         // for the render pass below, so it must not be borrowed across it.
@@ -2914,6 +2924,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(&worst_case_pgn());
+        goto_end(&mut app); // step to the end so backward() has somewhere to go
 
         // Loading resets the trigger so the first frame scrolls to the current move.
         assert_eq!(
@@ -2982,6 +2993,7 @@ mod tests {
             }
         }
         app.select_game(best);
+        goto_end(&mut app); // the full move list only exists on the path
 
         let table = app.board.as_ref().unwrap().move_table(); // owned Vec
         let rows = table.len();
@@ -3102,6 +3114,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(VAR_PGN);
+        goto_end(&mut app);
 
         // End of the mainline: leaf, no branching -> combo hidden.
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
@@ -3287,10 +3300,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(&worst_case_pgn()); // 32 rows: taller than the 280px cap
-                                          // `from_game` parks the cursor on the last move and the follow trigger
-                                          // is armed (last_moves_current = None), so the first tracked frame
-                                          // asks the list to scroll down to it; with the clock advancing, the
-                                          // offset eases from the top toward that move instead of jumping.
+                                          // Games load at the start; park the cursor on the last move (what
+                                          // `from_game` used to do) — the follow trigger is armed
+                                          // (last_moves_current = None), so the first tracked frame asks the
+                                          // list to scroll down to it; with the clock advancing, the offset
+                                          // eases from the top toward that move instead of jumping.
+        goto_end(&mut app);
         let offsets = run_frames_tracking_scroll(&ctx, &mut app, 1100.0, 720.0, 30, 0.05);
 
         let final_off = offsets[offsets.len() - 1];
@@ -3332,6 +3347,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(OPERA);
+        goto_end(&mut app); // the move list only holds cells for the current path
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
         let cells = app.moves_cell_rects.clone();
@@ -3490,6 +3506,7 @@ mod tests {
         // This test renders sidelines at positions far behind their branch;
         // the focus window (covered by its own test) would cull them.
         app.sideline_focus = false;
+        goto_end(&mut app); // exercise the game-end position
 
         // At the end of the mainline the combo is hidden (the leaf does not
         // branch), but the 3.Bb5 branch on the path still shows its Nf6
@@ -3721,6 +3738,7 @@ mod tests {
         // Renders the game-end position, far behind the branch: keep the
         // focus window out of this rendering test (it has its own).
         app.sideline_focus = false;
+        goto_end(&mut app);
 
         // Expanded by default: the Nf6 sideline shows its whole subtree —
         // Nf6 → Ba4 → Nd4, then the d4 branch → exd4 → c3.
@@ -3778,6 +3796,7 @@ mod tests {
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // depth test, not a focus-window test
+        goto_end(&mut app);
         assert!(app.sidelines_expanded);
         assert_eq!(app.sideline_depth, DEFAULT_SIDELINE_DEPTH, "default depth");
 
@@ -3821,6 +3840,7 @@ mod tests {
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // on-demand expansion, not a focus test
+        goto_end(&mut app);
         assert!(app.sidelines_expanded);
 
         // Depth 2 clips the d4 branch's c3 (depth 3), so its sideline root
@@ -4037,6 +4057,7 @@ mod tests {
             "focus window is on by default"
         );
         app.sideline_focus = true;
+        goto_end(&mut app); // the premise is the game-end position
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
         // The game ends 10 plies after the sideline's branch point — outside
@@ -4109,12 +4130,57 @@ mod tests {
         let _ = std::fs::remove_file(&rt);
     }
 
+    /// Step a loaded game's cursor to the end of its mainline. Games now
+    /// open at the START, so tests that specifically exercise the end
+    /// position (comment box, historical sidelines, full move list) call
+    /// this explicitly instead of relying on the old load-at-end behavior.
+    fn goto_end(app: &mut App) {
+        app.board.as_mut().unwrap().goto_mainline_end();
+    }
+
+    /// A freshly loaded game — and a game switched to via the list — opens
+    /// at the START (the position before move 1), not the end: the reader
+    /// steps forward from there.
+    #[test]
+    fn new_game_starts_at_the_beginning() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-start-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        {
+            let b = app.board.as_ref().unwrap();
+            assert!(b.at_start(), "a new game must open at the first move");
+            assert_eq!(b.current().ply, 0);
+            assert_eq!(b.path.len(), 1, "cursor sits on the root node");
+        }
+        // Stepping forward leaves the start; re-selecting the game returns.
+        app.board.as_mut().unwrap().forward();
+        assert!(!app.board.as_ref().unwrap().at_start());
+        app.select_game(0);
+        assert!(
+            app.board.as_ref().unwrap().at_start(),
+            "switching games also starts at the beginning"
+        );
+        // And the UI renders fine at the start position (no last-move
+        // marker, eval bar empty, move list at row 1).
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert!(app.board_rect.is_some());
+    }
+
     /// Walk the loaded game's mainline position by position, running one
     /// frame each, and return the maximum sideline rows / hidden roots seen.
     fn walk_max_sideline_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
-        app.board.as_mut().unwrap().reset();
+        goto_end(app);
+        // Step along the EXACT mainline (path slices) — forward() would
+        // follow the first child, which is a root variation when present.
+        let full = app.board.as_ref().unwrap().path.clone();
         let (mut max_rows, mut max_hidden) = (0usize, 0usize);
-        loop {
+        for idx in 0..full.len() {
+            app.board.as_mut().unwrap().path = full[..=idx].to_vec();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -4125,10 +4191,6 @@ mod tests {
             let _ = ctx.run(input, |ctx| app.update_with(ctx));
             max_rows = max_rows.max(app.sideline_count);
             max_hidden = max_hidden.max(app.sideline_hidden);
-            if app.board.as_ref().unwrap().at_end() {
-                break;
-            }
-            app.board.as_mut().unwrap().forward();
         }
         (max_rows, max_hidden)
     }
@@ -4137,17 +4199,15 @@ mod tests {
     /// and off — the endgame region where historical accumulation dominates
     /// (the opening itself is genuinely variation-dense with or of focus).
     fn walk_late_game_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
-        let total = app.board.as_ref().unwrap().path.len();
-        let start = total - total / 5;
+        goto_end(app);
+        let full = app.board.as_ref().unwrap().path.clone();
+        let start = full.len().saturating_sub(full.len() / 5);
         let mut out = (0usize, 0usize);
         for (focus, slot) in [(true, 0), (false, 1)] {
             app.sideline_focus = focus;
-            app.board.as_mut().unwrap().reset();
-            for _ in 0..start {
-                app.board.as_mut().unwrap().forward();
-            }
             let mut max = 0usize;
-            loop {
+            for idx in start..full.len() {
+                app.board.as_mut().unwrap().path = full[..=idx].to_vec();
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::pos2(0.0, 0.0),
@@ -4157,10 +4217,6 @@ mod tests {
                 };
                 let _ = ctx.run(input, |ctx| app.update_with(ctx));
                 max = max.max(app.sideline_count);
-                if app.board.as_ref().unwrap().at_end() {
-                    break;
-                }
-                app.board.as_mut().unwrap().forward();
             }
             if slot == 0 {
                 out.0 = max;
@@ -4200,6 +4256,7 @@ mod tests {
         let mut best_off = 0;
         for i in 0..app.games.len() {
             app.select_game(i);
+            goto_end(&mut app); // stats run over the full mainline path
             let b = app.board.as_ref().unwrap();
             let mut off = 0;
             for (pos, &ni) in b.path.iter().enumerate().skip(1) {

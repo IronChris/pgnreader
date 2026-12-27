@@ -57,6 +57,10 @@ pub struct BoardState {
     pub nodes: Vec<Node>,
     /// Node indices from the root to the current position.
     pub path: Vec<usize>,
+    /// Index of the mainline's last node — the exact end of the PGN movetext
+    /// replay (a stored fact, not the longest-subtree heuristic). Games load
+    /// at the START; `goto_mainline_end` uses this.
+    mainline_end: usize,
     pub flipped: bool,
     pub selected: Option<Square>,
     /// Snapshots of `path` for redo after undo.
@@ -95,6 +99,7 @@ impl BoardState {
                 children: Vec::new(),
             }],
             path: vec![0],
+            mainline_end: 0,
             flipped: false,
             selected: None,
             redo: Vec::new(),
@@ -104,9 +109,12 @@ impl BoardState {
             b.extend_line(0, var)
                 .map_err(|e| format!("root variation {}: {}", vi + 1, e))?;
         }
-        // Replay the mainline and leave the cursor at its end.
+        // Replay the mainline. A freshly loaded game opens at the START —
+        // the position before move 1 — and the reader steps forward from
+        // there (it used to jump the cursor to the end of the game). The
+        // mainline's end node is stored for `goto_mainline_end`.
         let last = b.extend_line(0, &game.movetext)?;
-        b.path = b.path_to(last);
+        b.mainline_end = last;
         Ok(b)
     }
 
@@ -120,6 +128,15 @@ impl BoardState {
         }
         v.reverse();
         v
+    }
+
+    /// Cursor to the end of the game's mainline — the exact PGN-replay end
+    /// (`mainline_end`), not the longest-subtree heuristic (which can differ
+    /// at root-variation nodes). Tests that exercise the game-end position
+    /// use this instead of relying on the old load-at-end behavior.
+    pub fn goto_mainline_end(&mut self) {
+        self.path = self.path_to(self.mainline_end);
+        self.selected = None;
     }
 
     /// Play one line of PGN moves onto the tree starting at `parent`.
@@ -642,6 +659,8 @@ mod tests {
         let games = crate::pgn::parse(include_str!("../examples/opera_game.pgn")).unwrap();
         assert_eq!(games.len(), 1);
         let mut b = BoardState::from_game(&games[0]).unwrap();
+        // Games load at the start; step to the mainline end for the replay check.
+        b.goto_mainline_end();
 
         assert_eq!(b.current().ply, 33);
         assert!(b.position().is_checkmate(), "Rd8# must be mate");
@@ -725,6 +744,8 @@ mod tests {
     fn pgn_variations_are_browsable() {
         let games = crate::pgn::parse(VAR_PGN).unwrap();
         let mut b = BoardState::from_game(&games[0]).unwrap();
+        // Games load at the start; this test's premise is the game-end position.
+        b.goto_mainline_end();
 
         // At the end of the mainline there is no branching: no alternatives.
         assert!(
@@ -864,6 +885,7 @@ mod tests {
             .unwrap();
         let games2 = crate::pgn::parse(SUBVAR_PGN).unwrap();
         let mut b2 = BoardState::from_game(&games2[0]).unwrap();
+        b2.goto_mainline_end(); // select_sideline validates against the full path
         assert!(b2.select_sideline(bb5, &tree[exd4_row].2));
         assert_eq!(b2.current().san.as_deref(), Some("exd4"));
 
@@ -879,7 +901,9 @@ mod tests {
     #[test]
     fn sideline_line_and_deep_jump() {
         let games = crate::pgn::parse(VAR_PGN).unwrap();
-        let b = BoardState::from_game(&games[0]).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        // select_sideline validates against the full path (games load at the start).
+        b.goto_mainline_end();
 
         let bb5 = b
             .nodes
@@ -906,7 +930,6 @@ mod tests {
 
         // Jumping into the Nf6 sideline at its last ply replays the whole
         // line from the branch point.
-        let mut b = b;
         let (nf6_chain, _) = b.sideline_line(nf6, 4);
         let last = *nf6_chain.last().unwrap();
         assert!(b.select_sideline(bb5, &nf6_chain));
@@ -924,6 +947,7 @@ mod tests {
     fn select_alternative_at_reroutes_from_any_branch() {
         let games = crate::pgn::parse(VAR_PGN).unwrap();
         let mut b = BoardState::from_game(&games[0]).unwrap();
+        b.goto_mainline_end(); // games load at the start
         assert_eq!(b.current().san.as_deref(), Some("Be7"), "at the end");
 
         // The branch node (3.Bb5) sits on the path; clicking its Nf6
