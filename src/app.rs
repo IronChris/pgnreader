@@ -121,6 +121,15 @@ const SIDE_ROW_SLIDER_WIDTH: f32 = 40.0;
 /// (the alternative plus its main-line continuation).
 const SIDELINE_MAX_PLY: usize = 4;
 
+/// Focus window ("near" mode, on by default): sideline rows are only shown
+/// for branch points within this many plies (4 moves) behind the cursor.
+/// Variation-heavy files stack every historical sideline along the whole
+/// mainline — the 1171-variation course file measured 150+ rows at a single
+/// position — which buries the move list. The cull is per branch point and
+/// reversible with the "near" toggle (which stays reachable even when the
+/// cull hides everything).
+const SIDELINE_FOCUS_PLIES: usize = 8;
+
 /// Expanded-mode nesting: how deep a sideline's sub-variation subtree is
 /// rendered. User-configurable (persisted `sideline_depth`); the default
 /// matches the historical fixed bound. The per-sideline row cap scales with
@@ -214,11 +223,21 @@ pub struct App {
     sideline_expand_roots: Vec<usize>,
     /// Rect of each "[+]"/"[−]" button (parallel to `sideline_expand_roots`).
     sideline_expand_rects: Vec<egui::Rect>,
+    /// Sideline roots culled by the focus window this frame (headless-test
+    /// metric; 0 when focus is off or every branch is near the cursor).
+    sideline_hidden: usize,
+    /// Rect of the "near" (focus-window) toggle (headless click tests);
+    /// None when the variation-controls row is not rendered.
+    sideline_focus_rect: Option<egui::Rect>,
     /// Expand sidelines to their full sub-variation subtrees (vs the compact
     /// root + main-line chain). Persisted.
     sidelines_expanded: bool,
     /// How deep expanded sidelines nest (persisted `sideline_depth`).
     sideline_depth: usize,
+    /// Focus window on: only show sidelines from the last
+    /// [`SIDELINE_FOCUS_PLIES`] plies behind the cursor (persisted
+    /// `sideline_focus`; the quiet default for variation-heavy games).
+    sideline_focus: bool,
     /// Sideline root nodes the user expanded in full ("[+]"), rendered past
     /// the depth slider. Keyed by node id, so cleared on game change
     /// (session-only; not persisted).
@@ -325,8 +344,11 @@ impl App {
             sideline_rects: Vec::new(),
             sideline_expand_roots: Vec::new(),
             sideline_expand_rects: Vec::new(),
+            sideline_hidden: 0,
+            sideline_focus_rect: None,
             sidelines_expanded: saved.sidelines_expanded,
             sideline_depth: saved.sideline_depth,
+            sideline_focus: saved.sideline_focus,
             expanded_sidelines: std::collections::HashSet::new(),
             sideline_toggle_rect: None,
             moves_scroll_offset: 0.0,
@@ -511,6 +533,7 @@ impl App {
             engine_hash: self.engine_hash,
             sidelines_expanded: self.sidelines_expanded,
             sideline_depth: self.sideline_depth,
+            sideline_focus: self.sideline_focus,
             engine_ponder: self.engine_ponder,
             engine_show_wdl: self.engine_show_wdl,
             board_coordinates: self.board_coordinates,
@@ -1053,11 +1076,17 @@ impl App {
         // never grow the side panel's height.
         let expanded = self.sidelines_expanded;
         let depth = self.sideline_depth.clamp(1, MAX_SIDELINE_DEPTH);
-        let sidelines: Vec<SidelineRow> = self
+        let focus = self.sideline_focus;
+        let (sidelines, sideline_hidden) = self
             .board
             .as_ref()
             .map(|b| {
                 let mut out = Vec::new();
+                let mut hidden = 0usize;
+                // Focus window: distance from the cursor (end of the path) in
+                // plies; branches older than the window are culled when
+                // "near" mode is on (see SIDELINE_FOCUS_PLIES).
+                let cursor = b.path.len().saturating_sub(1);
                 for (pos, &ni) in b.path.iter().enumerate().skip(1) {
                     let node = &b.nodes[ni];
                     if node.children.len() < 2 {
@@ -1069,6 +1098,10 @@ impl App {
                     for &c in &node.children {
                         if Some(c) == successor {
                             continue; // the active line already shows it
+                        }
+                        if focus && cursor - pos > SIDELINE_FOCUS_PLIES {
+                            hidden += 1;
+                            continue;
                         }
                         // Per-sideline on-demand expansion: a root the user
                         // marked "[+]" renders its whole subtree (past the
@@ -1118,9 +1151,10 @@ impl App {
                         }
                     }
                 }
-                out
+                (out, hidden)
             })
             .unwrap_or_default();
+        self.sideline_hidden = sideline_hidden;
         self.sideline_count = sidelines.len();
         self.sideline_sans = sidelines.iter().map(|s| s.san.clone()).collect();
         self.sideline_depths = sidelines.iter().map(|s| s.depth).collect();
@@ -1139,10 +1173,13 @@ impl App {
                 let follow = self.last_moves_current != Some(current);
 
                 // Variation controls: the combo (when the position branches,
-                // ≥2 alternatives) plus the sideline expand/collapse toggle.
-                // The row only exists when there is something to vary, so the
-                // layout guards (no-variation fixtures) are untouched.
-                if menu.is_some() || !sidelines.is_empty() {
+                // ≥2 alternatives), the sideline expand/collapse toggle, and
+                // the "near" focus-window toggle. The row exists when there
+                // is something to vary — or when the focus window has culled
+                // sidelines, so the toggle stays reachable to switch it back
+                // off. Otherwise it is absent, so the layout guards (no-
+                // variation fixtures) are untouched.
+                if menu.is_some() || !sidelines.is_empty() || sideline_hidden > 0 {
                     ui.horizontal(|ui| {
                         // Same narrow-rail override as the Engine slider row:
                         // the sideline Depth slider shares this row with the
@@ -1150,15 +1187,27 @@ impl App {
                         // default-width slider would widen the panel again.
                         ui.style_mut().spacing.slider_width = SIDE_ROW_SLIDER_WIDTH;
                         if let Some(m) = &menu {
+                            // Compact button label (★ = main line): the row's
+                            // min-width follows the button text, and the whole
+                            // controls row (combo + vars + near + Depth
+                            // slider) must stay within the side panel's
+                            // ~300px width budget. The dropdown lists the
+                            // full labels.
                             let selected_label = m
                                 .entries
                                 .iter()
                                 .find(|e| e.is_current)
                                 .or_else(|| m.entries.first())
-                                .map(|e| e.label(m.main))
+                                .map(|e| e.button_label(m.main))
                                 .unwrap_or_default();
                             let resp = egui::ComboBox::from_id_salt("variations")
-                                .selected_text(format!("Var: {selected_label}"))
+                                .selected_text(selected_label)
+                                // Tight floor: egui's default `combo_width`
+                                // (100px) is a *minimum*, and every pixel of
+                                // it comes off the board at branching
+                                // positions. The compact label + tooltip +
+                                // dropdown carry the meaning.
+                                .width(60.0)
                                 .show_ui(ui, |ui| {
                                     for e in &m.entries {
                                         if ui
@@ -1177,6 +1226,23 @@ impl App {
                         self.sideline_toggle_rect = Some(toggle.rect);
                         toggle
                             .on_hover_text("Expand sidelines to show their sub-variations inline");
+                        // Focus window ("near"): culls sidelines from branch
+                        // points older than SIDELINE_FOCUS_PLIES plies behind
+                        // the cursor — the quiet default for variation-heavy
+                        // games. The cull count shows in the tooltip so it is
+                        // visible what switching it off would bring back.
+                        let focus = ui.toggle_value(&mut self.sideline_focus, "near");
+                        self.sideline_focus_rect = Some(focus.rect);
+                        focus.on_hover_text(format!(
+                            "Quiet mode: only show variations from the last {} moves\n\
+                             near the current position{}",
+                            SIDELINE_FOCUS_PLIES / 2,
+                            if sideline_hidden > 0 {
+                                format!(" ({} hidden)", sideline_hidden)
+                            } else {
+                                String::new()
+                            }
+                        ));
                         // Nesting-depth control, only relevant when expanded.
                         if self.sidelines_expanded {
                             ui.add(
@@ -1190,6 +1256,7 @@ impl App {
                     });
                 } else {
                     self.sideline_toggle_rect = None;
+                    self.sideline_focus_rect = None;
                 }
 
                 let scroll_out = egui::ScrollArea::vertical()
@@ -2095,6 +2162,7 @@ struct Prefs {
     engine_hash: u32,
     sidelines_expanded: bool,
     sideline_depth: usize,
+    sideline_focus: bool,
     engine_ponder: bool,
     engine_show_wdl: bool,
     board_coordinates: bool,
@@ -2110,6 +2178,7 @@ impl Default for Prefs {
             engine_hash: DEFAULT_HASH_MB,
             sidelines_expanded: true,
             sideline_depth: DEFAULT_SIDELINE_DEPTH,
+            sideline_focus: true,
             engine_ponder: false,
             engine_show_wdl: false,
             board_coordinates: true,
@@ -2143,6 +2212,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.sidelines_expanded = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("sideline_depth=") {
                     prefs.sideline_depth = v.trim().parse().unwrap_or(prefs.sideline_depth);
+                } else if let Some(v) = line.strip_prefix("sideline_focus=") {
+                    prefs.sideline_focus = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_ponder=") {
                     prefs.engine_ponder = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
@@ -2176,6 +2247,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("engine_hash={}\n", prefs.engine_hash);
     text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
     text += &format!("sideline_depth={}\n", prefs.sideline_depth);
+    text += &format!("sideline_focus={}\n", prefs.sideline_focus);
     text += &format!("engine_ponder={}\n", prefs.engine_ponder);
     text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
     text += &format!("board_coordinates={}\n", prefs.board_coordinates);
@@ -2211,6 +2283,17 @@ impl VariationEntry {
         } else {
             ""
         };
+        format!("{marker}{}{tail}", self.san)
+    }
+
+    /// Compact label for the combo *button* — `●`/`★` markers instead of the
+    /// wordy `(main)` suffix (the dropdown keeps the full `label`). The
+    /// button's text sets the row's min-width in egui's sizing pass, and a
+    /// long button label pushed the side panel ~44px wide at branching
+    /// positions, squeezing the board.
+    fn button_label(&self, main: Option<usize>) -> String {
+        let marker = if self.is_current { '●' } else { ' ' };
+        let tail = if main == Some(self.node) { " ★" } else { "" };
         format!("{marker}{}{tail}", self.san)
     }
 }
@@ -3368,6 +3451,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(VAR_PGN);
+        // This test renders sidelines at positions far behind their branch;
+        // the focus window (covered by its own test) would cull them.
+        app.sideline_focus = false;
 
         // At the end of the mainline the combo is hidden (the leaf does not
         // branch), but the 3.Bb5 branch on the path still shows its Nf6
@@ -3558,6 +3644,7 @@ mod tests {
             engine_hash: 512,
             sidelines_expanded: false,
             sideline_depth: 6,
+            sideline_focus: false,
             engine_ponder: true,
             engine_show_wdl: true,
             board_coordinates: false,
@@ -3594,6 +3681,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(SUBVAR_PGN);
+        // Renders the game-end position, far behind the branch: keep the
+        // focus window out of this rendering test (it has its own).
+        app.sideline_focus = false;
 
         // Expanded by default: the Nf6 sideline shows its whole subtree —
         // Nf6 → Ba4 → Nd4, then the d4 branch → exd4 → c3.
@@ -3650,6 +3740,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(SUBVAR_PGN);
+        app.sideline_focus = false; // depth test, not a focus-window test
         assert!(app.sidelines_expanded);
         assert_eq!(app.sideline_depth, DEFAULT_SIDELINE_DEPTH, "default depth");
 
@@ -3692,6 +3783,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(SUBVAR_PGN);
+        app.sideline_focus = false; // on-demand expansion, not a focus test
         assert!(app.sidelines_expanded);
 
         // Depth 2 clips the d4 branch's c3 (depth 3), so its sideline root
@@ -3874,6 +3966,257 @@ mod tests {
              got {board_w:.0}px, expected >= 500px (was 534px after the fix, \n\
              414px when the side panel ballooned to ~426px — did some side-panel \n\
              widget start demanding a huge min-width again?)",
+        );
+    }
+
+    /// Berlin with an early sideline (3...Nf6) followed by a long quiet
+    /// mainline: the branch sits far enough behind the game end that the
+    /// focus window culls it (see `sideline_focus_window_hides_distant_variations`).
+    const FOCUS_PGN: &str = "[Event \"focus test\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
+        1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 Nd4) 4.Ba4 Nf6 5.O-O Be7 6.Re1 d6 7.c3 O-O 8.d3 *\n";
+
+    /// Focus window ("near", on by default): sideline rows only render for
+    /// branch points within `SIDELINE_FOCUS_PLIES` plies behind the cursor.
+    /// Distant historical sidelines are culled (counted in `sideline_hidden`),
+    /// and the controls row — with the toggle — stays reachable even when the
+    /// cull hides everything, so the mode can be switched back off.
+    #[test]
+    fn sideline_focus_window_hides_distant_variations() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-focus-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(FOCUS_PGN);
+        assert!(app.sideline_focus, "focus window is on by default");
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // The game ends 10 plies after the sideline's branch point — outside
+        // the 8-ply window. (The branch index is derived, not hardcoded: it
+        // is the first path node with an off-path child.)
+        assert_eq!(app.board.as_ref().unwrap().path.len(), 16);
+        let branch_pos = {
+            let b = app.board.as_ref().unwrap();
+            (1..b.path.len())
+                .find(|&pos| {
+                    let node = &b.nodes[b.path[pos]];
+                    let succ = b.path.get(pos + 1).copied();
+                    node.children.len() >= 2 && node.children.iter().any(|&c| Some(c) != succ)
+                })
+                .expect("fixture has a sideline branch")
+        };
+        assert_eq!(app.sideline_count, 0, "distant sideline must be culled");
+        assert_eq!(app.sideline_hidden, 1, "the culled sideline is counted");
+        // Edge case: everything culled and no combo at the leaf — the
+        // controls row must still render so "near" can be switched back off.
+        let toggle = app
+            .sideline_focus_rect
+            .expect("focus toggle stays reachable when the cull hides all");
+        assert!(toggle.is_positive());
+
+        // Walk the window boundary: with the cursor exactly
+        // SIDELINE_FOCUS_PLIES plies past the branch the sideline shows;
+        // one ply further it is culled.
+        let edge = branch_pos + SIDELINE_FOCUS_PLIES;
+        app.board.as_mut().unwrap().goto(edge);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.sideline_count, 3,
+            "at the window edge the sideline shows"
+        );
+        assert_eq!(app.sideline_hidden, 0);
+        // (forward, not goto: the path is already truncated to `edge`, and
+        // goto only ever truncates.)
+        app.board.as_mut().unwrap().forward();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 0, "one ply past the edge: culled");
+        assert_eq!(app.sideline_hidden, 1);
+
+        // Simulated click on the toggle switches focus off: at the game end
+        // the historical sideline is back, and nothing is hidden.
+        let toggle = app.sideline_focus_rect.expect("rect").center();
+        click_at(&ctx, &mut app, toggle);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(!app.sideline_focus, "toggle click switches focus off");
+        app.board.as_mut().unwrap().goto(15);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.sideline_count, 3,
+            "focus off shows the distant sideline"
+        );
+        assert_eq!(app.sideline_hidden, 0);
+
+        // The setting persists: saving + reloading the prefs keeps it off.
+        let path = config_path();
+        save_prefs_to(&path, &app.current_prefs());
+        let back = load_prefs_from(&path);
+        assert!(
+            !back.sideline_focus,
+            "sideline_focus round-trips through the config"
+        );
+    }
+
+    /// Walk the loaded game's mainline position by position, running one
+    /// frame each, and return the maximum sideline rows / hidden roots seen.
+    fn walk_max_sideline_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
+        app.board.as_mut().unwrap().reset();
+        let (mut max_rows, mut max_hidden) = (0usize, 0usize);
+        loop {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update_with(ctx));
+            max_rows = max_rows.max(app.sideline_count);
+            max_hidden = max_hidden.max(app.sideline_hidden);
+            if app.board.as_ref().unwrap().at_end() {
+                break;
+            }
+            app.board.as_mut().unwrap().forward();
+        }
+        (max_rows, max_hidden)
+    }
+    /// Walk the loaded game's mainline and return the maximum sideline rows
+    /// seen in the **last fifth** of the positions, with the focus window on
+    /// and off — the endgame region where historical accumulation dominates
+    /// (the opening itself is genuinely variation-dense with or of focus).
+    fn walk_late_game_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
+        let total = app.board.as_ref().unwrap().path.len();
+        let start = total - total / 5;
+        let mut out = (0usize, 0usize);
+        for (focus, slot) in [(true, 0), (false, 1)] {
+            app.sideline_focus = focus;
+            app.board.as_mut().unwrap().reset();
+            for _ in 0..start {
+                app.board.as_mut().unwrap().forward();
+            }
+            let mut max = 0usize;
+            loop {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| app.update_with(ctx));
+                max = max.max(app.sideline_count);
+                if app.board.as_ref().unwrap().at_end() {
+                    break;
+                }
+                app.board.as_mut().unwrap().forward();
+            }
+            if slot == 0 {
+                out.0 = max;
+            } else {
+                out.1 = max;
+            }
+        }
+        app.sideline_focus = true;
+        out
+    }
+
+    /// The 1171-variation course file (skip-if-missing): the focus window
+    /// must measurably quiet the noisiest game's move list — the pre-cull
+    /// worst case stacked 150+ rows at a single position because every
+    /// historical sideline stays rendered along the whole mainline.
+    #[test]
+    fn sideline_focus_quiets_course_file() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        let cfg = std::env::temp_dir().join(format!(
+            "pgnreader-focuscourse-{}.config",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_path(course);
+        assert!(!app.games.is_empty(), "course file parsed to zero games");
+
+        // Pick the game with the most off-path alternatives on its mainline.
+        let mut best = 0;
+        let mut best_off = 0;
+        for i in 0..app.games.len() {
+            app.select_game(i);
+            let b = app.board.as_ref().unwrap();
+            let mut off = 0;
+            for (pos, &ni) in b.path.iter().enumerate().skip(1) {
+                let node = &b.nodes[ni];
+                if node.children.len() < 2 {
+                    continue;
+                }
+                let succ = b.path.get(pos + 1).copied();
+                off += node.children.iter().filter(|&&c| Some(c) != succ).count();
+            }
+            if off > best_off {
+                best_off = off;
+                best = i;
+            }
+        }
+        app.select_game(best);
+        app.sidelines_expanded = true; // deterministic: expanded rendering
+
+        app.sideline_focus = false;
+        let (off_rows, _) = walk_max_sideline_rows(&ctx, &mut app);
+        app.sideline_focus = true;
+        let (on_rows, on_hidden) = walk_max_sideline_rows(&ctx, &mut app);
+        eprintln!(
+            "COURSE FOCUS: noisiest game {} — worst rows off={} on={} (hidden up to {})",
+            best, off_rows, on_rows, on_hidden
+        );
+
+        // Fixture expectation: with focus off the worst position is very noisy.
+        assert!(
+            off_rows >= 60,
+            "expected a noisy focus-off worst case, got {} rows",
+            off_rows
+        );
+        // The cull must engage on the noisiest game ...
+        assert!(on_hidden > 0, "the noisiest game must cull something");
+        // ... lower the worst case ...
+        assert!(
+            on_rows < off_rows,
+            "focus must lower the worst case: on={} off={}",
+            on_rows,
+            off_rows
+        );
+        // ... and — the point of the feature — stop the *unbounded growth*
+        // of historical sidelines: measured on this file, focus-off rows grow
+        // to ~157 by the endgame while focus-on plateaus at the local
+        // variation density. In the last fifth of the game the cull must at
+        // least halve the rows.
+        let (on_late, off_late) = walk_late_game_rows(&ctx, &mut app);
+        eprintln!(
+            "COURSE FOCUS late-game max: on={} off={}",
+            on_late, off_late
+        );
+        assert!(
+            on_late * 2 <= off_late,
+            "focus must halve the late-game noise: on={} off={}",
+            on_late,
+            off_late
+        );
+        // ... without ever blanking the list completely.
+        assert!(on_rows > 0, "focus must not hide everything everywhere");
+        // The side panel still fits at the end position (sideline rows live
+        // inside the capped move-list scroll area).
+        assert!(
+            app.side_content_h <= app.side_view_h + 0.5,
+            "side panel grew: {:.0} > {:.0}",
+            app.side_content_h,
+            app.side_view_h
         );
     }
 }
