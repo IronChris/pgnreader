@@ -74,6 +74,9 @@ pub struct BoardState {
     /// Non-fatal problems found while loading (currently unused but kept for
     /// future partial-replay support).
     pub load_warnings: Vec<String>,
+    /// Cue of the most recent user move, pending for the UI to play (see
+    /// [`BoardState::take_last_cue`]).
+    last_cue: Option<crate::sound::SoundCue>,
 }
 
 /// Reconstruct the starting position of a game: `[FEN ...]` tag if present,
@@ -111,6 +114,7 @@ impl BoardState {
             selected: None,
             redo: Vec::new(),
             load_warnings: Vec::new(),
+            last_cue: None,
         };
         for (vi, var) in game.root_variations.iter().enumerate() {
             b.extend_line(0, var)
@@ -368,11 +372,20 @@ impl BoardState {
         {
             self.path.push(existing);
             self.selected = None;
+            // A replayed move still makes its sound (capture if the reused
+            // node was created as a capture — its SAN carries the `x`).
+            let was_capture = self.nodes[existing]
+                .san
+                .as_deref()
+                .is_some_and(|s| s.contains('x'));
+            self.last_cue = crate::sound::cue_for(was_capture, self.nodes[existing].pos.is_check());
             return Ok(());
         }
 
+        let was_capture = node.pos.board().piece_at(mv.to()).is_some();
         let mut pos = node.pos.clone();
         pos.play_unchecked(mv);
+        let after_check = pos.is_checkmate() || pos.is_check();
         let mut san = San::from_move(&node.pos, mv).to_string();
         if pos.is_checkmate() {
             san.push('#');
@@ -392,7 +405,22 @@ impl BoardState {
         self.nodes[cur].children.push(child);
         self.path.push(child);
         self.selected = None;
+        // Sound cue for the played move (capture wins over check; the UI
+        // maps this to the audio sink when the `sound` feature is on).
+        self.last_cue = crate::sound::cue_for(was_capture, after_check);
         Ok(())
+    }
+
+    /// The cue of the most recent successful [`play_inner`] (a user move from
+    /// the board). The UI plays it through the sound sink after the borrow
+    /// ends. Reset by [`reset_cue`] so a cue is never replayed.
+    pub fn take_last_cue(&mut self) -> Option<crate::sound::SoundCue> {
+        self.last_cue.take()
+    }
+
+    /// Drop any pending cue (e.g. on game load / board rebuild).
+    pub fn reset_cue(&mut self) {
+        self.last_cue = None;
     }
 
     // -- variations / alternatives ---------------------------------------------
@@ -1083,6 +1111,59 @@ mod tests {
         b3.selected = Some(shakmaty::Square::D2);
         b3.play(shakmaty::Square::D4).unwrap();
         assert_eq!(b3.main_line_child(0), Some(b3.nodes[0].children[0]));
+    }
+
+    #[test]
+    fn user_moves_emit_sound_cues() {
+        // Quiet move -> Move cue. The Opera game's 1.e4 is quiet.
+        let games = crate::pgn::parse(include_str!("../examples/opera_game.pgn")).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        b.reset();
+        b.selected = Some(shakmaty::Square::E2);
+        b.play(shakmaty::Square::E4).unwrap(); // dedup: replays the mainline e4
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        assert_eq!(b.take_last_cue(), None, "a cue is taken exactly once");
+
+        // Capture -> Capture cue: free-play the Ruy Lopez branch off the
+        // mainline (1.e4 e4 exists; Nf3/Nc6/Bb5/a6 branch), ending in the
+        // classic 4.Bxc6 bishop capture.
+        let games = crate::pgn::parse(include_str!("../examples/opera_game.pgn")).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        // cursor starts at the root; play e4 (dedup reuses the mainline
+        // node), then branch with Nf3 — the Ruy Lopez line 1.e4 e5 2.Nf3
+        // Nc6 3.Bb5 a6 4.Bxc6.
+        b.selected = Some(shakmaty::Square::E2);
+        b.play(shakmaty::Square::E4).unwrap(); // dedup: mainline e4
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        b.forward(); // 1...e5 (mainline)
+        b.selected = Some(shakmaty::Square::G1);
+        b.play(shakmaty::Square::F3).unwrap(); // 2.Nf3 (new branch)
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        // black replies Nc6 (new branch)
+        b.selected = Some(shakmaty::Square::B8);
+        b.play(shakmaty::Square::C6).unwrap();
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        // white Bb5 (new branch)
+        b.selected = Some(shakmaty::Square::F1);
+        b.play(shakmaty::Square::B5).unwrap();
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        // black a6 (new branch)
+        b.selected = Some(shakmaty::Square::A7);
+        b.play(shakmaty::Square::A6).unwrap();
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Move));
+        // white Bxc6 — CAPTURE
+        b.selected = Some(shakmaty::Square::B5);
+        b.play(shakmaty::Square::C6).unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("Bxc6"));
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Capture));
+
+        // Check -> Check cue: from the promotion fixture, e8=Q gives check.
+        let games = crate::pgn::parse(PROMO_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        b.selected = Some(shakmaty::Square::E7);
+        b.play(shakmaty::Square::E8).unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("e8=Q+"));
+        assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Check));
     }
 
     #[test]

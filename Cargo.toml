@@ -4,9 +4,20 @@ version = "0.1.0"
 edition = "2021"
 description = "Desktop chess PGN reader and analysis board (lichess-style), built with egui + shakmaty"
 
+[features]
+# Sound cues (move / capture / check). OFF by default so `cargo test`, CI and
+# `--selftest` never need an audio device; the cue *logic* (event detection,
+# the persisted Sound preference) is feature-independent and always tested.
+# Build with `--features sound` (or `--all-features`) for real audio via rodio.
+sound = ["dep:rodio"]
+
 [dependencies]
 # Chess logic: legal moves, FEN/SAN parsing, position handling.
 shakmaty = { version = "0.31", features = ["std"] }
+
+# Audio playback for the sound cues — optional, gated behind the `sound`
+# feature (see src/sound.rs).
+rodio = { version = "0.21", optional = true }
 
 # UI: immediate-mode GUI, fastest path to a working analysis board.
 egui = "0.29"
@@ -18,6 +29,11 @@ rfd = "0.15"
 # Logging (env_logger so RUST_LOG=debug works).
 log = "0.4"
 env_logger = "0.11"
+
+# The `sound` feature is off by default, so plain `cargo test` / CI / `--selftest`
+# never build rodio (and its cpal/audio backend tree) or touch an audio device.
+# `cargo test --features sound` compiles the full tree; the cue logic is tested
+# either way — only the real sink is gated.
 
 [profile.release]
 lto = true

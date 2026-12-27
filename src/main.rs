@@ -6,6 +6,7 @@ mod app;
 mod board;
 mod engine;
 mod pgn;
+mod sound;
 
 use eframe::egui;
 

@@ -299,6 +299,14 @@ pub struct App {
     board_coordinates: bool,
     /// Index into [`BOARD_THEMES`] (persisted).
     board_theme: usize,
+    /// Play move/capture/check sound cues (persisted). The audio output only
+    /// exists with the `sound` cargo feature; without it (the default for
+    /// tests/CI/selftest) the toggle persists but nothing plays.
+    sound_enabled: bool,
+    /// The audio sink (real rodio output with the `sound` feature, inert
+    /// without). Built lazily on first unmuted cue so a missing audio device
+    /// never blocks startup.
+    sound_player: Option<crate::sound::Player>,
 
     engine: Option<Engine>,
     engine_enabled: bool,
@@ -382,6 +390,8 @@ impl App {
             uses_chess_font,
             board_coordinates: saved.board_coordinates,
             board_theme: saved.board_theme,
+            sound_enabled: saved.sound_enabled,
+            sound_player: None,
             engine: None,
             engine_enabled: false,
             engine_depth: 12,
@@ -541,6 +551,25 @@ impl App {
         }
     }
 
+    /// Play the board's pending sound cue (set by a successful user move in
+    /// `play_inner`). Lazy-builds the audio sink on first use; a missing
+    /// audio device (or the `sound` feature being off) simply means silence.
+    fn poll_sound(&mut self) {
+        let Some(cue) = self.board.as_mut().and_then(|b| b.take_last_cue()) else {
+            return;
+        };
+        if !self.sound_enabled {
+            return;
+        }
+        if self.sound_player.is_none() {
+            self.sound_player = crate::sound::Player::new(false);
+        }
+        if let Some(player) = self.sound_player.as_mut() {
+            player.set_muted(!self.sound_enabled);
+            player.play(cue);
+        }
+    }
+
     /// Snapshot of the persisted preferences from the current field values.
     fn current_prefs(&self) -> Prefs {
         Prefs {
@@ -556,6 +585,7 @@ impl App {
             engine_skill: self.engine_skill,
             board_coordinates: self.board_coordinates,
             board_theme: self.board_theme,
+            sound_enabled: self.sound_enabled,
         }
     }
 
@@ -709,6 +739,9 @@ impl App {
         }
         self.side_panel(ctx);
         self.central(ctx);
+        // Sound cues last: board interaction (inside `central`) may have set
+        // a pending cue on the board.
+        self.poll_sound();
     }
 }
 
@@ -849,6 +882,8 @@ impl App {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.checkbox(&mut self.engine_enabled, "Engine (E)");
+                    ui.checkbox(&mut self.sound_enabled, "Sound")
+                        .on_hover_text("Play move / capture / check sounds");
                     ui.checkbox(&mut self.board_coordinates, "Coords")
                         .on_hover_text("Show file/rank labels on the board edges");
                     // Board theme selector (right-to-left layout: appears
@@ -2199,6 +2234,7 @@ struct Prefs {
     engine_skill: u32,
     board_coordinates: bool,
     board_theme: usize,
+    sound_enabled: bool,
 }
 
 impl Default for Prefs {
@@ -2216,6 +2252,7 @@ impl Default for Prefs {
             engine_skill: DEFAULT_SKILL_LEVEL,
             board_coordinates: true,
             board_theme: 0,
+            sound_enabled: true,
         }
     }
 }
@@ -2257,6 +2294,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.board_coordinates = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("board_theme=") {
                     prefs.board_theme = v.trim().parse().unwrap_or(prefs.board_theme);
+                } else if let Some(v) = line.strip_prefix("sound_enabled=") {
+                    prefs.sound_enabled = v.trim() == "true";
                 }
             }
         }
@@ -2288,6 +2327,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("engine_skill={}\n", prefs.engine_skill);
     text += &format!("board_coordinates={}\n", prefs.board_coordinates);
     text += &format!("board_theme={}\n", prefs.board_theme);
+    text += &format!("sound_enabled={}\n", prefs.sound_enabled);
     let _ = std::fs::write(path, text);
 }
 
@@ -3465,6 +3505,58 @@ mod tests {
         }
     }
 
+    /// Sound cues: a board move sets a pending cue on the board and the frame
+    /// loop consumes it (`poll_sound` takes it exactly once); the Sound
+    /// preference round-trips through the config file (path-explicit variants
+    /// — no env-var race). Real audio only exists with the `sound` cargo
+    /// feature; without it the player is inert and this verifies the wiring,
+    /// not the waveform.
+    #[test]
+    fn sound_cue_fires_on_board_moves() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-sound-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        // Games load at the start; rewind so the pieces are on initial squares.
+        app.board.as_mut().unwrap().reset();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        let rect = app.board_rect.expect("board rect recorded");
+        let cell = rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            rect.min + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+
+        // Drag e2 → e4: a quiet move -> Move cue, consumed by the frame loop.
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4"),
+            "the move played"
+        );
+        assert_eq!(
+            app.board.as_mut().unwrap().take_last_cue(),
+            None,
+            "poll_sound consumed the pending cue"
+        );
+
+        // The Sound preference round-trips (path-explicit: no env-var race).
+        let path = Some(cfg.clone());
+        let mut prefs = load_prefs_from(&path);
+        assert!(prefs.sound_enabled, "sound defaults on");
+        prefs.sound_enabled = false;
+        save_prefs_to(&path, &prefs);
+        assert!(!load_prefs_from(&path).sound_enabled);
+        prefs.sound_enabled = true;
+        save_prefs_to(&path, &prefs);
+        assert!(load_prefs_from(&path).sound_enabled);
+    }
+
     /// Simulate a mouse click at `pos`: one frame with the button pressed,
     /// one with it released (egui counts press+release as a click).
     fn click_at(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) {
@@ -3703,6 +3795,7 @@ mod tests {
             engine_skill: 13,
             board_coordinates: false,
             board_theme: 2,
+            sound_enabled: false,
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
