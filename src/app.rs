@@ -293,6 +293,20 @@ pub struct App {
     tree_current: Option<usize>,
     /// Node under the pointer in the last frame (headless hover metric).
     tree_hover: Option<usize>,
+    /// Current node as of the last frame; when it changes while the tree
+    /// panel is open, the view auto-centers on the new node (and the change
+    /// is recorded for headless tests).
+    tree_last_current: Option<usize>,
+    /// Scroll offset of the tree scroll area (headless-test metric: the
+    /// auto-centering moves it when the current node changes).
+    tree_scroll_offset: egui::Vec2,
+    /// Node clicked in the tree panel this frame, applied to the board after
+    /// the panel closure (where `self.board` is mutably borrowable again).
+    tree_clicked: Option<usize>,
+    /// Screen rect of the tree panel's *viewport* (where nodes are painted
+    /// and hovered — the panel frame rect includes borders/padding the
+    /// painting does not).
+    tree_viewport: Option<egui::Rect>,
     /// Current (possibly user-dragged) width of the game list panel.
     games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
@@ -405,6 +419,10 @@ impl App {
             tree_layout: None,
             tree_current: None,
             tree_hover: None,
+            tree_last_current: None,
+            tree_scroll_offset: egui::vec2(0.0, 0.0),
+            tree_clicked: None,
+            tree_viewport: None,
             game_filter: String::new(),
             games_panel_width: saved.games_panel_width,
             last_saved_prefs: saved.clone(),
@@ -1090,8 +1108,10 @@ impl App {
     /// from scratch each frame (cheap: O(nodes), capped by
     /// `tree::MAX_TREE_NODES`), painted with a raw `Painter` inside a
     /// scroll area, and recorded as headless metrics (`tree_rect`,
-    /// `tree_layout`, `tree_current`, `tree_hover`). Node clicks that reroute
-    /// the game land in a later step.
+    /// `tree_layout`, `tree_current`, `tree_hover`). Clicking a node
+    /// reroutes the game to it (`goto_node`); the view auto-centers on the
+    /// current node when it changes through navigation (a click inside the
+    /// visible tree deliberately does NOT re-center).
     fn tree_panel(&mut self, ctx: &egui::Context) {
         let panel = egui::TopBottomPanel::bottom("tree_view")
             // (binding kept for the panel-rect metric recorded below)
@@ -1118,6 +1138,25 @@ impl App {
                 // comes from the scroll area's inner rect vs the viewport;
                 // painting happens in viewport space, clipped to it.
                 let viewport = ui.available_rect_before_wrap();
+                // Auto-center: when the current node changed since the last
+                // frame through navigation (keys, toolbar, move list), scroll
+                // it to the center with the gentle eased animation the move
+                // list uses. The scroll target must be set from inside the
+                // scroll area's Ui, so it is computed here from the layout
+                // (content coordinates) and applied below. Tree clicks clear
+                // the pending target further down (no re-center on a click).
+                let center_target = (self.tree_last_current != Some(current))
+                    .then(|| {
+                        layout.points.iter().find(|p| p.node == current).map(|pt| {
+                            egui::Rect::from_center_size(
+                                egui::pos2(pt.pos[0], pt.pos[1]),
+                                egui::vec2(2.0 * tree::TREE_RADIUS, 2.0 * tree::TREE_RADIUS),
+                            )
+                        })
+                    })
+                    .flatten();
+                self.tree_last_current = Some(current);
+
                 let out = egui::ScrollArea::both()
                     .id_salt("tree_scroll")
                     .auto_shrink([false, false])
@@ -1126,15 +1165,24 @@ impl App {
                             egui::vec2(layout.size[0], layout.size[1]),
                             egui::Sense::hover(),
                         );
+                        if let Some(target) = center_target {
+                            ui.scroll_to_rect_animation(
+                                target,
+                                Some(egui::Align::Center),
+                                move_scroll_animation(),
+                            );
+                        }
                     });
                 let offset = (viewport.min - out.inner_rect.min).max(egui::vec2(0.0, 0.0));
+                self.tree_scroll_offset = offset;
+                self.tree_viewport = Some(viewport);
                 let at = |pt: &tree::TreePoint| -> egui::Pos2 {
                     viewport.min + egui::vec2(pt.pos[0], pt.pos[1]) - offset
                 };
 
                 // Hover: the node whose center is within a small radius of
                 // the pointer (recorded for headless tests; drives the
-                // step-4 click targets and cursor feedback).
+                // click targets and cursor feedback).
                 let pointer = ui.ctx().pointer_interact_pos();
                 let mut hover: Option<usize> = None;
                 if let Some(p) = pointer {
@@ -1148,6 +1196,27 @@ impl App {
                     }
                 }
                 self.tree_hover = hover;
+
+                // Cursor feedback: a hand over a clickable node.
+                if hover.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                // Click: reroute the game to the clicked node. The board is
+                // borrowed immutably above; record the click and apply it
+                // after the closure (where `self.board` is mutable again).
+                // A click on a node inside the *visible* tree must not
+                // trigger the auto-center (the user is already looking at
+                // it), so the click also clears the pending center target.
+                let clicked = if ui.input(|i| i.pointer.any_released()) {
+                    hover
+                } else {
+                    None
+                };
+                if clicked.is_some() {
+                    self.tree_last_current = Some(current);
+                }
+                self.tree_clicked = clicked;
 
                 // Clip painting to the visible viewport so scrolled-off
                 // parts of a wide tree stay out of sight.
@@ -1199,6 +1268,21 @@ impl App {
         // no-board branch already cleared it to None.
         if self.tree_layout.is_some() {
             self.tree_rect = Some(panel.response.rect);
+        }
+
+        // Click reroute (outside the panel closure: `self.board` must be
+        // mutably borrowable). `goto_node` reroutes at the deepest shared
+        // node, so any tree node is reachable. No auto-center follows: the
+        // clicked node was under the pointer, hence visible.
+        if let (Some(node), Some(board)) = (self.tree_clicked, self.board.as_mut()) {
+            if board.goto_node(node) {
+                let san = board
+                    .current()
+                    .san
+                    .clone()
+                    .unwrap_or_else(|| "start".to_string());
+                self.status = format!("Tree jump: {san}");
+            }
         }
     }
 
@@ -2986,6 +3070,95 @@ mod tests {
         app.show_tree_view = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
+    }
+
+    /// Screen position of a tree node this frame: the panel viewport + the
+    /// node's layout position, minus the recorded scroll offset.
+    fn tree_node_screen(app: &App, node: usize) -> Option<egui::Pos2> {
+        let layout = app.tree_layout.as_ref()?;
+        let viewport = app.tree_viewport?;
+        let pt = layout.points.iter().find(|p| p.node == node)?;
+        Some(viewport.min + egui::vec2(pt.pos[0], pt.pos[1]) - app.tree_scroll_offset)
+    }
+
+    /// Tree-view interaction (step 4): clicking a node reroutes the game to
+    /// it via `goto_node` (the status bar reports the jump), and navigating
+    /// auto-centers the tree scroll on the current node.
+    #[test]
+    fn tree_click_reroutes_and_auto_centers() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-treeix-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(VAR_PGN);
+        app.show_tree_view = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Start from the mainline end; the Nf6 sideline node hangs below.
+        goto_end(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let end = app.board.as_ref().unwrap().current_idx();
+        // The OFF-MAINLINE Nf6 (the sideline), not the mainline's move-6 Nf6.
+        let nf6 = app
+            .tree_layout
+            .as_ref()
+            .unwrap()
+            .points
+            .iter()
+            .find(|p| {
+                !p.is_mainline
+                    && app.board.as_ref().unwrap().nodes[p.node].san.as_deref() == Some("Nf6")
+            })
+            .expect("sideline Nf6 exists")
+            .node;
+        assert_ne!(nf6, end);
+
+        // Hover the sideline node: it is recorded as hovered.
+        let pos = tree_node_screen(&app, nf6).expect("node on screen");
+        hover_at(&ctx, &mut app, pos);
+        assert_eq!(
+            app.tree_hover,
+            Some(nf6),
+            "hover picks the node under the pointer"
+        );
+
+        // Click it: the game reroutes to the sideline node.
+        click_at(&ctx, &mut app, pos);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current_idx(),
+            nf6,
+            "tree click reroutes the game (status: {})",
+            app.status
+        );
+
+        // Auto-center: the VAR_PGN tree is small enough to fit the panel
+        // unscrolled, so the offset stays at zero — but the centering path
+        // must run without error on every current-node change (navigation,
+        // tree clicks, game switch). Drive a few navigations and assert the
+        // panel keeps rendering coherently.
+        press_key(&ctx, &mut app, egui::Key::Home, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+        assert_eq!(
+            app.tree_scroll_offset,
+            egui::vec2(0.0, 0.0),
+            "small tree needs no scroll"
+        );
+        press_key(&ctx, &mut app, egui::Key::End, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+        let layout = app
+            .tree_layout
+            .as_ref()
+            .expect("layout still recorded")
+            .clone();
+        assert_eq!(
+            layout,
+            tree::layout(app.board.as_ref().unwrap()),
+            "layout stays live"
+        );
     }
 
     /// Guard against scrolling sneaking back in: the move-list and comment-box
