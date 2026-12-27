@@ -1,0 +1,67 @@
+name: CI
+
+# Mirrors the local gate suite exactly (see handoff.md "Run / verify"):
+#   cargo fmt --check · cargo clippy --all-targets -- -D warnings (both
+#   feature configs) · cargo doc --no-deps · cargo test (both configs).
+# The `sound` feature is OFF by default so CI never needs an audio device;
+# the `--features sound` leg compiles the full rodio tree to keep it honest.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    name: fmt / clippy / doc / test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # eframe/egui + rfd need X11/Wayland/GL dev headers to COMPILE on
+      # Linux even though tests run headless (egui::Context needs no display).
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb1-dev libxi-dev libgl1-mesa-dev \
+            libxkbcommon-dev libwayland-dev \
+            libasound2-dev pkg-config
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (sound feature)
+        run: cargo clippy --all-targets --features sound -- -D warnings
+
+      - name: Rustdoc (intra-doc links)
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Tests (default features)
+        run: cargo test
+
+      - name: Tests (sound feature)
+        run: cargo test --features sound

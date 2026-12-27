@@ -1,6 +1,6 @@
-# Review: truncate refactor (`0a19888`) — sign-off summary
+# Review: truncate refactor ([`0a19888`](https://github.com/IronChris/pgnreader/commit/0a19888da54620c7a7cc62685b03eab41c63bde7)) — sign-off summary
 
-**Scope:** the path-truncation dedup in `src/board.rs`, signed off 2026-12-27.
+**Scope:** the path-truncation dedup in `src/board.rs`, signed off 2026-12-27. Reviewed commit: [`0a19888`](https://github.com/IronChris/pgnreader/commit/0a19888da54620c7a7cc62685b03eab41c63bde7).
 This file exists so reviewers do not have to re-derive the analysis; it is a
 record, not a request for further changes.
 
@@ -8,13 +8,13 @@ record, not a request for further changes.
 
 | Commit | What it did |
 |---|---|
-| `7c74f15` | Extracted `replay_path` — the shared truncate-and-extend for `select_sideline` / `goto_node` (plus the `goto_node` test fix: reroute point is Bb5, not Nf6). |
-| `990c956` | Extracted `truncate_after` / `truncate_after_index` — all path-truncating sites share one locator/cutter. |
-| `c6e0571` | Docs: the two truncate helpers' comments name their real callers. |
-| `1c3218f` | Docs: qualified intra-doc links; `cargo doc --no-deps` warning-free. (Unrelated to the truncate work — kept separate on purpose.) |
-| `0a19888` | **This review:** collapsed the two truncate bodies into one (`truncate_after_index`), with `truncate_after` as a resolve-then-delegate frontend. |
+| [`7c74f15`](https://github.com/IronChris/pgnreader/commit/7c74f152ae9fe75f58da8578e5fc1bb786e016bf) | Extracted `replay_path` — the shared truncate-and-extend for `select_sideline` / `goto_node` (plus the `goto_node` test fix: reroute point is Bb5, not Nf6). |
+| [`990c956`](https://github.com/IronChris/pgnreader/commit/990c956b070f5e8cd29b8016d9ac93c27269c760) | Extracted `truncate_after` / `truncate_after_index` — all path-truncating sites share one locator/cutter. |
+| [`c6e0571`](https://github.com/IronChris/pgnreader/commit/c6e05713b1b4f7019af2bf61a49584009bece2cb) | Docs: the two truncate helpers' comments name their real callers. |
+| [`1c3218f`](https://github.com/IronChris/pgnreader/commit/1c3218f348b330cffdb694dfee20c93c474e19bc) | Docs: qualified intra-doc links; `cargo doc --no-deps` warning-free. (Unrelated to the truncate work — kept separate on purpose.) |
+| [`0a19888`](https://github.com/IronChris/pgnreader/commit/0a19888da54620c7a7cc62685b03eab41c63bde7) | **This review:** collapsed the two truncate bodies into one (`truncate_after_index`), with `truncate_after` as a resolve-then-delegate frontend. |
 
-## The diff under review (`0a19888`, `src/board.rs`, 14+/16−)
+## The diff under review ([`0a19888`](https://github.com/IronChris/pgnreader/commit/0a19888da54620c7a7cc62685b03eab41c63bde7), `src/board.rs`, 14+/16−)
 
 ```diff
 @@ -263,37 +263,35 @@ impl BoardState {
@@ -80,7 +80,7 @@ select_alternative_at ─────────────────↗
 goto ─────────────────────────────────────────────────────↗
 ```
 
-## Pre-refactor comparison (vs `1c3218f`, the commit before `0a19888`)
+## Pre-refactor comparison (vs [`1c3218f`](https://github.com/IronChris/pgnreader/commit/1c3218f348b330cffdb694dfee20c93c474e19bc), the commit before [`0a19888`](https://github.com/IronChris/pgnreader/commit/0a19888da54620c7a7cc62685b03eab41c63bde7))
 
 The one substantive change is **where the selection-clear lives**. Verified
 against `1c3218f`'s actual code, not memory:
