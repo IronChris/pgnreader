@@ -4,3 +4,6 @@ target/
 handoff.md
 NEXT_SESSION_PROMPT.md
 NIGHT_PROMPT.md
+
+# Local drafts (issue text awaiting a token to file) — not for the repo
+docs/issue-*-draft.md
