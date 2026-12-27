@@ -160,8 +160,13 @@ const DRAG_THRESHOLD_PX: f32 = 4.0;
 /// Game-tree view (SCID-style layout, `tree.rs`): hidden by default, toggled
 /// from the toolbar; when open it docks under the board as a bottom panel.
 const TREE_PANEL_MIN_HEIGHT: f32 = 120.0;
-/// Tree-view SAN label font size, in points.
-const TREE_LABEL_PX: f32 = 9.0;
+/// Default tree-view SAN label font size, in points (the persisted
+/// `tree_label_px` pref starts here; the user can adjust it in the tree
+/// panel header — the derived column width scales with it).
+const TREE_LABEL_PX_DEFAULT: f32 = 9.0;
+/// Bounds for the tree label font size slider.
+const TREE_LABEL_PX_MIN: f32 = 6.0;
+const TREE_LABEL_PX_MAX: f32 = 16.0;
 /// Gap (in points) added to the measured widest SAN to get the column width.
 const TREE_LABEL_GAP: f32 = 6.0;
 /// Tree-view palette: mainline nodes, sideline nodes, edges, and the
@@ -313,6 +318,9 @@ pub struct App {
     /// Cache key for `tree_dx_measured`: (node count, sum of SAN lengths,
     /// font size) — any game or font change invalidates the measurement.
     tree_dx_cache: Option<(usize, usize, f32)>,
+    /// Tree-view SAN label font size, in points (persisted `tree_label_px`).
+    /// The derived column width scales with it (gap and font together).
+    tree_label_px: f32,
     /// Screen rect of the tree panel's *viewport* (where nodes are painted
     /// and hovered — the panel frame rect includes borders/padding the
     /// painting does not).
@@ -434,6 +442,7 @@ impl App {
             tree_clicked: None,
             tree_dx_measured: None,
             tree_dx_cache: None,
+            tree_label_px: saved.tree_label_px,
             tree_viewport: None,
             game_filter: String::new(),
             games_panel_width: saved.games_panel_width,
@@ -644,6 +653,7 @@ impl App {
             board_coordinates: self.board_coordinates,
             board_theme: self.board_theme,
             sound_enabled: self.sound_enabled,
+            tree_label_px: self.tree_label_px,
         }
     }
 
@@ -1126,10 +1136,11 @@ impl App {
     fn tree_column_width(
         board: &BoardState,
         ui: &egui::Ui,
+        label_px: f32,
         cache: &mut Option<(usize, usize, f32)>,
         measured: &mut Option<f32>,
     ) -> f32 {
-        let font = egui::FontId::monospace(TREE_LABEL_PX);
+        let font = egui::FontId::monospace(label_px);
         // Cache key: node count + sum of SAN lengths catches every game
         // change we care about; the font size invalidates on a font change.
         let sig: (usize, usize, f32) = (
@@ -1185,6 +1196,33 @@ impl App {
                     return;
                 };
                 let current = board.current_idx();
+
+                // Label font size (persisted): a small slider in the panel
+                // header. Changing it invalidates the column-width cache
+                // (the font size is part of the cache key), so the derived
+                // width — and the gap with it — rescale on the same frame.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Label size").weak());
+                    let slider = egui::Slider::new(
+                        &mut self.tree_label_px,
+                        TREE_LABEL_PX_MIN..=TREE_LABEL_PX_MAX,
+                    )
+                    .step_by(0.5)
+                    .fixed_decimals(1)
+                    .show_value(true);
+                    if ui
+                        .add(slider)
+                        .on_hover_text(
+                            "Tree-view SAN label font size (the column width scales with it)",
+                        )
+                        .changed()
+                    {
+                        // Keep the persisted pref in sync immediately (the
+                        // generic prefs-write below also catches it).
+                        self.tree_dx_cache = None;
+                    }
+                });
+
                 // Column width derived from the FONTS measured glyph widths
                 // (widest SAN in this game + gap), so labels never overlap
                 // whatever font is active; falls back to the constant when
@@ -1192,6 +1230,7 @@ impl App {
                 let dx = Self::tree_column_width(
                     board,
                     ui,
+                    self.tree_label_px,
                     &mut self.tree_dx_cache,
                     &mut self.tree_dx_measured,
                 );
@@ -1335,7 +1374,7 @@ impl App {
                     // as a belt-and-braces guard against a font change or an
                     // oversized SAN, clip the label to the column width.
                     if let Some(san) = board.nodes[pt.node].san.as_deref() {
-                        let font = egui::FontId::monospace(TREE_LABEL_PX);
+                        let font = egui::FontId::monospace(self.tree_label_px);
                         let color = ui.visuals().weak_text_color();
                         let gal = painter.layout_no_wrap(san.to_string(), font.clone(), color);
                         // Column width is derived from the measured widest
@@ -2590,6 +2629,8 @@ struct Prefs {
     board_coordinates: bool,
     board_theme: usize,
     sound_enabled: bool,
+    /// Tree-view SAN label font size, in points.
+    tree_label_px: f32,
 }
 
 impl Default for Prefs {
@@ -2608,6 +2649,7 @@ impl Default for Prefs {
             board_coordinates: true,
             board_theme: 0,
             sound_enabled: true,
+            tree_label_px: TREE_LABEL_PX_DEFAULT,
         }
     }
 }
@@ -2651,6 +2693,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.board_theme = v.trim().parse().unwrap_or(prefs.board_theme);
                 } else if let Some(v) = line.strip_prefix("sound_enabled=") {
                     prefs.sound_enabled = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("tree_label_px=") {
+                    prefs.tree_label_px = v.trim().parse().unwrap_or(prefs.tree_label_px);
                 }
             }
         }
@@ -2683,6 +2727,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("board_coordinates={}\n", prefs.board_coordinates);
     text += &format!("board_theme={}\n", prefs.board_theme);
     text += &format!("sound_enabled={}\n", prefs.sound_enabled);
+    text += &format!("tree_label_px={:.1}\n", prefs.tree_label_px);
     let _ = std::fs::write(path, text);
 }
 
@@ -3185,6 +3230,46 @@ mod tests {
         app.show_tree_view = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
+    }
+
+    /// The adjustable label font size rescales the derived column width on
+    /// the same frame (font and gap scale together), and the setting is
+    /// persisted like any other pref.
+    #[test]
+    fn tree_label_size_rescales_columns_and_persists() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-treelabel-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        app.show_tree_view = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let dx_small = app.tree_dx_measured.expect("measured at default size");
+        assert_eq!(app.tree_label_px, TREE_LABEL_PX_DEFAULT);
+
+        // Raise the label size (what the slider does) and run a frame: the
+        // cache key includes the font size, so the width re-derives larger.
+        app.tree_label_px = 13.0;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let dx_large = app.tree_dx_measured.expect("re-measured at the new size");
+        assert!(
+            dx_large > dx_small + 4.0,
+            "larger labels must widen the columns ({dx_small} -> {dx_large})"
+        );
+        println!(
+            "TREE LABEL px {}: dx {dx_small} -> px 13: dx {dx_large}",
+            TREE_LABEL_PX_DEFAULT
+        );
+
+        // The setting persists through the prefs roundtrip.
+        let prefs = app.current_prefs();
+        assert_eq!(prefs.tree_label_px, 13.0);
+        let path = config_path();
+        save_prefs_to(&path, &prefs);
+        assert_eq!(load_prefs_from(&path).tree_label_px, 13.0);
     }
 
     /// The column width the tree panel laid out with, re-derived the same
@@ -4306,6 +4391,7 @@ mod tests {
             board_coordinates: false,
             board_theme: 2,
             sound_enabled: false,
+            tree_label_px: 11.5,
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
