@@ -156,6 +156,14 @@ impl BoardState {
         self.selected = None;
     }
 
+    /// The PGN mainline as a chain of node indices, root to `mainline_end`
+    /// (inclusive) — exact (a stored fact via parent-walking), not the
+    /// longest-subtree heuristic. Used by the SCID-style tree view to draw
+    /// the mainline as a straight line with sidelines hanging below.
+    pub fn mainline_chain(&self) -> Vec<usize> {
+        self.path_to(self.mainline_end)
+    }
+
     /// Play one line of PGN moves onto the tree starting at `parent`.
     /// Returns the index of the last node created (or `parent` if empty).
     fn extend_line(&mut self, parent: usize, moves: &[PgnMove]) -> Result<usize, String> {

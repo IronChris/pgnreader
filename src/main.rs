@@ -7,6 +7,7 @@ mod board;
 mod engine;
 mod pgn;
 mod sound;
+mod tree;
 
 use eframe::egui;
 
