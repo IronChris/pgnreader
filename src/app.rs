@@ -2621,7 +2621,7 @@ fn handle_board_painting(
                             Color::White => 0,
                             Color::Black => 1,
                         };
-                        let uri = format!("piece_{}{}", side, usize::from(piece.role));
+                        let uri = piece_uri(side, usize::from(piece.role));
                         if let Ok(egui::load::TexturePoll::Ready { texture }) =
                             ui.ctx().try_load_texture(
                                 &uri,
@@ -2639,7 +2639,18 @@ fn handle_board_painting(
                             r.min.y = r.min.y.round();
                             r.max.x = r.max.x.round();
                             r.max.y = r.max.y.round();
-                            painter.image(texture.id, r, rect, Color32::WHITE);
+                            // UV = the full texture (0..1), NOT the screen
+                            // rect: passing screen coords as UVs samples
+                            // outside the texture and the piece vanishes.
+                            painter.image(
+                                texture.id,
+                                r,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
                         }
                     }
                     PieceStyle::Unicode => {
@@ -2700,7 +2711,7 @@ fn handle_board_painting(
                             Color::White => 0,
                             Color::Black => 1,
                         };
-                        let uri = format!("piece_{}{}", side, usize::from(piece.role));
+                        let uri = piece_uri(side, usize::from(piece.role));
                         if let Ok(egui::load::TexturePoll::Ready { texture }) =
                             ui.ctx().try_load_texture(
                                 &uri,
@@ -2714,8 +2725,12 @@ fn handle_board_painting(
                             // own outlines, but a lifted piece reads better
                             // with depth).
                             let shadow = rect.translate(egui::vec2(cell * 0.05, cell * 0.05));
-                            painter.image(texture.id, shadow, rect, Color32::from_black_alpha(70));
-                            painter.image(texture.id, rect, rect, Color32::WHITE);
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(1.0, 1.0),
+                            );
+                            painter.image(texture.id, shadow, uv, Color32::from_black_alpha(70));
+                            painter.image(texture.id, rect, uv, Color32::WHITE);
                         }
                     }
                     PieceStyle::Unicode => {
@@ -4332,6 +4347,55 @@ mod tests {
         assert_eq!(load_prefs_from(&Some(cfg.clone())), saved);
         std::fs::write(&cfg, "piece_style=bogus\n").unwrap();
         assert_eq!(load_prefs_from(&Some(cfg)).piece_style, PieceStyle::Images);
+    }
+
+    /// Diagnostic for the invisible-pieces bug class: the frame output must
+    /// contain TEXTURED meshes (the pieces) once a game is loaded with the
+    /// Images style — a silent loader failure would emit none.
+    #[test]
+    fn board_frame_contains_textured_piece_meshes() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "board_frame_contains_textured_piece_meshes");
+        app.load_text(OPERA);
+        app.board.as_mut().unwrap().reset();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // Several frames: the first frame's try_load_texture may be
+        // Pending while the lazy PNG decode runs; later frames must emit
+        // the piece meshes.
+        let mut out = ctx.run(input.clone(), |ctx| app.update_with(ctx));
+        for _ in 0..5 {
+            out = ctx.run(input.clone(), |ctx| app.update_with(ctx));
+        }
+        assert_eq!(app.piece_style, PieceStyle::Images);
+        // The board paints 32 pieces; every piece mesh is textured. Count
+        // clipped primitives whose mesh carries a texture set.
+        // Tessellate (as the backend would) and count meshes that carry a
+        // Managed texture other than the font atlas (Managed(0)): the
+        // board's 32 pieces each paint one such mesh. This is the test
+        // that would have caught the invisible-pieces bug (the paint sites
+        // used a bare name instead of the registered `bytes://` URI, so
+        // every lookup failed silently and NO piece mesh was emitted).
+        let prims = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        let mut textured = 0;
+        for clipped in &prims {
+            if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
+                if !mesh.vertices.is_empty()
+                    && !matches!(mesh.texture_id, egui::epaint::TextureId::Managed(0))
+                {
+                    textured += 1;
+                }
+            }
+        }
+        assert!(
+            textured >= 32,
+            "expected >= 32 textured piece meshes, found {textured}"
+        );
     }
 
     /// Drag & drop: dragging a piece to a legal square plays the move
