@@ -63,25 +63,48 @@ jobs:
       - name: Tests (default features)
         run: cargo test
 
-      # DIAGNOSTIC: the sound-feature test step is FLAKY on the runner
-      # (1b3a486 green, 1e5f49c red, identical command) while passing
-      # locally every time. Run logs need admin rights and annotations only
-      # carry the exit code, so capture the full output as an artifact.
-      - name: Tests (sound feature)
-        continue-on-error: true
+      # The sound-feature test step is FLAKY on the runner (1b3a486 green,
+      # 1e5f49c red, identical command; 19 local runs green, including a
+      # simulated device-less ALSA). Retry up to 3 attempts so a known
+      # flake does not block main — but NEVER hide it: every attempt's full
+      # output is appended to sound-tests.log (uploaded as an artifact on
+      # every run), so a retry-that-succeeded still leaves the failed
+      # attempt's panic visible. The step fails only when all 3 attempts
+      # fail (a real regression, not a flake).
+      - name: Tests (sound feature, up to 3 attempts)
         id: sound_tests
         run: |
           set -o pipefail
-          cargo test --features sound -- --test-threads=1 --nocapture 2>&1 | tee sound-tests.log || true
+          attempt=1
+          max=3
+          : > sound-tests.log
+          while true; do
+            echo "==== attempt $attempt/$max  $(date -u +%FT%TZ) ====" | tee -a sound-tests.log
+            if cargo test --features sound -- --test-threads=1 --nocapture 2>&1 | tee -a sound-tests.log; then
+              if [ "$attempt" -gt 1 ]; then
+                echo "::warning::sound-feature tests needed $attempt attempts (flake?) — see the sound-tests-log artifact"
+              fi
+              echo "==== passed on attempt $attempt ====" | tee -a sound-tests.log
+              exit 0
+            fi
+            # NOTE: $? here is the pipeline's status (pipefail makes it
+            # cargo's), logged for the artifact.
+            echo "==== attempt $attempt FAILED (exit ${PIPESTATUS[0]:-?}) ====" | tee -a sound-tests.log
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt "$max" ]; then
+              echo "::error::sound-feature tests failed on all $max attempts — real failure, see the sound-tests-log artifact"
+              exit 1
+            fi
+            echo "retrying in 5s..." | tee -a sound-tests.log
+            sleep 5
+          done
 
+      # Always uploaded — even when a retry succeeded — so the flake itself
+      # (the failed attempt's panic output) stays visible, not absorbed.
       - name: Upload sound-test log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sound-tests-log
           path: sound-tests.log
-          if-no-files-found: warn
-
-      - name: Fail on sound-test failure
-        if: steps.sound_tests.outcome == 'failure'
-        run: exit 1
+          if-no-files-found: error
