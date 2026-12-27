@@ -63,72 +63,11 @@ jobs:
       - name: Tests (default features)
         run: cargo test
 
-      # The sound-feature test step is FLAKY on the runner (1b3a486 green,
-      # 1e5f49c red, identical command; 19 local runs green, including a
-      # simulated device-less ALSA). Retry up to 3 attempts so a known
-      # flake does not block main — but NEVER hide it: every attempt's full
-      # output is appended to sound-tests.log (uploaded as an artifact on
-      # every run), so a retry-that-succeeded still leaves the failed
-      # attempt's panic visible. The step fails only when all 3 attempts
-      # fail (a real regression, not a flake).
-      - name: Tests (sound feature, up to 3 attempts)
-        id: sound_tests
-        run: |
-          set -o pipefail
-          attempt=1
-          max=3
-          : > sound-tests.log
-          while true; do
-            echo "==== attempt $attempt/$max  $(date -u +%FT%TZ) ====" | tee -a sound-tests.log
-            if cargo test --features sound -- --test-threads=1 --nocapture 2>&1 | tee -a sound-tests.log; then
-              if [ "$attempt" -gt 1 ]; then
-                echo "::warning::sound-feature tests needed $attempt attempts (flake?) — see the sound-tests-log artifact"
-              fi
-              echo "==== passed on attempt $attempt ====" | tee -a sound-tests.log
-              exit 0
-            fi
-            # NOTE: $? here is the pipeline's status (pipefail makes it
-            # cargo's), logged for the artifact.
-            echo "==== attempt $attempt FAILED (exit ${PIPESTATUS[0]:-?}) ====" | tee -a sound-tests.log
-            attempt=$((attempt + 1))
-            if [ "$attempt" -gt "$max" ]; then
-              echo "::error::sound-feature tests failed on all $max attempts — real failure, see the sound-tests-log artifact"
-              exit 1
-            fi
-            echo "retrying in 5s..." | tee -a sound-tests.log
-            sleep 5
-          done
-
-      # Always uploaded — even when a retry succeeded — so the flake itself
-      # (the failed attempt's panic output) stays visible, not absorbed.
-      - name: Upload sound-test log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sound-tests-log
-          path: sound-tests.log
-          if-no-files-found: error
-
-      # Run logs and artifacts need admin rights, but check-run ANNOTATIONS
-      # are world-readable: surface the failure evidence (panics, FAILED
-      # lines, result summaries) as ::error annotations so the flake is
-      # diagnosable without log access.
-      - name: Surface sound-test failure evidence
-        if: always()
-        run: |
-          if [ ! -f sound-tests.log ]; then
-            echo "::warning::sound-tests.log missing"
-            exit 0
-          fi
-          # Panic lines WITH context (the message follows the panic line),
-          # plus the FAILED test names, result lines and attempt markers.
-          # ALSA config noise is expected on a device-less runner — filtered
-          # out so the signal (the panic) is not drowned.
-          { grep -n -A4 'panicked at' sound-tests.log || true; \
-            grep -n -E 'FAILED$|\.\.\. FAILED|test result|attempt [0-9]+/3|passed on attempt' sound-tests.log || true; \
-          } | grep -v 'ALSA lib' | head -80 \
-          | while IFS= read -r line; do
-              # Annotation escaping: % first, then CR/LF.
-              esc=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r/%0D/g')
-              echo "::error::$esc"
-            done
+      - name: Tests (sound feature)
+        # Single-threaded: many tests isolate themselves by setting the
+        # process-global PGNREADER_CONFIG env var, which races under
+        # parallel threads (UB per std::env's rules). The earlier
+        # retry/artifact/annotation scaffolding is gone: the one real CI
+        # failure was `player_respects_mute` expecting an audio device on
+        # a device-less runner (fixed in 1e53913), not a flake.
+        run: cargo test --features sound -- --test-threads=1
