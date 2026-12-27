@@ -120,10 +120,15 @@ jobs:
             echo "::warning::sound-tests.log missing"
             exit 0
           fi
-          grep -n -E 'panicked|FAILED|test result|attempt [0-9]+/3|error:' sound-tests.log \
-            | head -60 \
-            | while IFS= read -r line; do
-                # Annotation escaping: % first, then CR/LF.
-                esc=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r/%0D/g')
-                echo "::error::$esc"
-              done
+          # Panic lines WITH context (the message follows the panic line),
+          # plus the FAILED test names, result lines and attempt markers.
+          # ALSA config noise is expected on a device-less runner — filtered
+          # out so the signal (the panic) is not drowned.
+          { grep -n -A4 'panicked at' sound-tests.log || true; \
+            grep -n -E 'FAILED$|\.\.\. FAILED|test result|attempt [0-9]+/3|passed on attempt' sound-tests.log || true; \
+          } | grep -v 'ALSA lib' | head -80 \
+          | while IFS= read -r line; do
+              # Annotation escaping: % first, then CR/LF.
+              esc=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r/%0D/g')
+              echo "::error::$esc"
+            done
