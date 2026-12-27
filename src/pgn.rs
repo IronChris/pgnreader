@@ -11,6 +11,10 @@
 pub struct PgnMove {
     pub san: String,
     pub comment: Option<String>,
+    /// The move number the SAN token carried (`12` for `12.e4`, `13` for
+    /// `12...e4` / `13.e4`; `None` when no number was attached). Used to
+    /// discriminate root variations from mid-game alternatives.
+    pub number: Option<u32>,
     /// Variations that begin immediately after this move (each is a full
     /// alternative continuation).
     pub variations: Vec<Movetext>,
@@ -207,12 +211,14 @@ fn is_result_token(tok: &str) -> bool {
     matches!(tok, "1-0" | "0-1" | "1/2-1/2" | "*")
 }
 
-/// Normalize a raw movetext token into a SAN string, or `None` for tokens
-/// that carry no move (pure move numbers like `12.` or `12...`).
+/// Normalize a raw movetext token into (SAN, move number), or `None` for
+/// tokens that carry no move (pure move numbers like `12.` or `12...`).
 ///
 /// Handles glued move numbers (`12.e4`, `12...e4`), trailing annotation
-/// glyphs (`Nf3!?`) and attached NAGs (`Nf3$3`).
-fn clean_move_token(tok: &str) -> Option<String> {
+/// glyphs (`Nf3!?`) and attached NAGs (`Nf3$3`). The move number is
+/// reported separately (it is stripped from the SAN) because root
+/// variations are discriminated by their numbering (see `is_root_start`).
+fn clean_move_token(tok: &str) -> Option<(String, Option<u32>, bool)> {
     let mut t = tok;
     // strip attached NAGs
     if let Some(pos) = t.find('$') {
@@ -227,6 +233,9 @@ fn clean_move_token(tok: &str) -> Option<String> {
     if let Some(dot) = t.find('.') {
         let (num, rest) = t.split_at(dot);
         if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            let n: u32 = num.parse().ok()?;
+            // `12...e4` (2+ dots after the number) is a black move.
+            let black = rest.chars().filter(|c| *c == '.').count() >= 2;
             let after: String = rest.trim_start_matches('.').chars().collect();
             if after.is_empty() {
                 return None; // pure move number
@@ -236,10 +245,10 @@ fn clean_move_token(tok: &str) -> Option<String> {
             if after.is_empty() {
                 return None;
             }
-            return Some(after.to_string());
+            return Some((after.to_string(), Some(n), black));
         }
     }
-    Some(t.to_string())
+    Some((t.to_string(), None, false))
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +261,20 @@ struct MovetextOut {
     result: Option<String>,
     root_variations: Vec<Movetext>,
     preamble: Option<String>,
+    /// The first move NUMBER seen in this movetext — a standalone number
+    /// token (`1...` on its own line) or one glued to a move. The root
+    /// -variation discriminator (see `parse_movetext`): a group whose
+    /// numbering restarts at 1 replays from the initial position.
+    first_number: Option<u32>,
+    /// Whether that first number was BLACK-numbered (`1...`). Black-first
+    /// groups (`1.d4 Nf6 (1...d5 ...)`) are NOT root variations: they are
+    /// alternatives to Black's reply. PGN files them on the ORIGIN of the
+    /// replaced move (Nf6's origin — the position after `1.d4`, White to
+    /// move), which is exactly where the board's attach-to-last-move path
+    /// replays them; replaying `d5` from the ROOT instead would misfile a
+    /// legal Black alternative as a root branch (and the corpus's
+    /// `(1...d5)` groups then failed replay as illegal White moves).
+    first_number_black: bool,
 }
 
 fn attach_comment(out: &mut MovetextOut, comment: String) {
@@ -288,6 +311,7 @@ fn parse_movetext(p: &mut Parser, out: &mut MovetextOut) {
                 p.bump();
                 break;
             }
+            // (movetext parsing continues below)
             Some('[') => break, // next game's tag section
             Some('{') => {
                 let c = p.parse_braced();
@@ -301,7 +325,24 @@ fn parse_movetext(p: &mut Parser, out: &mut MovetextOut) {
                 p.bump();
                 let mut sub = MovetextOut::default();
                 parse_movetext(p, &mut sub);
-                if out.moves.is_empty() {
+                // Spec-compliant root variations: a group that opens after a
+                // run of moves can still replay FROM THE START — an earlier
+                // WHITE alternative (`1.d4 (1.e4 e5 2.Nf3 ...) d5`). The
+                // reliable marker is the move NUMBER inside the group: a
+                // root restarts numbering at 1 with a WHITE-numbered first
+                // token (`1.` or `1.x`), while a mid-game alternative
+                // continues the outer numbering (`12. h4 (12. Bd3 ...)`,
+                // `(15...Ne7 ...)`). Bare SAN can NOT discriminate — a
+                // mid-game `12.h4` alternative also starts with a
+                // white-looking move, and every real corpus game would then
+                // mis-file as root.
+                //
+                // BLACK-numbered first tokens (`1...d5`) are NOT roots: PGN
+                // files them as alternatives to Black's reply on the ORIGIN
+                // of the replaced move (the board's attach-to-last-move
+                // path replays them from exactly that position).
+                if out.moves.is_empty() || (sub.first_number == Some(1) && !sub.first_number_black)
+                {
                     out.root_variations.push(sub.moves);
                 } else if let Some(last) = out.moves.last_mut() {
                     last.variations.push(sub.moves);
@@ -321,15 +362,55 @@ fn parse_movetext(p: &mut Parser, out: &mut MovetextOut) {
                     out.result = Some(tok.to_string());
                     break;
                 }
-                if let Some(san) = clean_move_token(&tok) {
+                // A standalone move number (`1.`, `12...`) carries no move
+                // but still updates the numbering context.
+                if is_pure_number_token(&tok) {
+                    if let Some((n, black)) = token_number(&tok) {
+                        if out.first_number.is_none() {
+                            out.first_number = Some(n);
+                            out.first_number_black = black;
+                        }
+                    }
+                    continue;
+                }
+                if let Some((san, number, black)) = clean_move_token(&tok) {
+                    if let Some(n) = number {
+                        if out.first_number.is_none() {
+                            out.first_number = Some(n);
+                            out.first_number_black = black;
+                        }
+                    }
                     out.moves.push(PgnMove {
                         san,
+                        number,
                         ..Default::default()
                     });
                 }
             }
         }
     }
+}
+
+/// Whether a token is a pure move number (`1.`, `12...`) — no SAN, just
+/// numbering context.
+fn is_pure_number_token(tok: &str) -> bool {
+    let (num, rest) = match tok.split_once('.') {
+        Some(nr) => nr,
+        None => return false,
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) && rest.chars().all(|c| c == '.')
+}
+
+/// The move number a token carries, glued (`12.e4`) or standalone (`12...`),
+/// plus whether it is BLACK-numbered (2+ dots after the number: `12...`).
+fn token_number(tok: &str) -> Option<(u32, bool)> {
+    let dot = tok.find('.')?;
+    let num = &tok[..dot];
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let black = tok[dot..].chars().filter(|c| *c == '.').count() >= 2;
+    Some((num.parse().ok()?, black))
 }
 
 /// Parse a (possibly multi-game) PGN string into games.
@@ -447,6 +528,70 @@ mod tests {
         assert_eq!(sans, vec!["e4", "e5", "Nf3", "c5", "d3"]);
         assert_eq!(games[0].preamble.as_deref(), Some("preamble comment"));
         assert_eq!(games[0].movetext[0].comment.as_deref(), Some("on e4"));
+    }
+
+    /// Spec-compliant ROOT variations: a `(...)` group that opens after a
+    /// run of moves is a root variation when its move numbering restarts at
+    /// 1 with a WHITE-numbered first token — an earlier white alternative
+    /// `1.d4 (1.e4 e5 2.Nf3 ...) d5`. A BLACK-numbered first token
+    /// (`1.d4 Nf6 (1...d5 ...)`) is NOT a root: it is an alternative to
+    /// Black's reply, filed on the replaced move's origin (the attach
+    /// path). Mid-game alternatives keep the outer numbering
+    /// (`12. h4 (12. Bd3 ...)`) and still attach to the last move.
+    /// Discriminator: the group's first move NUMBER (tracked in
+    /// `MovetextOut::first_number`), which `clean_move_token` reports
+    /// separately because it strips the number from the SAN.
+    #[test]
+    fn root_variations_opening_mid_game_are_filed_at_the_root() {
+        // An earlier WHITE alternative after White's first move.
+        let games = parse("[Event \"t\"]\n\n1.d4 (1.e4 e5 2.Nf3 *) d5 *").unwrap();
+        assert_eq!(games[0].root_variations.len(), 1, "white root alternative");
+        assert_eq!(games[0].root_variations[0][0].san, "e4");
+
+        // A BLACK-numbered group (`1...c5`) after White's 1.e4 is an
+        // alternative to Black's reply, NOT a root variation: it attaches
+        // to the last move (e4), whose ORIGIN is the root — the board
+        // replays it from there (Berlin semantics).
+        let games = parse("[Event \"t\"]\n\n1.e4 (1...c5 2.Nf3 d5 *) 1...e5 *").unwrap();
+        assert_eq!(
+            games[0].root_variations.len(),
+            0,
+            "black-numbered groups are not roots"
+        );
+        assert_eq!(
+            games[0].movetext[0].variations.len(),
+            1,
+            "the black group attaches to e4 (its origin is the root)"
+        );
+        assert_eq!(games[0].movetext[0].variations[0][0].san, "c5");
+
+        // Mid-game alternatives keep attaching to the last move: the group
+        // continues the outer numbering (12.Bd3 inside 12.h4, and the
+        // black-anchored 15...Ne7 after move 15).
+        let games =
+            parse("[Event \"t\"]\n\n1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4 *) 4.Ba4 Nf6 *")
+                .unwrap();
+        // Berlin semantics: the (3...Nf6 ...) group is an alternative to
+        // 3...Nf6 and is filed on 3...Nf6's ORIGIN — the a6 move (the
+        // position before Nf6).
+        assert_eq!(games[0].root_variations.len(), 0, "no root variations");
+        let with_var = games[0]
+            .movetext
+            .iter()
+            .filter(|m| !m.variations.is_empty())
+            .count();
+        assert_eq!(with_var, 1, "the mid-game alternative attaches");
+        assert_eq!(games[0].movetext[5].san, "a6");
+        assert_eq!(games[0].movetext[5].variations[0][0].san, "Nf6");
+    }
+
+    /// The move NUMBER is captured per move (glued/prefixed forms) and is
+    /// the discriminator for root-variation filing.
+    #[test]
+    fn move_numbers_are_captured() {
+        let games = parse("[Event \"t\"]\n\n1.e4 e5 12.Bd3 *\n").unwrap();
+        let nums: Vec<Option<u32>> = games[0].movetext.iter().map(|m| m.number).collect();
+        assert_eq!(nums, vec![Some(1), None, Some(12)]);
     }
 }
 
