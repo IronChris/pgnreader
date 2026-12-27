@@ -49,10 +49,8 @@ const DOT: Color32 = Color32::from_rgba_premultiplied(20, 85, 30, 110);
 const ARROW: Color32 = Color32::from_rgba_premultiplied(46, 174, 73, 170);
 const WHITE_PIECE: Color32 = Color32::from_rgb(250, 250, 250);
 const BLACK_PIECE: Color32 = Color32::from_rgb(28, 28, 28);
-/// Soft dark shadow under the white pieces (and the drag ghost): the Merida
-/// white glyphs are thin hollow outlines — on light squares they nearly
-/// vanished without an edge (user report). The offset copy reads as depth
-/// and keeps the silhouette on every theme.
+/// Soft dark shadow under the dragged piece ghost (the on-board pieces are
+/// pre-rendered images with their own outlines — no shadow needed there).
 const SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 110);
 
 /// A board color scheme. Only the two square colors vary per theme; the
@@ -108,61 +106,53 @@ struct BoardStyle {
 const GLYPHS: [char; 6] = [
     '\u{265F}', '\u{265E}', '\u{265D}', '\u{265C}', '\u{265B}', '\u{265A}',
 ];
-/// Merida glyphs, indexed by `role - 1` (Pawn=1 .. King=6). The embedded
-/// Chess Merida Unicode font maps the WHITE pieces to U+E154..U+E159 and
-/// the BLACK pieces to U+E254..U+E259, **King first** within each block
-/// (K Q R B N P — verified against the font's cmap AND its glyph table:
-/// the first cut indexed the King-first table Pawn-first, which rotated
-/// every role by five). The two colors are DIFFERENT outline drawings
-/// (the black glyphs are filled solids; the white ones are hollow
-/// outlines), which is the visibility fix over the old single-glyph path.
-/// The fill color still distinguishes the colors; the outlines do the rest.
-const MERIDA_GLYPHS: [[char; 6]; 2] = [
-    // White: Pawn N B R Q K
+/// Rasterized **livius** piece images (kmar/chess_svg_piece_sets, CC0 /
+/// public domain — see `assets/pieces/livius/LICENSE`), 256×256 RGBA,
+/// generated from the SVGs by `assets/pieces/rasterize.py` (cairo via
+/// ctypes; egui cannot rasterize SVG). Indexed `[side][role - 1]` with
+/// side 0 = White, 1 = Black; role 1 = Pawn .. 6 = King. These are the
+/// DEFAULT pieces: solid white bodies with black outlines (and filled
+/// black bodies) — readable on every square and theme, which the font
+/// glyph approaches never managed (the Merida white glyphs are thin hollow
+/// outlines that vanished on light squares — user report with screenshot).
+const PIECE_PNGS: [[&[u8]; 6]; 2] = [
+    // White: Pawn Knight Bishop Rook Queen King
     [
-        '\u{e159}', '\u{e158}', '\u{e157}', '\u{e156}', '\u{e155}', '\u{e154}',
+        include_bytes!("../assets/pieces/pieces_wp.png"),
+        include_bytes!("../assets/pieces/pieces_wn.png"),
+        include_bytes!("../assets/pieces/pieces_wb.png"),
+        include_bytes!("../assets/pieces/pieces_wr.png"),
+        include_bytes!("../assets/pieces/pieces_wq.png"),
+        include_bytes!("../assets/pieces/pieces_wk.png"),
     ],
-    // Black: Pawn N B R Q K
+    // Black: Pawn Knight Bishop Rook Queen King
     [
-        '\u{e259}', '\u{e258}', '\u{e257}', '\u{e256}', '\u{e255}', '\u{e254}',
+        include_bytes!("../assets/pieces/pieces_bp.png"),
+        include_bytes!("../assets/pieces/pieces_bn.png"),
+        include_bytes!("../assets/pieces/pieces_bb.png"),
+        include_bytes!("../assets/pieces/pieces_br.png"),
+        include_bytes!("../assets/pieces/pieces_bq.png"),
+        include_bytes!("../assets/pieces/pieces_bk.png"),
     ],
 ];
-/// Letter fallback when the Merida font somehow fails to load.
-const LETTERS: [char; 6] = ['P', 'N', 'B', 'R', 'Q', 'K'];
-/// Name of the egui font family installed for piece rendering.
-const PIECE_FONT: &str = "chess_pieces";
-/// Name of the egui font family for the **Unicode** piece style: a SYSTEM
-/// font with standard chess-codepoint coverage (U+2654..265F). The embedded
-/// Merida font does NOT cover those codepoints, so the Unicode style needs
-/// its own family (see [`install_piece_fonts`]).
-const SYSTEM_PIECE_FONT: &str = "chess_pieces_system";
 
-/// The embedded piece font: **Chess Merida Unicode** (Armando Hernandez
-/// Marroquin; Unicode-mapped build by xeyownt, public domain / Unlicense —
-/// see `assets/pieces/LICENSE-xeyownt-chess-merida-unicode.txt`).
-/// Embedding it makes piece rendering identical on every machine — the old
-/// path depended on whichever system font had chess coverage, which varied
-/// in shape and quality (and fell back to plain letters without one).
-const MERIDA_FONT_BYTES: &[u8] = include_bytes!("../assets/pieces/chess_merida_unicode.ttf");
-
-/// Which glyph set the board draws pieces with (persisted `piece_style`).
+/// Which piece rendering the board uses (persisted `piece_style`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PieceStyle {
-    /// Embedded Chess Merida Unicode font (default): distinct filled black
-    /// and outlined white pieces — high visibility on every theme.
+    /// Rasterized livius images (default): solid, high-visibility pieces.
     #[default]
-    Merida,
+    Images,
     /// Standard chess codepoints (U+265F..265A) from a system font, single
     /// glyph per role colored per side (the historical rendering).
     Unicode,
 }
 
 impl PieceStyle {
-    const ALL: [PieceStyle; 2] = [PieceStyle::Merida, PieceStyle::Unicode];
+    const ALL: [PieceStyle; 2] = [PieceStyle::Images, PieceStyle::Unicode];
 
     fn name(self) -> &'static str {
         match self {
-            PieceStyle::Merida => "Merida",
+            PieceStyle::Images => "Pieces",
             PieceStyle::Unicode => "Unicode",
         }
     }
@@ -170,7 +160,7 @@ impl PieceStyle {
     fn parse(s: &str) -> Self {
         match s.trim() {
             "Unicode" => PieceStyle::Unicode,
-            _ => PieceStyle::Merida,
+            _ => PieceStyle::Images,
         }
     }
 }
@@ -252,21 +242,10 @@ const TREE_SIDELINE: Color32 = Color32::from_rgb(150, 120, 70);
 const TREE_EDGE: Color32 = Color32::from_gray(130);
 const TREE_CURRENT: Color32 = Color32::from_rgb(205, 159, 51);
 
-/// Install the embedded Chess Merida font as a dedicated egui font family.
-/// The bytes are compiled in, so this always succeeds (returns true). Also
-/// probes for a SYSTEM font with standard chess-codepoint coverage for the
-/// [`PieceStyle::Unicode`] option and returns whether one was found.
-fn install_piece_fonts(ctx: &egui::Context) -> bool {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        PIECE_FONT.to_owned(),
-        egui::FontData::from_owned(MERIDA_FONT_BYTES.to_vec()),
-    );
-    fonts.families.insert(
-        egui::FontFamily::Name(PIECE_FONT.into()),
-        vec![PIECE_FONT.to_owned()],
-    );
-    let mut has_system = false;
+/// Probe for a SYSTEM font with standard chess-codepoint coverage
+/// (U+2654..265F) and install it as a dedicated egui font family for the
+/// [`PieceStyle::Unicode`] option. Returns whether one was found.
+fn install_system_chess_font(ctx: &egui::Context) -> bool {
     const CANDIDATES: &[&str] = &[
         "/System/Library/Fonts/Apple Symbols.ttf", // macOS
         "/System/Library/Fonts/Menlo.ttc",
@@ -276,6 +255,7 @@ fn install_piece_fonts(ctx: &egui::Context) -> bool {
     ];
     for path in CANDIDATES {
         if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 SYSTEM_PIECE_FONT.to_owned(),
                 egui::FontData::from_owned(bytes),
@@ -284,12 +264,52 @@ fn install_piece_fonts(ctx: &egui::Context) -> bool {
                 egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
                 vec![SYSTEM_PIECE_FONT.to_owned()],
             );
-            has_system = true;
-            break;
+            ctx.set_fonts(fonts);
+            return true;
         }
     }
-    ctx.set_fonts(fonts);
-    has_system
+    false
+}
+
+/// Name of the egui font family for the **Unicode** piece style: a SYSTEM
+/// font with standard chess-codepoint coverage (U+2654..265F).
+const SYSTEM_PIECE_FONT: &str = "chess_pieces_system";
+
+/// Decode one embedded piece PNG into an egui `ColorImage` (RGBA).
+fn decode_piece_png(bytes: &[u8]) -> Option<egui::ColorImage> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let pixels = rgba
+        .pixels()
+        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    Some(egui::ColorImage {
+        size: [rgba.width() as usize, rgba.height() as usize],
+        pixels,
+    })
+}
+
+/// Load the 12 rasterized piece images into the egui image atlas (once per
+/// context — cheap and immutable). Returns false if any decode fails, which
+/// would mean a corrupt embedded asset.
+fn load_piece_images(ctx: &egui::Context) -> bool {
+    let mut ok = true;
+    for (side, pieces) in PIECE_PNGS.iter().enumerate() {
+        for (role, bytes) in pieces.iter().enumerate() {
+            let name = format!("piece_{side}{}", role + 1);
+            match decode_piece_png(bytes) {
+                Some(img) => {
+                    // The handle is dropped on purpose: the texture stays
+                    // alive in the context's manager, keyed by `name`, and
+                    // the paint sites re-fetch it via `try_load_texture`
+                    // (loader cache hit).
+                    let _ = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
+                }
+                None => ok = false,
+            }
+        }
+    }
+    ok
 }
 
 /// App-wide base font size. egui's default body text is 12.5px, which is a
@@ -510,7 +530,8 @@ impl App {
         config_path: Option<std::path::PathBuf>,
     ) -> Self {
         let saved = load_prefs(&config_path);
-        let has_system_font = install_piece_fonts(ctx);
+        let has_piece_images = load_piece_images(ctx);
+        let has_system_font = install_system_chess_font(ctx);
         bump_base_font(ctx);
         let mut app = App {
             games: Vec::new(),
@@ -563,9 +584,11 @@ impl App {
             promo_rects: Vec::new(),
             board_rect: None,
             // The Unicode style needs a system font with standard chess
-            // codepoints; without one, keep the embedded Merida set.
+            // codepoints; without one, keep the rasterized images.
             piece_style: if saved.piece_style == PieceStyle::Unicode && !has_system_font {
-                PieceStyle::Merida
+                PieceStyle::Images
+            } else if !has_piece_images {
+                PieceStyle::Unicode
             } else {
                 saved.piece_style
             },
@@ -1102,10 +1125,10 @@ impl App {
                                 }
                             }
                         });
-                    // Piece glyph set (right-to-left layout: appears left of
-                    // the theme combo). Merida = embedded, distinct filled
-                    // black / outlined white pieces; Unicode = the old
-                    // single-glyph colored rendering from a system font.
+                    // Piece rendering (right-to-left layout: appears left of
+                    // the theme combo). Pieces = rasterized livius images
+                    // (solid, high visibility); Unicode = the old single-glyph
+                    // colored rendering from a system font.
                     egui::ComboBox::from_id_salt("piece_style")
                         .selected_text(self.piece_style.name())
                         .width(80.0)
@@ -1114,10 +1137,12 @@ impl App {
                                 if ui
                                     .selectable_label(self.piece_style == style, style.name())
                                     .on_hover_text(match style {
-                                        PieceStyle::Merida =>
-                                            "Embedded Chess Merida pieces (filled black / outlined white)",
-                                        PieceStyle::Unicode =>
-                                            "Standard Unicode chess glyphs from a system font",
+                                        PieceStyle::Images => {
+                                            "Solid livius piece images (high visibility)"
+                                        }
+                                        PieceStyle::Unicode => {
+                                            "Standard Unicode chess glyphs from a system font"
+                                        }
                                     })
                                     .clicked()
                                 {
@@ -2307,16 +2332,39 @@ impl App {
                             } else {
                                 Color::Black
                             };
-                            let piece = shakmaty::Piece { color: side, role };
-                            let (glyph, font_id) =
-                                piece_label(piece, 28.0 / 0.78, self.piece_style);
-                            let color = piece_color(side);
-                            let btn =
-                                egui::Button::new(RichText::new(glyph).font(font_id).color(color))
-                                    .min_size(egui::vec2(44.0, 44.0));
-                            let r = ui.add(btn);
-                            rects.push(r.rect);
-                            if r.clicked() {
+                            let response = match self.piece_style {
+                                PieceStyle::Images => {
+                                    // `ImageButton` loads the texture on first
+                                    // use (cached by the loaders) and paints
+                                    // it at the requested size.
+                                    let uri = format!(
+                                        "piece_{}{}",
+                                        usize::from(side == Color::Black),
+                                        usize::from(role)
+                                    );
+                                    ui.add(egui::ImageButton::new(
+                                        egui::Image::new(egui::ImageSource::Uri(
+                                            std::borrow::Cow::Owned(uri),
+                                        ))
+                                        .max_size(egui::vec2(36.0, 36.0)),
+                                    ))
+                                }
+                                PieceStyle::Unicode => {
+                                    let piece = shakmaty::Piece { color: side, role };
+                                    let (glyph, font_id) =
+                                        piece_label(piece, 28.0 / 0.78, self.piece_style);
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new(glyph)
+                                                .font(font_id)
+                                                .color(piece_color(side)),
+                                        )
+                                        .min_size(egui::vec2(44.0, 44.0)),
+                                    )
+                                }
+                            };
+                            rects.push(response.rect);
+                            if response.clicked() {
                                 chosen = Some(role);
                             }
                         }
@@ -2558,26 +2606,50 @@ fn handle_board_painting(
                 }
             }
             if let Some(piece) = board.position().board().piece_at(sq) {
-                let (glyph, font_id) = piece_label(piece, cell, piece_style);
-                // White pieces get a dark drop shadow: the Merida white
-                // glyphs are hollow outlines, and without an edge they
-                // washed into the light squares (user report).
-                if piece.color == Color::White && piece_style == PieceStyle::Merida {
-                    painter.text(
-                        square_at(file, rank).center() + egui::vec2(cell * 0.03, cell * 0.03),
-                        egui::Align2::CENTER_CENTER,
-                        glyph.clone(),
-                        font_id.clone(),
-                        SHADOW,
-                    );
+                let center = square_at(file, rank).center();
+                match piece_style {
+                    PieceStyle::Images => {
+                        // Rasterized livius image, slightly smaller than the
+                        // square so the outlines never touch the edges. The
+                        // texture was loaded into the atlas at startup
+                        // (`load_piece_images`); `try_load_texture` hits the
+                        // loader cache, so this is cheap per frame.
+                        let side = match piece.color {
+                            Color::White => 0,
+                            Color::Black => 1,
+                        };
+                        let uri = format!("piece_{}{}", side, usize::from(piece.role));
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                            ui.ctx().try_load_texture(
+                                &uri,
+                                egui::TextureOptions::LINEAR,
+                                egui::load::SizeHint::Size(
+                                    (cell * 0.92) as u32,
+                                    (cell * 0.92) as u32,
+                                ),
+                            )
+                        {
+                            let size = cell * 0.92;
+                            let rect = egui::Rect::from_center_size(center, egui::vec2(size, size));
+                            let mut r = rect;
+                            r.min.x = r.min.x.round();
+                            r.min.y = r.min.y.round();
+                            r.max.x = r.max.x.round();
+                            r.max.y = r.max.y.round();
+                            painter.image(texture.id, r, rect, Color32::WHITE);
+                        }
+                    }
+                    PieceStyle::Unicode => {
+                        let (glyph, font_id) = piece_label(piece, cell, piece_style);
+                        painter.text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            font_id,
+                            piece_color(piece.color),
+                        );
+                    }
                 }
-                painter.text(
-                    square_at(file, rank).center(),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    font_id,
-                    piece_color(piece.color),
-                );
             }
         }
     }
@@ -2617,32 +2689,54 @@ fn handle_board_painting(
                 painter.rect_filled(r, 0.0, Color32::from_rgba_premultiplied(255, 255, 255, 46));
             }
             if let Some(piece) = board.position().board().piece_at(d.from) {
-                // The dragged ghost is drawn slightly larger than on-board;
-                // the shadow offset doubles as its drop shadow.
-                let (glyph, font_id) = piece_label(piece, cell, piece_style);
-                let font_id = egui::FontId {
-                    family: font_id.family,
-                    size: font_id.size * 1.08,
-                };
-                let shadow = if piece.color == Color::White && piece_style == PieceStyle::Merida {
-                    SHADOW
-                } else {
-                    Color32::from_black_alpha(90)
-                };
-                painter.text(
-                    d.pointer + egui::vec2(cell * 0.045, cell * 0.045),
-                    egui::Align2::CENTER_CENTER,
-                    glyph.clone(),
-                    font_id.clone(),
-                    shadow,
-                );
-                painter.text(
-                    d.pointer,
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    font_id,
-                    piece_color(piece.color),
-                );
+                // The dragged ghost is drawn slightly larger than on-board.
+                let size = cell * 0.98;
+                match piece_style {
+                    PieceStyle::Images => {
+                        let side = match piece.color {
+                            Color::White => 0,
+                            Color::Black => 1,
+                        };
+                        let uri = format!("piece_{}{}", side, usize::from(piece.role));
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                            ui.ctx().try_load_texture(
+                                &uri,
+                                egui::TextureOptions::LINEAR,
+                                egui::load::SizeHint::Size(size as u32, size as u32),
+                            )
+                        {
+                            let rect =
+                                egui::Rect::from_center_size(d.pointer, egui::vec2(size, size));
+                            // Soft shadow copy first (the images have their
+                            // own outlines, but a lifted piece reads better
+                            // with depth).
+                            let shadow = rect.translate(egui::vec2(cell * 0.05, cell * 0.05));
+                            painter.image(texture.id, shadow, rect, Color32::from_black_alpha(70));
+                            painter.image(texture.id, rect, rect, Color32::WHITE);
+                        }
+                    }
+                    PieceStyle::Unicode => {
+                        let (glyph, font_id) = piece_label(piece, cell, piece_style);
+                        let font_id = egui::FontId {
+                            family: font_id.family,
+                            size: font_id.size * 1.08,
+                        };
+                        painter.text(
+                            d.pointer + egui::vec2(cell * 0.045, cell * 0.045),
+                            egui::Align2::CENTER_CENTER,
+                            glyph.clone(),
+                            font_id.clone(),
+                            SHADOW,
+                        );
+                        painter.text(
+                            d.pointer,
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            font_id,
+                            piece_color(piece.color),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2889,25 +2983,15 @@ fn piece_color(color: Color) -> Color32 {
 
 /// The glyph + font for a piece at the given cell size, per the active
 /// [`PieceStyle`]. `cell` is the board's square size in px.
-fn piece_label(piece: shakmaty::Piece, cell: f32, style: PieceStyle) -> (String, egui::FontId) {
+fn piece_label(piece: shakmaty::Piece, cell: f32, _style: PieceStyle) -> (String, egui::FontId) {
     let idx = usize::from(piece.role) - 1;
-    let font = |size: f32| egui::FontId::new(size, egui::FontFamily::Name(PIECE_FONT.into()));
-    match style {
-        PieceStyle::Merida => {
-            let side = match piece.color {
-                Color::White => 0,
-                Color::Black => 1,
-            };
-            (MERIDA_GLYPHS[side][idx].to_string(), font(cell * 0.78))
-        }
-        PieceStyle::Unicode => (
-            GLYPHS[idx].to_string(),
-            egui::FontId::new(
-                cell * 0.74,
-                egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
-            ),
+    (
+        GLYPHS[idx].to_string(),
+        egui::FontId::new(
+            cell * 0.74,
+            egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
         ),
-    }
+    )
 }
 
 /// Truncate a string to at most `n` characters (with an ellipsis).
@@ -4168,95 +4252,30 @@ mod tests {
         assert_eq!(app.board_style().light, BOARD_THEMES[0].light);
     }
 
-    /// Piece visibility: the embedded Merida font loads, the glyph sets are
-    /// distinct per side (the visibility fix), the style persists, and both
-    /// styles render without panicking.
+    /// Piece visibility: the 12 rasterized piece images decode and load
+    /// into the atlas, the default style is Images, the style persists, and
+    /// both styles render without panicking.
     #[test]
-    fn piece_style_merida_default_and_persists() {
+    fn piece_style_images_default_and_persists() {
         let ctx = egui::Context::default();
-        let (mut app, cfg) = test_app(&ctx, "piece_style_merida_default_and_persists");
-        // Default: the embedded Merida set (always available — the font is
-        // compiled in, so there is no letters fallback anymore).
-        assert_eq!(app.piece_style, PieceStyle::Merida);
-        assert_eq!(Prefs::default().piece_style, PieceStyle::Merida);
+        let (mut app, cfg) = test_app(&ctx, "piece_style_images_default_and_persists");
+        // Default: the rasterized livius images (compiled in, always there).
+        assert_eq!(app.piece_style, PieceStyle::Images);
+        assert_eq!(Prefs::default().piece_style, PieceStyle::Images);
 
-        // The two colors use DIFFERENT glyph drawings (white = hollow
-        // outline, black = filled) — the whole point of the visibility fix.
-        let white_king = piece_label(
-            shakmaty::Piece {
-                color: Color::White,
-                role: Role::King,
-            },
-            60.0,
-            PieceStyle::Merida,
-        );
-        let black_king = piece_label(
-            shakmaty::Piece {
-                color: Color::Black,
-                role: Role::King,
-            },
-            60.0,
-            PieceStyle::Merida,
-        );
-        assert_ne!(white_king.0, black_king.0, "colors need distinct outlines");
-        // Every role maps to a distinct glyph per side, in the Merida PUA.
-        for side in [Color::White, Color::Black] {
-            let mut seen = std::collections::HashSet::new();
-            for role in [
-                Role::Pawn,
-                Role::Knight,
-                Role::Bishop,
-                Role::Rook,
-                Role::Queen,
-                Role::King,
-            ] {
-                let (g, _) = piece_label(
-                    shakmaty::Piece { color: side, role },
-                    60.0,
-                    PieceStyle::Merida,
-                );
-                let c = g.chars().next().unwrap();
-                assert!(('\u{e100}'..='\u{e4ff}').contains(&c), "PUA codepoint");
-                assert!(seen.insert(c), "glyphs distinct within a side");
+        // All 12 embedded PNGs decode to 256×256 RGBA (side 0 = white,
+        // 1 = black; role 1..6 = Pawn..King).
+        for (side, pieces) in PIECE_PNGS.iter().enumerate() {
+            for (role, bytes) in pieces.iter().enumerate() {
+                let img = decode_piece_png(bytes)
+                    .unwrap_or_else(|| panic!("piece_{side}{role} did not decode"));
+                assert_eq!(img.size[0], 256, "piece_{side}{role} width");
+                assert_eq!(img.size[1], 256, "piece_{side}{role} height");
             }
         }
 
-        // ROLE ORDER: the font's PUA blocks are King-first (U+E154 = white
-        // king .. U+E159 = white pawn; the black block is +0x200). The first
-        // cut indexed them Pawn-first and rotated every role — pin the exact
-        // mapping so it can never rotate again.
-        let expect = [
-            (Role::Pawn, '\u{e159}', '\u{e259}'),
-            (Role::Knight, '\u{e158}', '\u{e258}'),
-            (Role::Bishop, '\u{e157}', '\u{e257}'),
-            (Role::Rook, '\u{e156}', '\u{e256}'),
-            (Role::Queen, '\u{e155}', '\u{e255}'),
-            (Role::King, '\u{e154}', '\u{e254}'),
-        ];
-        for (role, w, b) in expect {
-            let (gw, _) = piece_label(
-                shakmaty::Piece {
-                    color: Color::White,
-                    role,
-                },
-                60.0,
-                PieceStyle::Merida,
-            );
-            let (gb, _) = piece_label(
-                shakmaty::Piece {
-                    color: Color::Black,
-                    role,
-                },
-                60.0,
-                PieceStyle::Merida,
-            );
-            assert_eq!(gw.chars().next().unwrap(), w, "{role:?} white");
-            assert_eq!(gb.chars().next().unwrap(), b, "{role:?} black");
-        }
-
         // The Unicode style draws the standard FILLED codepoints (the
-        // historical single-glyph-per-role set) from the SYSTEM font family
-        // — the Merida font does not cover them.
+        // historical single-glyph-per-role set) from the SYSTEM font family.
         let king_u = piece_label(
             shakmaty::Piece {
                 color: Color::White,
@@ -4279,13 +4298,13 @@ mod tests {
         assert!(app.board_rect.is_some());
 
         // The choice persists through the prefs roundtrip; an unknown value
-        // falls back to the Merida default.
+        // falls back to the Images default.
         let mut saved = app.current_prefs();
         saved.piece_style = PieceStyle::Unicode;
         save_prefs_to(&Some(cfg.clone()), &saved);
         assert_eq!(load_prefs_from(&Some(cfg.clone())), saved);
         std::fs::write(&cfg, "piece_style=bogus\n").unwrap();
-        assert_eq!(load_prefs_from(&Some(cfg)).piece_style, PieceStyle::Merida);
+        assert_eq!(load_prefs_from(&Some(cfg)).piece_style, PieceStyle::Images);
     }
 
     /// Drag & drop: dragging a piece to a legal square plays the move

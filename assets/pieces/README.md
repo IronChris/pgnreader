@@ -1,20 +1,40 @@
 # Piece assets
 
-## chess_merida_unicode.ttf
+## pieces_*.png (the embedded default pieces)
 
-**Chess Merida Unicode** — a TrueType chess-piece font originally designed
-by Armando Hernandez Marroquin (1998), in the Unicode-mapped build by
-xeyownt (https://github.com/xeyownt/chess_merida_unicode). Released into
-the **public domain** (Unlicense — see
-`LICENSE-xeyownt-chess-merida-unicode.txt`).
+Twelve 256×256 RGBA PNGs (`pieces_wk.png` … `pieces_bp.png`, white and
+black King/Queen/Rook/Bishop/Knight/Pawn), embedded into the binary via
+`include_bytes!` in `src/app.rs` (`PIECE_PNGS`) and drawn with egui.
 
-Used by pgnreader as the embedded default piece set (`PieceStyle::Merida`
-in `src/app.rs`): the font maps white King..Pawn to U+E154..U+E159 and the
-BLACK pieces to U+E254..U+E259 — distinct outline drawings per color, which
-is what makes the pieces readable on every board theme (the historical
-single-glyph rendering colored a white outline near-white).
+**Design:** the *livius* set from [kmar/chess_svg_piece_sets]
+(https://github.com/kmar/chess_svg_piece_sets), Martin Sedlák — **CC0 /
+public domain** (see `livius/LICENSE`). Solid white bodies with black
+outlines and filled black bodies: readable on every square and board
+theme. (Earlier attempts with chess *fonts* — system Unicode glyphs, then
+an embedded Merida font — all rendered white pieces as thin hollow
+outlines that washed into light squares; images with real fills were the
+fix.)
 
-The file is embedded into the binary via `include_bytes!`, so piece
-rendering is identical on every machine — no system-font dependency, and no
-letters fallback anymore. The `PieceStyle::Unicode` option keeps the old
-standard-codepoint (U+2654..265F) rendering from a system font.
+**Regenerating:** `livius/*.svg` are the sources. egui cannot rasterize
+SVG, so `rasterize.py` converts them to PNG with cairo (loaded via
+ctypes — no pycairo needed):
+
+```sh
+python3 assets/pieces/rasterize.py
+```
+
+Gotchas found the hard way (all fixed in the script):
+- `cairo_create` needs `argtypes = [c_void_p]` or ctypes passes the
+  surface pointer as an int and cairo segfaults.
+- This cairo build's `cairo_format_t` is NOT the cairo.h numbering —
+  `ARGB32 = 0` (2 is A8, an alpha-only surface; the first cut produced
+  grayscale PNGs with no transparency).
+- `stroke-width` values can carry a `px` suffix.
+- The `d="…"` regex must not match inside `id="path2996-4"`.
+
+[kmar/chess_svg_piece_sets]: https://github.com/kmar/chess_svg_piece_sets
+
+## livius/
+
+The original CC0 SVG sources (plus their LICENSE), kept for attribution
+and regeneration.
