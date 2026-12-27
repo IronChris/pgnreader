@@ -319,16 +319,16 @@ impl BoardState {
     }
 
     /// Play a user move from the selected square to `to`. Promotions
-    /// auto-queen; use [`promotion_choices`] + [`play_role`] to let the user
-    /// pick the piece (the UI does). Replays an existing child node when the
-    /// same move was already played from this position (no duplicate
-    /// branches).
+    /// auto-queen; use [`Self::promotion_choices`] + [`Self::play_role`] to
+    /// let the user pick the piece (the UI does). Replays an existing child
+    /// node when the same move was already played from this position (no
+    /// duplicate branches).
     pub fn play(&mut self, to: Square) -> Result<(), String> {
         self.play_inner(to, None)
     }
 
     /// Play a user move choosing the promotion piece explicitly (the move
-    /// must be one of [`promotion_choices`]); errors for non-promotion
+    /// must be one of [`Self::promotion_choices`]); errors for non-promotion
     /// moves or an illegal role. Dedup works per role (the UCI carries the
     /// promotion suffix), so e8=N and e8=Q are distinct branches.
     pub fn play_role(&mut self, to: Square, role: Role) -> Result<(), String> {
@@ -336,7 +336,7 @@ impl BoardState {
     }
 
     /// Play a promotion with an explicit origin square. The picker UI clears
-    /// the board selection while its window is open, so [`play_role`]'s
+    /// the board selection while its window is open, so [`Self::play_role`]'s
     /// selected-square origin is not available here.
     pub fn play_promotion(&mut self, from: Square, to: Square, role: Role) -> Result<(), String> {
         self.selected = Some(from);
@@ -446,9 +446,10 @@ impl BoardState {
         Ok(())
     }
 
-    /// The cue of the most recent successful [`play_inner`] (a user move from
-    /// the board). The UI plays it through the sound sink after the borrow
-    /// ends. Reset by [`reset_cue`] so a cue is never replayed.
+    /// The cue of the most recent successful [`Self::play_inner`] (a user
+    /// move from the board). The UI plays it through the sound sink after
+    /// the borrow ends. Reset by [`Self::reset_cue`] so a cue is never
+    /// replayed.
     pub fn take_last_cue(&mut self) -> Option<crate::sound::SoundCue> {
         self.last_cue.take()
     }
