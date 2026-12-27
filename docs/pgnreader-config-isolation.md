@@ -1,8 +1,8 @@
 # Test isolation: replace the process-global PGNREADER_CONFIG env var
 
-*(Tracking-issue draft for `IronChris/pgnreader` — filed as a repo doc so
-the diagnosis survives; no fix started, diagnosis only. See "Context"
-below for the commit trail.)*
+**STATUS: LANDED.** The fix is implemented (see "Fix as implemented"
+below); this doc keeps the original diagnosis for context. The tracking
+issue can be closed once filed.
 
 ## Problem
 
@@ -36,24 +36,25 @@ reads the environment.
   leg (ci.yml). That serializes ~63 tests for a problem that should not
   exist; the default-config leg still runs in parallel and is still UB.
 
-## Proposed fix (not started)
+## Fix as implemented
 
 Inject the config path instead of reading it from the environment:
 
-1. Add a `config_path: Option<PathBuf>` field to `App` (or a small
-   `ConfigSource` newtype), defaulting to the platform path / env override
-   in production.
-2. Tests construct `App` with an explicit temp path — the existing
-   `load_prefs_from(&Option<PathBuf>)` / `save_prefs_to(&Option<PathBuf>, ..)`
-   path-explicit variants already exist for exactly this reason; extend the
-   same pattern to `App::new_with_ctx`.
-3. Keep the `PGNREADER_CONFIG` env override for production/automation use
-   (read once at startup, before any threads), but stop using it in tests.
-4. Drop `--test-threads=1` from ci.yml once the suite is genuinely
-   parallel-safe.
+1. **`App` gained a `config_path: Option<PathBuf>` field**, resolved once
+   in `App::new_with_ctx` (single-threaded startup; the `PGNREADER_CONFIG`
+   env override is retained for production/automation). Prefs persistence
+   is path-explicit end-to-end (`save_prefs_to(&self.config_path, ..)`).
+2. **`App::new_with_ctx_isolated(ctx, args, config_path)`** — a constructor
+   that loads prefs from an INJECTED path. The test helper `test_app(ctx,
+   name)` builds a per-test temp config file and injects it, so no test
+   reads or writes the environment or the user's real config. All 28
+   `set_var` sites are gone; `grep -rn 'set_var' src/` is empty.
+3. **`--test-threads=1` dropped from ci.yml** — the sound leg runs in
+   parallel again; the suite passed 5x (default) and 3x (sound) with the
+   default parallel runner.
 
-Estimated scope: mechanical — ~20 test call sites plus the `App`
-constructor; no behavior change for users.
+No user-facing behavior change: the env override still wins over the
+platform path; production reads and writes the same file as before.
 
 ## Acceptance
 

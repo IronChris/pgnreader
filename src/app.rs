@@ -338,6 +338,10 @@ pub struct App {
     games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
     game_filter: String,
+    /// Resolved config file path (env override or platform default, resolved
+    /// once at startup). Tests inject their own temp path — nothing reads
+    /// the environment after construction.
+    config_path: Option<std::path::PathBuf>,
     /// Last persisted preferences, used to detect changes worth writing back
     /// to the config file.
     last_saved_prefs: Prefs,
@@ -411,7 +415,22 @@ impl App {
 
     /// Constructor usable without eframe (tests drive a bare `egui::Context`).
     pub fn new_with_ctx(ctx: &egui::Context, args: Vec<String>) -> Self {
-        let saved = load_prefs();
+        // Resolve the config path ONCE, at startup (single-threaded here,
+        // so the env read is safe); everything downstream uses the stored
+        // path. Tests inject their own via `new_with_ctx_isolated`.
+        Self::new_with_ctx_isolated(ctx, args, config_path())
+    }
+
+    /// Constructor with an INJECTED config path (tests): loads prefs from
+    /// the given path instead of the env/platform resolution, so no test
+    /// ever reads or writes the process-global environment or the user's
+    /// real config (see `docs/pgnreader-config-isolation.md`).
+    pub fn new_with_ctx_isolated(
+        ctx: &egui::Context,
+        args: Vec<String>,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        let saved = load_prefs(&config_path);
         let uses_chess_font = install_piece_font(ctx);
         bump_base_font(ctx);
         let mut app = App {
@@ -455,6 +474,7 @@ impl App {
             tree_viewport: None,
             game_filter: String::new(),
             games_panel_width: saved.games_panel_width,
+            config_path,
             last_saved_prefs: saved.clone(),
             games_scroll_request: false,
             board: None,
@@ -811,7 +831,7 @@ impl App {
         // Persist preferences whenever any of them change.
         let prefs = self.current_prefs();
         if self.last_saved_prefs != prefs {
-            save_prefs(&prefs);
+            save_prefs_to(&self.config_path, &prefs);
             self.last_saved_prefs = prefs;
         }
         self.side_panel(ctx);
@@ -2580,11 +2600,21 @@ fn draw_eval_bar(painter: &egui::Painter, rect: egui::Rect, info: Option<&Engine
 // Preferences persistence (plain key=value file, no dependencies)
 // ---------------------------------------------------------------------------
 
+/// The config file path: the `PGNREADER_CONFIG` env override (read once,
+/// at startup — automation surface) or the platform default. Resolved
+/// ONCE in `App::new_with_ctx` and stored on the `App`; nothing reads the
+/// environment afterwards (tests inject their own path — see
+/// `docs/pgnreader-config-isolation.md`).
 fn config_path() -> Option<std::path::PathBuf> {
-    // Test/automation override: keeps tests from touching the real config.
+    // Test/automation override: keeps automation from touching the real config.
     if let Ok(p) = std::env::var("PGNREADER_CONFIG") {
         return Some(std::path::PathBuf::from(p));
     }
+    default_config_path()
+}
+
+/// The platform config path, without any env override.
+fn default_config_path() -> Option<std::path::PathBuf> {
     let base = if cfg!(target_os = "macos") {
         std::env::var("HOME")
             .ok()
@@ -2665,12 +2695,12 @@ impl Default for Prefs {
 
 /// Load persisted preferences from the config file. Missing keys fall back
 /// to the [`Prefs::default`] values.
-fn load_prefs() -> Prefs {
-    load_prefs_from(&config_path())
+fn load_prefs(path: &Option<std::path::PathBuf>) -> Prefs {
+    load_prefs_from(path)
 }
 
-/// Path-explicit variant (tests use this to avoid racing over the
-/// process-global `PGNREADER_CONFIG` env var).
+/// Path-explicit loader (the `App` stores its resolved config path; tests
+/// inject their own temp path).
 fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
     let mut prefs = Prefs::default();
     if let Some(path) = path {
@@ -2711,11 +2741,7 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
     prefs
 }
 
-fn save_prefs(prefs: &Prefs) {
-    save_prefs_to(&config_path(), prefs)
-}
-
-/// Path-explicit variant (see [`load_prefs_from`]).
+/// Path-explicit saver (see [`load_prefs_from`]).
 fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
@@ -2968,6 +2994,28 @@ mod tests {
 
     const OPERA: &str = include_str!("../examples/opera_game.pgn");
 
+    /// Build an `App` for a test with an ISOLATED config file: a per-test
+    /// temp path injected directly into `App::config_path`, so no test ever
+    /// touches the process-global `PGNREADER_CONFIG` env var (UB under
+    /// parallel threads — see `docs/pgnreader-config-isolation.md`). The
+    /// file is removed first so the test starts from a clean slate; the
+    /// returned `PathBuf` is the test's config file, for round-trip
+    /// assertions.
+    fn test_app(ctx: &egui::Context, name: &str) -> (App, std::path::PathBuf) {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-{name}-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        // Construct with the path INJECTED, not set-then-overwrite: `App::new_with_ctx`
+        // loads prefs from the resolved path, and a stale config file from an
+        // earlier run (or the user's real one) must never leak into a test.
+        // The env override is honored if the user happens to have one set —
+        // but the injected path below wins for everything AFTER construction,
+        // and the prefs load here uses the same isolated file.
+        let mut app = App::new_with_ctx_isolated(ctx, vec![], Some(cfg.clone()));
+        app.last_saved_prefs = Prefs::default();
+        (app, cfg)
+    }
+
     /// Drive `frames` headless egui frames at the given window size.
     fn run_frames(ctx: &egui::Context, app: &mut App, w: f32, h: f32, frames: usize) {
         for _ in 0..frames {
@@ -3032,13 +3080,9 @@ mod tests {
     #[test]
     fn games_panel_width_is_pulled_back_when_window_shrinks() {
         // Isolate from the user's real config file.
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-test-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) =
+            test_app(&ctx, "games_panel_width_is_pulled_back_when_window_shrinks");
         app.load_text(OPERA);
         assert!(app.show_game_list, "panel should be visible by default");
 
@@ -3102,13 +3146,8 @@ mod tests {
     /// `side_panel_collapsed_by_default` below.
     #[test]
     fn side_panel_layout_at_base_font() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-layout-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "side_panel_layout_at_base_font");
         app.load_text(&worst_case_pgn());
         // The guards exercise the WORST case: full move list + comment box —
         // i.e. the game-end position (games now load at the start).
@@ -3150,13 +3189,8 @@ mod tests {
     /// collapse — and this test fails.
     #[test]
     fn side_panel_collapsed_by_default() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-collapsed-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "side_panel_collapsed_by_default");
         app.load_text(&worst_case_pgn());
         // The guards exercise the WORST case: full move list + comment box —
         // i.e. the game-end position (games now load at the start).
@@ -3187,13 +3221,8 @@ mod tests {
     /// the central board keeps a usable size with the panel open.
     #[test]
     fn tree_panel_renders_and_records_metrics() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-treepanel-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "tree_panel_renders_and_records_metrics");
         app.load_text(OPERA);
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
@@ -3246,13 +3275,8 @@ mod tests {
     /// persisted like any other pref.
     #[test]
     fn tree_label_size_rescales_columns_and_persists() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-treelabel-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "tree_label_size_rescales_columns_and_persists");
         app.load_text(OPERA);
         app.show_tree_view = true;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
@@ -3273,10 +3297,11 @@ mod tests {
             TREE_LABEL_PX_DEFAULT
         );
 
-        // The setting persists through the prefs roundtrip.
+        // The setting persists through the prefs roundtrip — via the app's
+        // OWN injected config path (no env var: tests never set it).
         let prefs = app.current_prefs();
         assert_eq!(prefs.tree_label_px, 13.0);
-        let path = config_path();
+        let path = app.config_path.clone();
         save_prefs_to(&path, &prefs);
         assert_eq!(load_prefs_from(&path).tree_label_px, 13.0);
     }
@@ -3301,13 +3326,8 @@ mod tests {
     /// auto-centers the tree scroll on the current node.
     #[test]
     fn tree_click_reroutes_and_auto_centers() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-treeix-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "tree_click_reroutes_and_auto_centers");
         app.load_text(VAR_PGN);
         app.show_tree_view = true;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
@@ -3383,13 +3403,8 @@ mod tests {
     /// overflows and this fails. Prints the exact per-cap growth budget.
     #[test]
     fn cap_headroom_guard() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-capguard-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "cap_headroom_guard");
         app.load_text(&worst_case_pgn());
         // The guards exercise the WORST case: full move list + comment box —
         // i.e. the game-end position (games now load at the start).
@@ -3446,13 +3461,8 @@ mod tests {
             return;
         }
         // Isolate from the user's real config file.
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-longgame-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "long_game_move_list_check");
         app.load_path(course);
         assert!(!app.games.is_empty(), "course file parsed to zero games");
 
@@ -3560,13 +3570,8 @@ mod tests {
     /// list is never fought). Uses the synthetic long game so it always runs.
     #[test]
     fn auto_follow_tracks_current_move() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-follow-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "auto_follow_tracks_current_move");
         app.load_text(&worst_case_pgn());
         goto_end(&mut app); // step to the end so backward() has somewhere to go
 
@@ -3617,13 +3622,8 @@ mod tests {
             eprintln!("SKIP: course PGN not present at {}", course);
             return;
         }
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-deeprows-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "deep_rows_layout_check");
         app.load_path(course);
         assert!(!app.games.is_empty(), "course file parsed to zero games");
 
@@ -3751,12 +3751,9 @@ mod tests {
     /// marking the move the current line continues through.
     #[test]
     fn variation_combo_lists_alternatives_and_marks_current() {
-        let cfg = std::env::temp_dir().join(format!("pgnreader-var-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) =
+            test_app(&ctx, "variation_combo_lists_alternatives_and_marks_current");
         app.load_text(VAR_PGN);
         goto_end(&mut app);
 
@@ -3815,13 +3812,8 @@ mod tests {
     /// move-list depth), and plain arrows still step through the game.
     #[test]
     fn variation_keyboard_cycling_switches_variations() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-varkey-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "variation_keyboard_cycling_switches_variations");
         app.load_text(VAR_PGN);
 
         // Step to 3...a6 (inside the mainline, at the sideline's branch).
@@ -3936,13 +3928,8 @@ mod tests {
     /// easing against regressions to an instant snap.
     #[test]
     fn move_list_scroll_eases() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-ease-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "move_list_scroll_eases");
         app.load_text(&worst_case_pgn()); // 32 rows: taller than the 280px cap
                                           // Games load at the start; park the cursor on the last move (what
                                           // `from_game` used to do) — the follow trigger is armed
@@ -3983,13 +3970,8 @@ mod tests {
     /// simulated pointer move over a recorded cell rect.
     #[test]
     fn move_list_hover_detected() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-hover-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "move_list_hover_detected");
         app.load_text(OPERA);
         goto_end(&mut app); // the move list only holds cells for the current path
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
@@ -4015,13 +3997,8 @@ mod tests {
     /// and rendering with a non-default theme / coordinates off does not panic.
     #[test]
     fn board_theme_and_coordinates() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-theme-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "board_theme_and_coordinates");
         app.load_text(OPERA);
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
@@ -4052,12 +4029,8 @@ mod tests {
     /// selection; plain clicks still select/deselect (no regression).
     #[test]
     fn drag_and_drop_pieces() {
-        let cfg = std::env::temp_dir().join(format!("pgnreader-dnd-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "drag_and_drop_pieces");
         app.load_text(OPERA);
         // `from_game` parks the cursor at the game's end; rewind to the
         // start position so the pieces are on their initial squares.
@@ -4117,13 +4090,8 @@ mod tests {
     /// not the waveform.
     #[test]
     fn sound_cue_fires_on_board_moves() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-sound-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, cfg) = test_app(&ctx, "sound_cue_fires_on_board_moves");
         app.load_text(OPERA);
         // Games load at the start; rewind so the pieces are on initial squares.
         app.board.as_mut().unwrap().reset();
@@ -4191,13 +4159,8 @@ mod tests {
     /// the board *and* the move list into it at that ply.
     #[test]
     fn variation_sidelines_render_inline_and_click() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-side-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "variation_sidelines_render_inline_and_click");
         app.load_text(VAR_PGN);
         // This test renders sidelines at positions far behind their branch;
         // the focus window (covered by its own test) would cull them.
@@ -4306,13 +4269,8 @@ mod tests {
     /// with real clicks on the board and the picker buttons.
     #[test]
     fn promotion_picker_opens_and_promotes() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-promo-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "promotion_picker_opens_and_promotes");
         app.load_text(PROMO_PGN);
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
@@ -4425,13 +4383,8 @@ mod tests {
     /// view; clicking a deep row jumps into the sideline at that node.
     #[test]
     fn variation_sidelines_expand_sub_variations() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-subvar-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "variation_sidelines_expand_sub_variations");
         app.load_text(SUBVAR_PGN);
         // Renders the game-end position, far behind the branch: keep the
         // focus window out of this rendering test (it has its own).
@@ -4485,13 +4438,8 @@ mod tests {
     /// shows the whole bounded subtree.
     #[test]
     fn sideline_depth_setting_controls_nesting() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-depth-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "sideline_depth_setting_controls_nesting");
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // depth test, not a focus-window test
         goto_end(&mut app);
@@ -4529,13 +4477,8 @@ mod tests {
     /// and "[−]" collapses it back.
     #[test]
     fn sideline_on_demand_full_expand() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-onexpand-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "sideline_on_demand_full_expand");
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // on-demand expansion, not a focus test
         goto_end(&mut app);
@@ -4588,13 +4531,8 @@ mod tests {
     /// `update_with`) with a fake 3-line `EngineInfo`.
     #[test]
     fn engine_panel_shows_all_multipv_lines() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-mpvpanel-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "engine_panel_shows_all_multipv_lines");
         app.load_text(OPERA);
         let fen = app.board.as_ref().unwrap().fen();
 
@@ -4649,13 +4587,8 @@ mod tests {
     /// keyboard cycles between the two first moves.
     #[test]
     fn variation_free_play_branch_shows_combo() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-varfree-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "variation_free_play_branch_shows_combo");
         app.load_text(OPERA);
 
         // Free-play branch at the root: 1.d4 next to the mainline's 1.e4.
@@ -4694,13 +4627,8 @@ mod tests {
     /// the board drops below the floor below and this fails.
     #[test]
     fn board_gets_enough_space() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-boardw-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "board_gets_enough_space");
         app.load_text(OPERA);
         app.games_panel_width = Some(300.0);
         app.show_game_list = true;
@@ -4738,13 +4666,8 @@ mod tests {
     /// cull hides everything, so the mode can be switched back off.
     #[test]
     fn sideline_focus_window_hides_distant_variations() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-focus-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "sideline_focus_window_hides_distant_variations");
         app.load_text(FOCUS_PGN);
         // The "on by default" property is asserted against `Prefs::default()`
         // (pure, no env var) and the field is set explicitly: parallel tests
@@ -4813,19 +4736,20 @@ mod tests {
         );
         assert_eq!(app.sideline_hidden, 0);
 
-        // The setting persists: round-trip through a **dedicated** file —
-        // not `config_path()`, whose env-var target parallel tests keep
-        // moving (that race made this assertion flaky once).
-        let rt =
-            std::env::temp_dir().join(format!("pgnreader-focusrt-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&rt);
-        save_prefs_to(&Some(rt.clone()), &app.current_prefs());
-        let back = load_prefs_from(&Some(rt.clone()));
+        // The setting persists: round-trip through the app's OWN injected
+        // config path (historically this used a separate dedicated file to
+        // dodge the env-var race; the race is gone — tests never set the
+        // env var — but the round-trip stays path-explicit either way).
+        let rt = app.config_path.clone();
+        save_prefs_to(&rt, &app.current_prefs());
+        let back = load_prefs_from(&rt);
         assert!(
             !back.sideline_focus,
             "sideline_focus round-trips through the config"
         );
-        let _ = std::fs::remove_file(&rt);
+        if let Some(rt) = &rt {
+            let _ = std::fs::remove_file(rt);
+        }
     }
 
     /// Step a loaded game's cursor to the end of its mainline. Games now
@@ -4841,13 +4765,8 @@ mod tests {
     /// steps forward from there.
     #[test]
     fn new_game_starts_at_the_beginning() {
-        let cfg =
-            std::env::temp_dir().join(format!("pgnreader-start-{}.config", std::process::id()));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "new_game_starts_at_the_beginning");
         app.load_text(OPERA);
         {
             let b = app.board.as_ref().unwrap();
@@ -4937,15 +4856,8 @@ mod tests {
             eprintln!("SKIP: course PGN not present at {}", course);
             return;
         }
-        let cfg = std::env::temp_dir().join(format!(
-            "pgnreader-focuscourse-{}.config",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&cfg);
-        std::env::set_var("PGNREADER_CONFIG", &cfg);
-
         let ctx = egui::Context::default();
-        let mut app = App::new_with_ctx(&ctx, vec![]);
+        let (mut app, _cfg) = test_app(&ctx, "sideline_focus_quiets_course_file");
         app.load_path(course);
         assert!(!app.games.is_empty(), "course file parsed to zero games");
 

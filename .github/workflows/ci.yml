@@ -64,10 +64,6 @@ jobs:
         run: cargo test
 
       - name: Tests (sound feature)
-        # Single-threaded: many tests isolate themselves by setting the
-        # process-global PGNREADER_CONFIG env var, which races under
-        # parallel threads (UB per std::env's rules). The earlier
-        # retry/artifact/annotation scaffolding is gone: the one real CI
-        # failure was `player_respects_mute` expecting an audio device on
-        # a device-less runner (fixed in 1e53913), not a flake.
-        run: cargo test --features sound -- --test-threads=1
+        # Parallel again: tests inject their config path directly (no
+        # process-global env var — see docs/pgnreader-config-isolation.md).
+        run: cargo test --features sound
