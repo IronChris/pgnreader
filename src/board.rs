@@ -560,10 +560,7 @@ impl BoardState {
     /// of `branch`, each later entry a child of its predecessor). Validated
     /// before mutating, so a bad chain leaves the path untouched.
     pub fn select_sideline(&mut self, branch: usize, chain: &[usize]) -> bool {
-        let Some(pos) = self.path.iter().position(|&x| x == branch) else {
-            return false;
-        };
-        if chain.is_empty() {
+        if chain.is_empty() || !self.path.contains(&branch) {
             return false;
         }
         let mut parent = branch;
@@ -573,10 +570,50 @@ impl BoardState {
             }
             parent = n;
         }
+        self.replay_path(branch, chain);
+        true
+    }
+
+    /// Jump the cursor to ANY node of the tree (tree-view clicks): truncate
+    /// the path at the deepest node it shares with the target's ancestor
+    /// chain, then extend along that chain down to `node`. Every node is
+    /// reachable (parent pointers always lead back to the root), so the only
+    /// failure is an out-of-range index — then the path is left untouched.
+    /// Jumping to the current node is a no-op returning true.
+    pub fn goto_node(&mut self, node: usize) -> bool {
+        if node >= self.nodes.len() {
+            return false;
+        }
+        if self.current_idx() == node {
+            return true;
+        }
+        // Ancestor chain root..node. The root is always on the path, so a
+        // split point always exists; reroute at the deepest node the chain
+        // shares with the path. (Taking the last shared node directly would
+        // be wrong: the path may re-enter the target's chain deeper down —
+        // e.g. a sideline branch that itself contains the target.)
+        let chain = self.path_to(node);
+        let on_path: std::collections::HashSet<usize> = self.path.iter().copied().collect();
+        let split = chain
+            .iter()
+            .rposition(|&n| on_path.contains(&n))
+            .expect("the root is always on the path");
+        self.replay_path(chain[split], &chain[split + 1..]);
+        true
+    }
+
+    /// Shared truncate-and-extend: cut the path after `branch` (which must
+    /// lie on it) and replay `chain` from there, clearing any selection.
+    /// Callers validate `branch` and `chain` first, so this never fails.
+    fn replay_path(&mut self, branch: usize, chain: &[usize]) {
+        let pos = self
+            .path
+            .iter()
+            .position(|&x| x == branch)
+            .expect("callers validate that branch is on the path");
         self.path.truncate(pos + 1);
         self.path.extend_from_slice(chain);
         self.selected = None;
-        true
     }
 
     /// Reroute through an alternative at any branching node `node` on the
@@ -1056,6 +1093,58 @@ mod tests {
         assert_eq!(b.nodes[1].san.as_deref(), Some("e4"));
         b.cycle_alternative(1);
         assert_eq!(b.current_idx(), d4);
+    }
+
+    #[test]
+    fn goto_node_reroutes_to_any_node() {
+        // SUBVAR_PGN: the Nf6 sideline contains a d4 sub-variation ending in
+        // the deep leaf c3 (root → Bb5 → Nf6 → d4 → exd4 → c3).
+        let games = crate::pgn::parse(SUBVAR_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        b.goto_mainline_end();
+
+        // Jump from the end into the sub-variation's deep leaf: the path
+        // reroutes at the deepest node the target's ancestor chain shares
+        // with the current path and replays down the sideline. That shared
+        // node is Bb5 — the mainline's other Nf6 (move 4) is NOT on the
+        // target's ancestor chain, so it can't serve as the reroute point.
+        let nf6 = node_with_san(&b, "Nf6", "Bb5");
+        let bb5 = b.nodes[nf6].parent.unwrap();
+        let c3_leaf = b
+            .nodes
+            .iter()
+            .position(|n| n.san.as_deref() == Some("c3"))
+            .expect("the sub-variation's leaf exists");
+        assert!(b.goto_node(c3_leaf));
+        assert_eq!(b.current_idx(), c3_leaf);
+        // The rerouted path: root + e4 e5 Nf3 Nc6 Bb5 (shared prefix) then
+        // the sideline Nf6 d4 exd4 c3 — a coherent game line; the old
+        // mainline tail (a6 Ba4 …) is gone.
+        assert_eq!(b.path.len(), 10);
+        assert_eq!(b.path[5], bb5, "the shared prefix ends at Bb5");
+        assert_eq!(b.path[6], nf6, "the sideline continues with Nf6");
+        assert_eq!(b.selected, None, "selection cleared by the jump");
+        // Navigation continues consistently from the new position.
+        b.backward();
+        assert_eq!(b.current().san.as_deref(), Some("exd4"));
+        b.forward();
+        assert_eq!(b.current_idx(), c3_leaf);
+
+        // Jump back to the root: path collapses to [root].
+        assert!(b.goto_node(0));
+        assert_eq!(b.path, vec![0]);
+        assert!(b.at_start());
+
+        // Jumping to the current node is a no-op.
+        let before = b.path.clone();
+        assert!(b.goto_node(0));
+        assert_eq!(b.path, before);
+
+        // Out-of-range indices are rejected and leave the path untouched.
+        let before = b.path.clone();
+        assert!(!b.goto_node(b.nodes.len()));
+        assert!(!b.goto_node(usize::MAX));
+        assert_eq!(b.path, before);
     }
 
     #[test]
