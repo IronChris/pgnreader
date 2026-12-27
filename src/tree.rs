@@ -7,8 +7,11 @@
 //! through its scroll offset and paints nodes/edges; click targets are the
 //! recorded rects (see app.rs).
 
-/// Horizontal spacing between plies (columns), in points.
-pub const TREE_DX: f32 = 22.0;
+/// Horizontal spacing between plies (columns), in points. Sized for the
+/// widest SAN labels ("O-O-O" measures ~25px at the 9px monospace the
+/// tree view draws them in): labels are centered under their node, so
+/// consecutive mainline columns would otherwise overlap.
+pub const TREE_DX: f32 = 28.0;
 /// Vertical spacing between rows, in points. Sized to leave room for the
 /// SAN label drawn under each node (10px text below the node's bottom
 /// edge), so labels never collide with the next row's edges.

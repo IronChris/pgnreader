@@ -1263,16 +1263,44 @@ impl App {
                         );
                     }
                     // SAN label under the node (SCID-style); the root has no
-                    // move, so it stays unlabeled. Rows are TREE_DY apart —
-                    // enough room for the 10px text below the node's bottom
-                    // edge without colliding with the next row's edges.
+                    // move, so it stays unlabeled. TREE_DX/TREE_DY are sized
+                    // for the widest labels ("O-O-O" ~25px at 9px monospace);
+                    // as a belt-and-braces guard against a font change or an
+                    // oversized SAN, clip the label to the column width.
                     if let Some(san) = board.nodes[pt.node].san.as_deref() {
+                        let font = egui::FontId::monospace(9.0);
+                        let color = ui.visuals().weak_text_color();
+                        let gal = painter.layout_no_wrap(san.to_string(), font.clone(), color);
+                        let max_w = tree::TREE_DX - 2.0;
+                        let text = if gal.size().x <= max_w {
+                            san.to_string()
+                        } else {
+                            // Truncate on a character boundary until it fits
+                            // ("…" included), so a stray long SAN can never
+                            // bleed into the neighbouring columns.
+                            let mut t: String = san
+                                .chars()
+                                .take(san.chars().count().saturating_sub(1))
+                                .collect();
+                            t.push('…');
+                            while painter
+                                .layout_no_wrap(t.clone(), font.clone(), color)
+                                .size()
+                                .x
+                                > max_w
+                                && t.chars().count() > 2
+                            {
+                                let cut: String = t.chars().take(t.chars().count() - 2).collect();
+                                t = format!("{cut}…");
+                            }
+                            t
+                        };
                         painter.text(
                             c + egui::vec2(0.0, tree::TREE_RADIUS + 2.0),
                             egui::Align2::CENTER_TOP,
-                            san,
-                            egui::FontId::monospace(9.0),
-                            ui.visuals().weak_text_color(),
+                            text,
+                            font,
+                            color,
                         );
                     }
                 }
