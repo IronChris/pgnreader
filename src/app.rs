@@ -4014,7 +4014,15 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = App::new_with_ctx(&ctx, vec![]);
         app.load_text(FOCUS_PGN);
-        assert!(app.sideline_focus, "focus window is on by default");
+        // The "on by default" property is asserted against `Prefs::default()`
+        // (pure, no env var) and the field is set explicitly: parallel tests
+        // race over the process-global PGNREADER_CONFIG, so whatever this
+        // App loaded must not decide the test's premise.
+        assert!(
+            Prefs::default().sideline_focus,
+            "focus window is on by default"
+        );
+        app.sideline_focus = true;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
         // The game ends 10 plies after the sideline's branch point — outside
@@ -4072,14 +4080,19 @@ mod tests {
         );
         assert_eq!(app.sideline_hidden, 0);
 
-        // The setting persists: saving + reloading the prefs keeps it off.
-        let path = config_path();
-        save_prefs_to(&path, &app.current_prefs());
-        let back = load_prefs_from(&path);
+        // The setting persists: round-trip through a **dedicated** file —
+        // not `config_path()`, whose env-var target parallel tests keep
+        // moving (that race made this assertion flaky once).
+        let rt =
+            std::env::temp_dir().join(format!("pgnreader-focusrt-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&rt);
+        save_prefs_to(&Some(rt.clone()), &app.current_prefs());
+        let back = load_prefs_from(&Some(rt.clone()));
         assert!(
             !back.sideline_focus,
             "sideline_focus round-trips through the config"
         );
+        let _ = std::fs::remove_file(&rt);
     }
 
     /// Walk the loaded game's mainline position by position, running one
