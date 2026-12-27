@@ -564,7 +564,7 @@ impl App {
             moves_cell_rects: Vec::new(),
             moves_content_h: 0.0,
             show_game_list: saved.show_game_list,
-            show_tree_view: false,
+            show_tree_view: saved.show_tree_view,
             tree_rect: None,
             tree_layout: None,
             tree_current: None,
@@ -796,6 +796,7 @@ impl App {
             piece_style: self.piece_style,
             sound_enabled: self.sound_enabled,
             tree_label_px: self.tree_label_px,
+            show_tree_view: self.show_tree_view,
         }
     }
 
@@ -2888,6 +2889,9 @@ struct Prefs {
     sound_enabled: bool,
     /// Tree-view SAN label font size, in points.
     tree_label_px: f32,
+    /// Whether the 🌳 tree-view panel is open (persisted so the toolbar
+    /// toggle survives a restart; default false = panel hidden).
+    show_tree_view: bool,
 }
 
 impl Default for Prefs {
@@ -2908,6 +2912,7 @@ impl Default for Prefs {
             piece_style: PieceStyle::default(),
             sound_enabled: true,
             tree_label_px: TREE_LABEL_PX_DEFAULT,
+            show_tree_view: false,
         }
     }
 }
@@ -2955,6 +2960,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.sound_enabled = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("tree_label_px=") {
                     prefs.tree_label_px = v.trim().parse().unwrap_or(prefs.tree_label_px);
+                } else if let Some(v) = line.strip_prefix("show_tree_view=") {
+                    prefs.show_tree_view = v.trim() == "true";
                 }
             }
         }
@@ -2985,6 +2992,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("piece_style={}\n", prefs.piece_style.name());
     text += &format!("sound_enabled={}\n", prefs.sound_enabled);
     text += &format!("tree_label_px={:.1}\n", prefs.tree_label_px);
+    text += &format!("show_tree_view={}\n", prefs.show_tree_view);
     let _ = std::fs::write(path, text);
 }
 
@@ -3510,10 +3518,30 @@ mod tests {
         println!("BOARD WIDTH with tree panel open: {board_w:.0}px");
         assert!(board_w >= 220.0, "board squeezed to {board_w:.0}px");
 
-        // Closing clears the metrics again.
+        // Toggling the panel persists the choice: the frame loop saves prefs
+        // on change, and a FRESH App built on the same config path (a restart)
+        // comes up with the tree view open — the toggle survives the session.
+        app.show_tree_view = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        {
+            let saved = load_prefs_from(&app.config_path);
+            assert!(saved.show_tree_view, "open tree view persisted to disk");
+        }
+        let reopened =
+            App::new_with_ctx_isolated(&egui::Context::default(), vec![], app.config_path.clone());
+        assert!(
+            reopened.show_tree_view,
+            "a restart restores the tree panel to the saved state"
+        );
+
+        // Closing clears the metrics again, and the closed state persists too.
         app.show_tree_view = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
+        assert!(
+            !load_prefs_from(&app.config_path).show_tree_view,
+            "closing the panel persists the hidden state"
+        );
     }
 
     /// The adjustable label font size rescales the derived column width on
@@ -4734,6 +4762,7 @@ mod tests {
             piece_style: PieceStyle::Unicode,
             sound_enabled: false,
             tree_label_px: 11.5,
+            show_tree_view: true,
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
@@ -4745,6 +4774,7 @@ mod tests {
         assert!(loaded.sidelines_expanded, "sidelines default to expanded");
         assert!(!loaded.engine_ponder && !loaded.engine_show_wdl);
         assert!((1..=16).contains(&loaded.engine_threads));
+        assert!(!loaded.show_tree_view, "tree panel defaults to hidden");
     }
 
     /// `[FEN]`-free fixture whose Nf6 sideline contains its own sub-variation
