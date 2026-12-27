@@ -68,4 +68,18 @@ jobs:
         # setting the process-global PGNREADER_CONFIG env var, which races
         # when tests run in parallel (UB per Rust's std::env rules, and it
         # flakes CI). Locally the race happens to pass; in CI it does not.
-        run: cargo test --features sound -- --test-threads=1
+        continue-on-error: true
+        id: sound_tests
+        run: cargo test --features sound -- --test-threads=1 --nocapture
+
+      # DIAGNOSTIC (remove once the runner failure is understood): the suite
+      # fails on the runner with exit 101 but passes locally; run logs need
+      # admin rights, so surface the panic output and environment here.
+      - name: Diagnose sound-test failure
+        if: steps.sound_tests.outcome == 'failure'
+        run: |
+          echo "::error::sound-feature tests failed on the runner"
+          ulimit -a || true
+          env | grep -iE 'alsa|pulse|audio|rodio|cpal' || echo "(no audio env vars)"
+          ls -la /dev/snd 2>/dev/null || echo "(no /dev/snd)"
+          exit 1
