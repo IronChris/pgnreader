@@ -163,7 +163,7 @@ const TREE_PANEL_MIN_HEIGHT: f32 = 120.0;
 /// Tree-view SAN label font size, in points.
 const TREE_LABEL_PX: f32 = 9.0;
 /// Gap (in points) added to the measured widest SAN to get the column width.
-const TREE_LABEL_GAP: f32 = 3.0;
+const TREE_LABEL_GAP: f32 = 6.0;
 /// Tree-view palette: mainline nodes, sideline nodes, edges, and the
 /// current node's ring.
 const TREE_MAINLINE: Color32 = Color32::from_rgb(90, 90, 95);
