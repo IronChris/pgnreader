@@ -49,6 +49,11 @@ const DOT: Color32 = Color32::from_rgba_premultiplied(20, 85, 30, 110);
 const ARROW: Color32 = Color32::from_rgba_premultiplied(46, 174, 73, 170);
 const WHITE_PIECE: Color32 = Color32::from_rgb(250, 250, 250);
 const BLACK_PIECE: Color32 = Color32::from_rgb(28, 28, 28);
+/// Soft dark shadow under the white pieces (and the drag ghost): the Merida
+/// white glyphs are thin hollow outlines — on light squares they nearly
+/// vanished without an edge (user report). The offset copy reads as depth
+/// and keeps the silhouette on every theme.
+const SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 110);
 
 /// A board color scheme. Only the two square colors vary per theme; the
 /// highlight/piece colors are theme-independent overlays.
@@ -104,22 +109,22 @@ const GLYPHS: [char; 6] = [
     '\u{265F}', '\u{265E}', '\u{265D}', '\u{265C}', '\u{265B}', '\u{265A}',
 ];
 /// Merida glyphs, indexed by `role - 1` (Pawn=1 .. King=6). The embedded
-/// Chess Merida Unicode font maps white king..pawn to U+E154..U+E159 and
-/// the BLACK pieces to the same range +0x200 (U+E254..U+E259) — the two
-/// colors are DIFFERENT outline drawings (the black glyphs are filled),
-/// which is exactly the visibility fix: the old single-glyph path colored a
-/// white outline near-white, i.e. invisible on light squares.
-/// Verified against the font's own mapping table (xeyownt/chess_merida_
-/// unicode). The fill color still distinguishes the colors; the outlines
-/// now do the real work.
+/// Chess Merida Unicode font maps the WHITE pieces to U+E154..U+E159 and
+/// the BLACK pieces to U+E254..U+E259, **King first** within each block
+/// (K Q R B N P — verified against the font's cmap AND its glyph table:
+/// the first cut indexed the King-first table Pawn-first, which rotated
+/// every role by five). The two colors are DIFFERENT outline drawings
+/// (the black glyphs are filled solids; the white ones are hollow
+/// outlines), which is the visibility fix over the old single-glyph path.
+/// The fill color still distinguishes the colors; the outlines do the rest.
 const MERIDA_GLYPHS: [[char; 6]; 2] = [
-    // White: King Q R B N P
+    // White: Pawn N B R Q K
     [
-        '\u{e154}', '\u{e155}', '\u{e156}', '\u{e157}', '\u{e158}', '\u{e159}',
+        '\u{e159}', '\u{e158}', '\u{e157}', '\u{e156}', '\u{e155}', '\u{e154}',
     ],
-    // Black: King Q R B N P
+    // Black: Pawn N B R Q K
     [
-        '\u{e254}', '\u{e255}', '\u{e256}', '\u{e257}', '\u{e258}', '\u{e259}',
+        '\u{e259}', '\u{e258}', '\u{e257}', '\u{e256}', '\u{e255}', '\u{e254}',
     ],
 ];
 /// Letter fallback when the Merida font somehow fails to load.
@@ -2554,6 +2559,18 @@ fn handle_board_painting(
             }
             if let Some(piece) = board.position().board().piece_at(sq) {
                 let (glyph, font_id) = piece_label(piece, cell, piece_style);
+                // White pieces get a dark drop shadow: the Merida white
+                // glyphs are hollow outlines, and without an edge they
+                // washed into the light squares (user report).
+                if piece.color == Color::White && piece_style == PieceStyle::Merida {
+                    painter.text(
+                        square_at(file, rank).center() + egui::vec2(cell * 0.03, cell * 0.03),
+                        egui::Align2::CENTER_CENTER,
+                        glyph.clone(),
+                        font_id.clone(),
+                        SHADOW,
+                    );
+                }
                 painter.text(
                     square_at(file, rank).center(),
                     egui::Align2::CENTER_CENTER,
@@ -2600,18 +2617,24 @@ fn handle_board_painting(
                 painter.rect_filled(r, 0.0, Color32::from_rgba_premultiplied(255, 255, 255, 46));
             }
             if let Some(piece) = board.position().board().piece_at(d.from) {
-                // The dragged ghost is drawn slightly larger than on-board.
+                // The dragged ghost is drawn slightly larger than on-board;
+                // the shadow offset doubles as its drop shadow.
                 let (glyph, font_id) = piece_label(piece, cell, piece_style);
                 let font_id = egui::FontId {
                     family: font_id.family,
                     size: font_id.size * 1.08,
                 };
+                let shadow = if piece.color == Color::White && piece_style == PieceStyle::Merida {
+                    SHADOW
+                } else {
+                    Color32::from_black_alpha(90)
+                };
                 painter.text(
-                    d.pointer + egui::vec2(1.5, 2.0),
+                    d.pointer + egui::vec2(cell * 0.045, cell * 0.045),
                     egui::Align2::CENTER_CENTER,
                     glyph.clone(),
                     font_id.clone(),
-                    Color32::from_black_alpha(90),
+                    shadow,
                 );
                 painter.text(
                     d.pointer,
@@ -4196,6 +4219,39 @@ mod tests {
                 assert!(('\u{e100}'..='\u{e4ff}').contains(&c), "PUA codepoint");
                 assert!(seen.insert(c), "glyphs distinct within a side");
             }
+        }
+
+        // ROLE ORDER: the font's PUA blocks are King-first (U+E154 = white
+        // king .. U+E159 = white pawn; the black block is +0x200). The first
+        // cut indexed them Pawn-first and rotated every role — pin the exact
+        // mapping so it can never rotate again.
+        let expect = [
+            (Role::Pawn, '\u{e159}', '\u{e259}'),
+            (Role::Knight, '\u{e158}', '\u{e258}'),
+            (Role::Bishop, '\u{e157}', '\u{e257}'),
+            (Role::Rook, '\u{e156}', '\u{e256}'),
+            (Role::Queen, '\u{e155}', '\u{e255}'),
+            (Role::King, '\u{e154}', '\u{e254}'),
+        ];
+        for (role, w, b) in expect {
+            let (gw, _) = piece_label(
+                shakmaty::Piece {
+                    color: Color::White,
+                    role,
+                },
+                60.0,
+                PieceStyle::Merida,
+            );
+            let (gb, _) = piece_label(
+                shakmaty::Piece {
+                    color: Color::Black,
+                    role,
+                },
+                60.0,
+                PieceStyle::Merida,
+            );
+            assert_eq!(gw.chars().next().unwrap(), w, "{role:?} white");
+            assert_eq!(gb.chars().next().unwrap(), b, "{role:?} black");
         }
 
         // The Unicode style draws the standard FILLED codepoints (the
