@@ -21,6 +21,7 @@
 use crate::board::{BoardState, MoveCell};
 use crate::engine::{Engine, EngineInfo};
 use crate::pgn::PgnGame;
+use crate::tree::{self, TreeLayout};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use shakmaty::{Color, Position, Role, Square};
 
@@ -156,6 +157,16 @@ const SIDELINE_FULL_EXPAND_ROWS: usize = 500;
 /// Pointer travel (px) that turns a press on a piece into a drag.
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 
+/// Game-tree view (SCID-style layout, `tree.rs`): hidden by default, toggled
+/// from the toolbar; when open it docks under the board as a bottom panel.
+const TREE_PANEL_MIN_HEIGHT: f32 = 120.0;
+/// Tree-view palette: mainline nodes, sideline nodes, edges, and the
+/// current node's ring.
+const TREE_MAINLINE: Color32 = Color32::from_rgb(90, 90, 95);
+const TREE_SIDELINE: Color32 = Color32::from_rgb(150, 120, 70);
+const TREE_EDGE: Color32 = Color32::from_gray(130);
+const TREE_CURRENT: Color32 = Color32::from_rgb(205, 159, 51);
+
 /// Try to load a system font with chess glyph coverage (U+2654..265F) as a
 /// dedicated egui font family. Returns true on success.
 fn install_piece_font(ctx: &egui::Context) -> bool {
@@ -270,6 +281,18 @@ pub struct App {
     moves_content_h: f32,
     /// Visibility of the left-hand game list panel.
     show_game_list: bool,
+    /// Game-tree view (SCID-style layout) open as a bottom panel (session
+    /// only; hidden by default).
+    show_tree_view: bool,
+    /// Screen rect of the tree panel's content area (headless-test metric;
+    /// None when the panel is closed).
+    tree_rect: Option<egui::Rect>,
+    /// The laid-out game tree of the last frame (headless-test metric).
+    tree_layout: Option<TreeLayout>,
+    /// Node the cursor stands on in the last frame (tree-view highlight).
+    tree_current: Option<usize>,
+    /// Node under the pointer in the last frame (headless hover metric).
+    tree_hover: Option<usize>,
     /// Current (possibly user-dragged) width of the game list panel.
     games_panel_width: Option<f32>,
     /// Filter text for the game list (matches White/Black/Event/Result).
@@ -377,6 +400,11 @@ impl App {
             moves_cell_rects: Vec::new(),
             moves_content_h: 0.0,
             show_game_list: saved.show_game_list,
+            show_tree_view: false,
+            tree_rect: None,
+            tree_layout: None,
+            tree_current: None,
+            tree_hover: None,
             game_filter: String::new(),
             games_panel_width: saved.games_panel_width,
             last_saved_prefs: saved.clone(),
@@ -738,6 +766,15 @@ impl App {
             self.last_saved_prefs = prefs;
         }
         self.side_panel(ctx);
+        if self.show_tree_view {
+            self.tree_panel(ctx);
+        } else {
+            // Keep the headless metrics honest while the panel is closed.
+            self.tree_rect = None;
+            self.tree_layout = None;
+            self.tree_current = None;
+            self.tree_hover = None;
+        }
         self.central(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
@@ -757,6 +794,13 @@ impl App {
                     .clicked()
                 {
                     self.show_game_list = !self.show_game_list;
+                }
+                if ui
+                    .button("🌳 Tree")
+                    .on_hover_text("Show/hide the game-tree view (SCID-style)")
+                    .clicked()
+                {
+                    self.show_tree_view = !self.show_tree_view;
                 }
                 if ui
                     .button("Open…")
@@ -1040,6 +1084,122 @@ impl App {
                     });
                 self.side_view_h = view_h;
             });
+    }
+
+    /// Bottom panel: the SCID-style game-tree view (`tree.rs`). Laid out
+    /// from scratch each frame (cheap: O(nodes), capped by
+    /// `tree::MAX_TREE_NODES`), painted with a raw `Painter` inside a
+    /// scroll area, and recorded as headless metrics (`tree_rect`,
+    /// `tree_layout`, `tree_current`, `tree_hover`). Node clicks that reroute
+    /// the game land in a later step.
+    fn tree_panel(&mut self, ctx: &egui::Context) {
+        let panel = egui::TopBottomPanel::bottom("tree_view")
+            // (binding kept for the panel-rect metric recorded below)
+            .resizable(true)
+            .default_height(220.0)
+            .min_height(TREE_PANEL_MIN_HEIGHT)
+            .show(ctx, |ui| {
+                let Some(board) = self.board.as_ref() else {
+                    ui.label("No game loaded.");
+                    self.tree_rect = None;
+                    self.tree_layout = None;
+                    self.tree_current = None;
+                    self.tree_hover = None;
+                    return;
+                };
+                let current = board.current_idx();
+                let layout = tree::layout(board);
+                self.tree_layout = Some(layout.clone());
+                self.tree_current = Some(current);
+
+                // Scrollable content: long games run far wider than the
+                // panel, so the laid-out tree lives in a scroll area. The
+                // scroll offset (how far the content is shifted up/left)
+                // comes from the scroll area's inner rect vs the viewport;
+                // painting happens in viewport space, clipped to it.
+                let viewport = ui.available_rect_before_wrap();
+                let out = egui::ScrollArea::both()
+                    .id_salt("tree_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.allocate_exact_size(
+                            egui::vec2(layout.size[0], layout.size[1]),
+                            egui::Sense::hover(),
+                        );
+                    });
+                let offset = (viewport.min - out.inner_rect.min).max(egui::vec2(0.0, 0.0));
+                let at = |pt: &tree::TreePoint| -> egui::Pos2 {
+                    viewport.min + egui::vec2(pt.pos[0], pt.pos[1]) - offset
+                };
+
+                // Hover: the node whose center is within a small radius of
+                // the pointer (recorded for headless tests; drives the
+                // step-4 click targets and cursor feedback).
+                let pointer = ui.ctx().pointer_interact_pos();
+                let mut hover: Option<usize> = None;
+                if let Some(p) = pointer {
+                    let mut best = 10.0f32.powi(2); // ~10px pick radius
+                    for pt in &layout.points {
+                        let d = (at(pt) - p).length_sq();
+                        if d < best {
+                            best = d;
+                            hover = Some(pt.node);
+                        }
+                    }
+                }
+                self.tree_hover = hover;
+
+                // Clip painting to the visible viewport so scrolled-off
+                // parts of a wide tree stay out of sight.
+                let painter = ui.painter_at(viewport);
+                // Edges first (under the nodes).
+                let edge_stroke = Stroke::new(1.0_f32, TREE_EDGE);
+                for e in &layout.edges {
+                    let a = layout.points.iter().find(|pt| pt.node == e.parent);
+                    let b = layout.points.iter().find(|pt| pt.node == e.child);
+                    if let (Some(a), Some(b)) = (a, b) {
+                        painter.line_segment([at(a), at(b)], edge_stroke);
+                    }
+                }
+                // Nodes.
+                for pt in &layout.points {
+                    let c = at(pt);
+                    let color = if pt.is_mainline {
+                        TREE_MAINLINE
+                    } else {
+                        TREE_SIDELINE
+                    };
+                    if pt.node == current {
+                        // Current node: gold disc with a darker core.
+                        painter.circle_filled(c, tree::TREE_RADIUS + 2.0, TREE_CURRENT);
+                        painter.circle_filled(c, tree::TREE_RADIUS - 1.5, TREE_MAINLINE);
+                    } else {
+                        painter.circle_filled(c, tree::TREE_RADIUS, color);
+                    }
+                    if Some(pt.node) == hover && pt.node != current {
+                        painter.circle_stroke(
+                            c,
+                            tree::TREE_RADIUS + 2.0,
+                            Stroke::new(1.5_f32, TREE_CURRENT),
+                        );
+                    }
+                    if pt.clipped {
+                        // Cap marker: "+N" right of the node.
+                        painter.text(
+                            c + egui::vec2(tree::TREE_RADIUS + 3.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("+{}", pt.hidden),
+                            egui::FontId::monospace(10.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
+                }
+            });
+        // Record the full panel rect (incl. its frame) for the tests; the
+        // no-board branch already cleared it to None.
+        if self.tree_layout.is_some() {
+            self.tree_rect = Some(panel.response.rect);
+        }
     }
 
     fn game_info_panel(&mut self, ui: &mut egui::Ui) {
@@ -2770,6 +2930,62 @@ mod tests {
             content,
             view
         );
+    }
+
+    /// The tree-view panel (step 3): hidden by default; when toggled open it
+    /// records the laid-out tree, its on-screen rect, and the current node;
+    /// the recorded layout matches a fresh `tree::layout` of the board; and
+    /// the central board keeps a usable size with the panel open.
+    #[test]
+    fn tree_panel_renders_and_records_metrics() {
+        let cfg =
+            std::env::temp_dir().join(format!("pgnreader-treepanel-{}.config", std::process::id()));
+        let _ = std::fs::remove_file(&cfg);
+        std::env::set_var("PGNREADER_CONFIG", &cfg);
+
+        let ctx = egui::Context::default();
+        let mut app = App::new_with_ctx(&ctx, vec![]);
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Hidden by default: no metrics.
+        assert!(!app.show_tree_view);
+        assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
+
+        // Toggle open via the same field the toolbar button flips.
+        app.show_tree_view = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        let layout = app.tree_layout.clone().expect("layout recorded");
+        let board = app.board.as_ref().expect("board loaded");
+        assert_eq!(layout, tree::layout(board), "panel paints the live layout");
+        assert_eq!(
+            layout.points.len(),
+            board.nodes.len(),
+            "opera game fits under the cap"
+        );
+        assert_eq!(
+            app.tree_current,
+            Some(board.current_idx()),
+            "current node recorded"
+        );
+        let rect = app.tree_rect.expect("panel rect recorded");
+        assert!(rect.height() >= TREE_PANEL_MIN_HEIGHT - 0.5);
+        assert!(
+            rect.max.y <= 800.0 + 0.5 && rect.min.y >= 0.0,
+            "panel rect {rect:?} outside the window"
+        );
+
+        // The board keeps a usable size with the panel open (the board is
+        // square and bounded by the smaller available dimension).
+        let board_w = app.board_rect.map(|r| r.width()).expect("board rect");
+        println!("BOARD WIDTH with tree panel open: {board_w:.0}px");
+        assert!(board_w >= 220.0, "board squeezed to {board_w:.0}px");
+
+        // Closing clears the metrics again.
+        app.show_tree_view = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
     }
 
     /// Guard against scrolling sneaking back in: the move-list and comment-box
