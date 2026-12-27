@@ -61,6 +61,12 @@ pub struct BoardState {
     /// replay (a stored fact, not the longest-subtree heuristic). Games load
     /// at the START; `goto_mainline_end` uses this.
     mainline_end: usize,
+    /// The PGN mainline's first move at the root node, when root variations
+    /// exist (a stored fact). Root variations are replayed BEFORE the
+    /// mainline, so at the root `children[0]` is a variation and the
+    /// longest-subtree heuristic can pick it instead of the true mainline
+    /// move — `main_line_child` consults this at the root.
+    root_main_child: Option<usize>,
     pub flipped: bool,
     pub selected: Option<Square>,
     /// Snapshots of `path` for redo after undo.
@@ -100,6 +106,7 @@ impl BoardState {
             }],
             path: vec![0],
             mainline_end: 0,
+            root_main_child: None,
             flipped: false,
             selected: None,
             redo: Vec::new(),
@@ -115,6 +122,12 @@ impl BoardState {
         // mainline's end node is stored for `goto_mainline_end`.
         let last = b.extend_line(0, &game.movetext)?;
         b.mainline_end = last;
+        // With root variations the mainline move is the root's LAST child
+        // (variations replay first); store it as a fact so `main_line_child`
+        // never falls back to the subtree heuristic at the root.
+        if !game.root_variations.is_empty() {
+            b.root_main_child = b.nodes[0].children.last().copied();
+        }
         Ok(b)
     }
 
@@ -568,10 +581,18 @@ impl BoardState {
         self.select_alternative(alt.children[next as usize]);
     }
 
-    /// The child considered the main line: the one with the longest
-    /// continuation. The PGN mainline is replayed before any variation, so
+    /// The child considered the main line: at the root of a game with root
+    /// variations, the stored PGN mainline move (`root_main_child` — the
+    /// heuristic can't be trusted there because root variations are replayed
+    /// first and can be longer). Elsewhere, the child with the longest
+    /// continuation: the PGN mainline is replayed before any variation, so
     /// ties go to the earliest child (tree order = PGN order).
     pub fn main_line_child(&self, node: usize) -> Option<usize> {
+        if node == 0 {
+            if let Some(c) = self.root_main_child {
+                return Some(c);
+            }
+        }
         let mut best: Option<(usize, usize)> = None; // (subtree length, child)
         for &c in &self.nodes[node].children {
             let len = self.subtree_len(c);
@@ -999,6 +1020,69 @@ mod tests {
         assert_eq!(b.nodes[1].san.as_deref(), Some("e4"));
         b.cycle_alternative(1);
         assert_eq!(b.current_idx(), d4);
+    }
+
+    #[test]
+    fn root_mainline_is_stored_fact_not_heuristic() {
+        // Root variations (parsed into `root_variations` when the `(` opens
+        // before any move): replayed BEFORE the mainline, so the root's
+        // first child is a variation — and here a strictly longer one, the
+        // case where the longest-subtree heuristic picks the wrong "main".
+        let pgn = "[Event \"rootvar\"][Site \"-\"][Date \"2026.01.01\"]\n\
+            [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+            (1.e4 e5 2.Nf3 Nc6 3.d4) 1.d4 d5 2.Nf3 Nf6 *\n";
+        let games = crate::pgn::parse(pgn).unwrap();
+        assert_eq!(games[0].root_variations.len(), 1, "premise");
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        b.goto_mainline_end();
+
+        // Root children in tree order: the e4 variation (replayed first),
+        // then the mainline's d4.
+        assert_eq!(b.nodes[0].children.len(), 2);
+        assert_eq!(b.nodes[b.nodes[0].children[0]].san.as_deref(), Some("e4"));
+        assert_eq!(b.nodes[b.nodes[0].children[1]].san.as_deref(), Some("d4"));
+
+        // The heuristic would pick the longer e4 line — wrong; the stored
+        // fact wins.
+        let heuristic = b.nodes[0]
+            .children
+            .iter()
+            .map(|&c| b.subtree_size(c))
+            .max()
+            .expect("children exist");
+        assert_eq!(
+            heuristic,
+            b.subtree_size(b.nodes[0].children[0]),
+            "premise: the heuristic would pick the variation"
+        );
+        assert_eq!(b.main_line_child(0), Some(b.nodes[0].children[1]));
+
+        // The variation browser lists both root alternatives at the start ...
+        b.reset();
+        let alt = b.alternatives().expect("root branches");
+        assert_eq!(alt.children.len(), 2);
+        // ... and cycling into the mainline-marked child lands on d4.
+        // (`forward()` follows `children[0]` = tree order, not the main
+        // line — pre-existing behavior, unchanged here.)
+        b.cycle_alternative(1);
+        assert_eq!(b.current().san.as_deref(), Some("e4"));
+        b.cycle_alternative(1);
+        assert_eq!(b.current().san.as_deref(), Some("d4"));
+
+        // Without root variations nothing is stored: the heuristic stands
+        // and (as before) the PGN mainline move is the root's first child.
+        let games2 = crate::pgn::parse(VAR_PGN).unwrap();
+        let b2 = BoardState::from_game(&games2[0]).unwrap();
+        assert_eq!(b2.root_main_child, None);
+        assert_eq!(b2.main_line_child(0), Some(b2.nodes[0].children[0]));
+        // Free-play branches at the root (created after load) also keep the
+        // heuristic behavior: the PGN mainline move stays first, marked main.
+        let games3 = crate::pgn::parse(VAR_PGN).unwrap();
+        let mut b3 = BoardState::from_game(&games3[0]).unwrap();
+        b3.reset();
+        b3.selected = Some(shakmaty::Square::D2);
+        b3.play(shakmaty::Square::D4).unwrap();
+        assert_eq!(b3.main_line_child(0), Some(b3.nodes[0].children[0]));
     }
 
     #[test]
