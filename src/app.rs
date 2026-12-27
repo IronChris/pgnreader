@@ -164,11 +164,20 @@ const TREE_PANEL_MIN_HEIGHT: f32 = 120.0;
 /// `tree_label_px` pref starts here; the user can adjust it in the tree
 /// panel header — the derived column width scales with it).
 const TREE_LABEL_PX_DEFAULT: f32 = 9.0;
+
 /// Bounds for the tree label font size slider.
 const TREE_LABEL_PX_MIN: f32 = 6.0;
 const TREE_LABEL_PX_MAX: f32 = 16.0;
-/// Gap (in points) added to the measured widest SAN to get the column width.
-const TREE_LABEL_GAP: f32 = 6.0;
+/// Gap (in points) added to the measured widest SAN to get the column
+/// width: two thirds of the label font size (so gap and font scale
+/// together), never below this floor.
+const TREE_LABEL_GAP_MIN: f32 = 6.0;
+
+/// The column-width gap for a given label font size (see
+/// [`TREE_LABEL_GAP_MIN`]).
+fn tree_label_gap(label_px: f32) -> f32 {
+    (label_px * 2.0 / 3.0).max(TREE_LABEL_GAP_MIN)
+}
 /// Tree-view palette: mainline nodes, sideline nodes, edges, and the
 /// current node's ring.
 const TREE_MAINLINE: Color32 = Color32::from_rgb(90, 90, 95);
@@ -1164,7 +1173,7 @@ impl App {
             }
             *cache = Some(sig);
             *measured = if widest > 0.0 {
-                Some(widest + TREE_LABEL_GAP)
+                Some(widest + tree_label_gap(label_px))
             } else {
                 None
             };
