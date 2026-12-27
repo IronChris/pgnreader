@@ -275,38 +275,38 @@ fn install_system_chess_font(ctx: &egui::Context) -> bool {
 /// font with standard chess-codepoint coverage (U+2654..265F).
 const SYSTEM_PIECE_FONT: &str = "chess_pieces_system";
 
-/// Decode one embedded piece PNG into an egui `ColorImage` (RGBA).
+/// Decode one embedded piece PNG into an egui `ColorImage` (RGBA) via
+/// egui_extras' bundled `image` loader (the canary path — the paint path
+/// goes through the installed image loader, not this).
 fn decode_piece_png(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
-    let pixels = rgba
-        .pixels()
-        .map(|p| egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]))
-        .collect();
-    Some(egui::ColorImage {
-        size: [rgba.width() as usize, rgba.height() as usize],
-        pixels,
-    })
+    egui_extras::image::load_image_bytes(bytes).ok()
 }
 
-/// Load the 12 rasterized piece images into the egui image atlas (once per
-/// context — cheap and immutable). Returns false if any decode fails, which
-/// would mean a corrupt embedded asset.
+/// The egui loader URI of a piece image: `bytes://piece_<side><role>` with
+/// side 0 = White, 1 = Black and role 1 = Pawn .. 6 = King. The bytes are
+/// registered with the context's `DefaultBytesLoader` at startup
+/// ([`load_piece_images`]); the `bytes://` scheme is what the built-in
+/// loaders recognize (a bare name is NOT — that was the "invisible
+/// pieces" bug: `try_load_texture("piece_01")` found no loader and the
+/// paint sites silently skipped).
+fn piece_uri(side: usize, role: usize) -> String {
+    format!("bytes://piece_{side}{role}")
+}
+
+/// Register the 12 rasterized piece images with the egui bytes loader
+/// (once per context). The PNGs are decoded lazily by the default texture
+/// loader on first use and cached there. Returns false if any PNG fails to
+/// decode eagerly — a canary for a corrupt embedded asset; the loader
+/// itself would fail the same way at paint time.
 fn load_piece_images(ctx: &egui::Context) -> bool {
     let mut ok = true;
     for (side, pieces) in PIECE_PNGS.iter().enumerate() {
         for (role, bytes) in pieces.iter().enumerate() {
-            let name = format!("piece_{side}{}", role + 1);
-            match decode_piece_png(bytes) {
-                Some(img) => {
-                    // The handle is dropped on purpose: the texture stays
-                    // alive in the context's manager, keyed by `name`, and
-                    // the paint sites re-fetch it via `try_load_texture`
-                    // (loader cache hit).
-                    let _ = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
-                }
-                None => ok = false,
+            let uri = piece_uri(side, role + 1);
+            if decode_piece_png(bytes).is_none() {
+                ok = false;
             }
+            ctx.include_bytes(uri, *bytes);
         }
     }
     ok
@@ -530,6 +530,10 @@ impl App {
         config_path: Option<std::path::PathBuf>,
     ) -> Self {
         let saved = load_prefs(&config_path);
+        // The `bytes://` chain needs an IMAGE loader to turn the registered
+        // bytes into textures — without it every piece URI fails to resolve
+        // and the board paints nothing (the invisible-pieces bug).
+        egui_extras::install_image_loaders(ctx);
         let has_piece_images = load_piece_images(ctx);
         let has_system_font = install_system_chess_font(ctx);
         bump_base_font(ctx);
@@ -2337,10 +2341,9 @@ impl App {
                                     // `ImageButton` loads the texture on first
                                     // use (cached by the loaders) and paints
                                     // it at the requested size.
-                                    let uri = format!(
-                                        "piece_{}{}",
+                                    let uri = piece_uri(
                                         usize::from(side == Color::Black),
-                                        usize::from(role)
+                                        usize::from(role),
                                     );
                                     ui.add(egui::ImageButton::new(
                                         egui::Image::new(egui::ImageSource::Uri(
@@ -4271,6 +4274,30 @@ mod tests {
                     .unwrap_or_else(|| panic!("piece_{side}{role} did not decode"));
                 assert_eq!(img.size[0], 256, "piece_{side}{role} width");
                 assert_eq!(img.size[1], 256, "piece_{side}{role} height");
+            }
+        }
+
+        // THE PAINT PATH: after startup registration, every piece URI must
+        // resolve through the egui loader chain to a 256×256 texture — the
+        // board paints ONLY on `TexturePoll::Ready`, so a URI that does not
+        // resolve means invisible pieces (the exact bug this guards: bare
+        // names found no loader; the `bytes://` scheme does).
+        for side in 0..2 {
+            for role in 1..=6 {
+                let uri = piece_uri(side, role);
+                match ctx.try_load_texture(
+                    &uri,
+                    egui::TextureOptions::LINEAR,
+                    egui::load::SizeHint::Size(64, 64),
+                ) {
+                    Ok(egui::load::TexturePoll::Ready { texture }) => {
+                        assert_eq!(texture.size, egui::vec2(256.0, 256.0), "{uri} size");
+                    }
+                    Ok(egui::load::TexturePoll::Pending { .. }) => {
+                        panic!("{uri} still pending after registration");
+                    }
+                    Err(err) => panic!("{uri} did not resolve: {err}"),
+                }
             }
         }
 

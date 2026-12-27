@@ -23,9 +23,11 @@ rodio = { version = "0.21", optional = true }
 egui = "0.29"
 eframe = "0.29"
 
-# PNG decoding for the embedded piece images (egui 0.29 core has no image
-# decoder; eframe already pulls `image` in, so this adds no new tree).
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Image LOADER for the embedded piece images: egui 0.29 core has no image
+# decoder, and `include_bytes!` alone is not enough — the `bytes://` URI
+# chain needs an IMAGE loader to turn the bytes into a texture
+# (`install_image_loaders`). Version must match egui 0.29.
+egui_extras = { version = "0.29", features = ["image"] }
 
 # Native file-open dialog.
 rfd = "0.15"
