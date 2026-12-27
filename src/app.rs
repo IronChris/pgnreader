@@ -1262,6 +1262,19 @@ impl App {
                             ui.visuals().weak_text_color(),
                         );
                     }
+                    // SAN label under the node (SCID-style); the root has no
+                    // move, so it stays unlabeled. Rows are TREE_DY apart —
+                    // enough room for the 10px text below the node's bottom
+                    // edge without colliding with the next row's edges.
+                    if let Some(san) = board.nodes[pt.node].san.as_deref() {
+                        painter.text(
+                            c + egui::vec2(0.0, tree::TREE_RADIUS + 2.0),
+                            egui::Align2::CENTER_TOP,
+                            san,
+                            egui::FontId::monospace(9.0),
+                            ui.visuals().weak_text_color(),
+                        );
+                    }
                 }
             });
         // Record the full panel rect (incl. its frame) for the tests; the

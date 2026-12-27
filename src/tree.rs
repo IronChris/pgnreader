@@ -9,8 +9,10 @@
 
 /// Horizontal spacing between plies (columns), in points.
 pub const TREE_DX: f32 = 22.0;
-/// Vertical spacing between rows, in points.
-pub const TREE_DY: f32 = 16.0;
+/// Vertical spacing between rows, in points. Sized to leave room for the
+/// SAN label drawn under each node (10px text below the node's bottom
+/// edge), so labels never collide with the next row's edges.
+pub const TREE_DY: f32 = 24.0;
 /// Node radius, in points.
 pub const TREE_RADIUS: f32 = 5.0;
 /// Margin around the laid-out content, in points.
