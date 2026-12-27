@@ -126,6 +126,11 @@ const MERIDA_GLYPHS: [[char; 6]; 2] = [
 const LETTERS: [char; 6] = ['P', 'N', 'B', 'R', 'Q', 'K'];
 /// Name of the egui font family installed for piece rendering.
 const PIECE_FONT: &str = "chess_pieces";
+/// Name of the egui font family for the **Unicode** piece style: a SYSTEM
+/// font with standard chess-codepoint coverage (U+2654..265F). The embedded
+/// Merida font does NOT cover those codepoints, so the Unicode style needs
+/// its own family (see [`install_piece_fonts`]).
+const SYSTEM_PIECE_FONT: &str = "chess_pieces_system";
 
 /// The embedded piece font: **Chess Merida Unicode** (Armando Hernandez
 /// Marroquin; Unicode-mapped build by xeyownt, public domain / Unlicense —
@@ -243,8 +248,10 @@ const TREE_EDGE: Color32 = Color32::from_gray(130);
 const TREE_CURRENT: Color32 = Color32::from_rgb(205, 159, 51);
 
 /// Install the embedded Chess Merida font as a dedicated egui font family.
-/// The bytes are compiled in, so this always succeeds (returns true).
-fn install_merida_font(ctx: &egui::Context) -> bool {
+/// The bytes are compiled in, so this always succeeds (returns true). Also
+/// probes for a SYSTEM font with standard chess-codepoint coverage for the
+/// [`PieceStyle::Unicode`] option and returns whether one was found.
+fn install_piece_fonts(ctx: &egui::Context) -> bool {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         PIECE_FONT.to_owned(),
@@ -254,8 +261,30 @@ fn install_merida_font(ctx: &egui::Context) -> bool {
         egui::FontFamily::Name(PIECE_FONT.into()),
         vec![PIECE_FONT.to_owned()],
     );
+    let mut has_system = false;
+    const CANDIDATES: &[&str] = &[
+        "/System/Library/Fonts/Apple Symbols.ttf", // macOS
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", // Linux
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ];
+    for path in CANDIDATES {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                SYSTEM_PIECE_FONT.to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            fonts.families.insert(
+                egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
+                vec![SYSTEM_PIECE_FONT.to_owned()],
+            );
+            has_system = true;
+            break;
+        }
+    }
     ctx.set_fonts(fonts);
-    true
+    has_system
 }
 
 /// App-wide base font size. egui's default body text is 12.5px, which is a
@@ -476,7 +505,7 @@ impl App {
         config_path: Option<std::path::PathBuf>,
     ) -> Self {
         let saved = load_prefs(&config_path);
-        let has_piece_font = install_merida_font(ctx);
+        let has_system_font = install_piece_fonts(ctx);
         bump_base_font(ctx);
         let mut app = App {
             games: Vec::new(),
@@ -528,10 +557,12 @@ impl App {
             promo_pending: false,
             promo_rects: Vec::new(),
             board_rect: None,
-            piece_style: if has_piece_font {
-                saved.piece_style
+            // The Unicode style needs a system font with standard chess
+            // codepoints; without one, keep the embedded Merida set.
+            piece_style: if saved.piece_style == PieceStyle::Unicode && !has_system_font {
+                PieceStyle::Merida
             } else {
-                PieceStyle::Unicode
+                saved.piece_style
             },
             board_coordinates: saved.board_coordinates,
             board_theme: saved.board_theme,
@@ -2846,7 +2877,13 @@ fn piece_label(piece: shakmaty::Piece, cell: f32, style: PieceStyle) -> (String,
             };
             (MERIDA_GLYPHS[side][idx].to_string(), font(cell * 0.78))
         }
-        PieceStyle::Unicode => (GLYPHS[idx].to_string(), font(cell * 0.74)),
+        PieceStyle::Unicode => (
+            GLYPHS[idx].to_string(),
+            egui::FontId::new(
+                cell * 0.74,
+                egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
+            ),
+        ),
     }
 }
 
@@ -4160,6 +4197,23 @@ mod tests {
                 assert!(seen.insert(c), "glyphs distinct within a side");
             }
         }
+
+        // The Unicode style draws the standard FILLED codepoints (the
+        // historical single-glyph-per-role set) from the SYSTEM font family
+        // — the Merida font does not cover them.
+        let king_u = piece_label(
+            shakmaty::Piece {
+                color: Color::White,
+                role: Role::King,
+            },
+            60.0,
+            PieceStyle::Unicode,
+        );
+        assert_eq!(king_u.0, "\u{265a}".to_string());
+        assert!(matches!(
+            king_u.1.family,
+            egui::FontFamily::Name(ref n) if &**n == SYSTEM_PIECE_FONT
+        ));
 
         // Both styles render (no panic), the board keeps drawing.
         app.load_text(OPERA);
