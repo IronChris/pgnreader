@@ -160,6 +160,10 @@ const DRAG_THRESHOLD_PX: f32 = 4.0;
 /// Game-tree view (SCID-style layout, `tree.rs`): hidden by default, toggled
 /// from the toolbar; when open it docks under the board as a bottom panel.
 const TREE_PANEL_MIN_HEIGHT: f32 = 120.0;
+/// Tree-view SAN label font size, in points.
+const TREE_LABEL_PX: f32 = 9.0;
+/// Gap (in points) added to the measured widest SAN to get the column width.
+const TREE_LABEL_GAP: f32 = 3.0;
 /// Tree-view palette: mainline nodes, sideline nodes, edges, and the
 /// current node's ring.
 const TREE_MAINLINE: Color32 = Color32::from_rgb(90, 90, 95);
@@ -303,6 +307,12 @@ pub struct App {
     /// Node clicked in the tree panel this frame, applied to the board after
     /// the panel closure (where `self.board` is mutably borrowable again).
     tree_clicked: Option<usize>,
+    /// Measured tree column width (widest SAN + gap), cached per game/font;
+    /// None until something could be measured (fallback: `tree::TREE_DX`).
+    tree_dx_measured: Option<f32>,
+    /// Cache key for `tree_dx_measured`: (node count, sum of SAN lengths,
+    /// font size) — any game or font change invalidates the measurement.
+    tree_dx_cache: Option<(usize, usize, f32)>,
     /// Screen rect of the tree panel's *viewport* (where nodes are painted
     /// and hovered — the panel frame rect includes borders/padding the
     /// painting does not).
@@ -422,6 +432,8 @@ impl App {
             tree_last_current: None,
             tree_scroll_offset: egui::vec2(0.0, 0.0),
             tree_clicked: None,
+            tree_dx_measured: None,
+            tree_dx_cache: None,
             tree_viewport: None,
             game_filter: String::new(),
             games_panel_width: saved.games_panel_width,
@@ -1104,6 +1116,51 @@ impl App {
             });
     }
 
+    /// Tree-view column width: the widest SAN label in the loaded game,
+    /// MEASURED with the tree label font, plus a small gap. Deriving it from
+    /// the font's glyph widths (instead of a hardcoded constant) makes the
+    /// layout adapt to any font change; the measured width is cached per
+    /// (game, font) and only the fallback constant applies when nothing can
+    /// be measured. A free function over the cache fields (not a method) so
+    /// callers can hold a borrow of `self.board` across the call.
+    fn tree_column_width(
+        board: &BoardState,
+        ui: &egui::Ui,
+        cache: &mut Option<(usize, usize, f32)>,
+        measured: &mut Option<f32>,
+    ) -> f32 {
+        let font = egui::FontId::monospace(TREE_LABEL_PX);
+        // Cache key: node count + sum of SAN lengths catches every game
+        // change we care about; the font size invalidates on a font change.
+        let sig: (usize, usize, f32) = (
+            board.nodes.len(),
+            board
+                .nodes
+                .iter()
+                .map(|n| n.san.as_deref().map_or(0, |s| s.len()))
+                .sum(),
+            font.size,
+        );
+        if *cache != Some(sig) {
+            let mut widest = 0.0f32;
+            for n in &board.nodes {
+                if let Some(san) = n.san.as_deref() {
+                    let gal =
+                        ui.painter()
+                            .layout_no_wrap(san.to_string(), font.clone(), Color32::GRAY);
+                    widest = widest.max(gal.size().x);
+                }
+            }
+            *cache = Some(sig);
+            *measured = if widest > 0.0 {
+                Some(widest + TREE_LABEL_GAP)
+            } else {
+                None
+            };
+        }
+        measured.unwrap_or(tree::TREE_DX)
+    }
+
     /// Bottom panel: the SCID-style game-tree view (`tree.rs`). Laid out
     /// from scratch each frame (cheap: O(nodes), capped by
     /// `tree::MAX_TREE_NODES`), painted with a raw `Painter` inside a
@@ -1128,7 +1185,17 @@ impl App {
                     return;
                 };
                 let current = board.current_idx();
-                let layout = tree::layout(board);
+                // Column width derived from the FONTS measured glyph widths
+                // (widest SAN in this game + gap), so labels never overlap
+                // whatever font is active; falls back to the constant when
+                // no game is loaded or nothing can be measured.
+                let dx = Self::tree_column_width(
+                    board,
+                    ui,
+                    &mut self.tree_dx_cache,
+                    &mut self.tree_dx_measured,
+                );
+                let layout = tree::layout(board, dx);
                 self.tree_layout = Some(layout.clone());
                 self.tree_current = Some(current);
 
@@ -1268,10 +1335,13 @@ impl App {
                     // as a belt-and-braces guard against a font change or an
                     // oversized SAN, clip the label to the column width.
                     if let Some(san) = board.nodes[pt.node].san.as_deref() {
-                        let font = egui::FontId::monospace(9.0);
+                        let font = egui::FontId::monospace(TREE_LABEL_PX);
                         let color = ui.visuals().weak_text_color();
                         let gal = painter.layout_no_wrap(san.to_string(), font.clone(), color);
-                        let max_w = tree::TREE_DX - 2.0;
+                        // Column width is derived from the measured widest
+                        // SAN, so this guard only fires on pathological
+                        // labels (e.g. a font swap mid-frame).
+                        let max_w = dx - 2.0;
                         let text = if gal.size().x <= max_w {
                             san.to_string()
                         } else {
@@ -3083,7 +3153,11 @@ mod tests {
 
         let layout = app.tree_layout.clone().expect("layout recorded");
         let board = app.board.as_ref().expect("board loaded");
-        assert_eq!(layout, tree::layout(board), "panel paints the live layout");
+        assert_eq!(
+            layout,
+            tree::layout(board, tree_dx_for(&app)),
+            "panel paints the live layout"
+        );
         assert_eq!(
             layout.points.len(),
             board.nodes.len(),
@@ -3111,6 +3185,12 @@ mod tests {
         app.show_tree_view = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert!(app.tree_rect.is_none() && app.tree_layout.is_none());
+    }
+
+    /// The column width the tree panel laid out with, re-derived the same
+    /// way the panel does (measured widest SAN + gap, fallback constant).
+    fn tree_dx_for(app: &App) -> f32 {
+        app.tree_dx_measured.unwrap_or(tree::TREE_DX)
     }
 
     /// Screen position of a tree node this frame: the panel viewport + the
@@ -3197,7 +3277,7 @@ mod tests {
             .clone();
         assert_eq!(
             layout,
-            tree::layout(app.board.as_ref().unwrap()),
+            tree::layout(app.board.as_ref().unwrap(), tree_dx_for(&app)),
             "layout stays live"
         );
     }

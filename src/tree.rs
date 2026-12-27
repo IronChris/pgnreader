@@ -7,10 +7,11 @@
 //! through its scroll offset and paints nodes/edges; click targets are the
 //! recorded rects (see app.rs).
 
-/// Horizontal spacing between plies (columns), in points. Sized for the
-/// widest SAN labels ("O-O-O" measures ~25px at the 9px monospace the
-/// tree view draws them in): labels are centered under their node, so
-/// consecutive mainline columns would otherwise overlap.
+/// Fallback horizontal spacing between plies (columns), in points, used
+/// when the caller has no measured column width (tests, and any future
+/// headless layout). The UI derives the real column width from the
+/// measured SAN glyph widths (see `App::tree_column_width`) and passes
+/// it to [`layout`], so labels never overlap whatever font is active.
 pub const TREE_DX: f32 = 28.0;
 /// Vertical spacing between rows, in points. Sized to leave room for the
 /// SAN label drawn under each node (10px text below the node's bottom
@@ -100,7 +101,7 @@ impl TreeSource for crate::board::BoardState {
 /// midway between its children's rows (a clean fan-out). The node cap
 /// stops expansion: once [`MAX_TREE_NODES`] points are placed, further
 /// subtrees are marked `clipped` on their parent instead.
-pub fn layout(src: &dyn TreeSource) -> TreeLayout {
+pub fn layout(src: &dyn TreeSource, dx: f32) -> TreeLayout {
     let mainline = src.mainline_chain();
     let mainline_set: std::collections::HashSet<usize> = mainline.iter().copied().collect();
 
@@ -113,7 +114,7 @@ pub fn layout(src: &dyn TreeSource) -> TreeLayout {
     for (i, &node) in mainline.iter().enumerate() {
         points.push(TreePoint {
             node,
-            pos: [TREE_MARGIN + i as f32 * TREE_DX, top_y],
+            pos: [TREE_MARGIN + i as f32 * dx, top_y],
             is_mainline: true,
             ply: src.tree_ply(node),
             clipped: false,
@@ -154,8 +155,8 @@ pub fn layout(src: &dyn TreeSource) -> TreeLayout {
             }
             let budget = MAX_TREE_NODES - points.len();
             let (mut sub_points, sub_edges, height) =
-                layout_subtree(src, child, node, cursor, budget);
-            let shift = mi as f32 * TREE_DX - src.tree_ply(child) as f32 * TREE_DX;
+                layout_subtree(src, child, node, cursor, budget, dx);
+            let shift = mi as f32 * dx - src.tree_ply(child) as f32 * dx;
             if shift.abs() > f32::EPSILON {
                 for p in sub_points.iter_mut() {
                     p.pos[0] += shift;
@@ -167,7 +168,7 @@ pub fn layout(src: &dyn TreeSource) -> TreeLayout {
         }
     }
 
-    let width = TREE_MARGIN * 2.0 + (mainline.len() as f32 - 1.0).max(0.0) * TREE_DX;
+    let width = TREE_MARGIN * 2.0 + (mainline.len() as f32 - 1.0).max(0.0) * dx;
     let height = cursor + TREE_DY / 2.0;
     TreeLayout {
         points,
@@ -186,13 +187,14 @@ fn layout_subtree(
     parent: usize,
     y0: f32,
     budget: usize,
+    dx: f32,
 ) -> (Vec<TreePoint>, Vec<TreeEdge>, f32) {
     let mut points = Vec::new();
     let mut edges = vec![TreeEdge {
         parent,
         child: root,
     }];
-    let x = TREE_MARGIN + src.tree_ply(root) as f32 * TREE_DX;
+    let x = TREE_MARGIN + src.tree_ply(root) as f32 * dx;
 
     // Children first (pre-order), stacked from y0 downward; expansion stops
     // once `budget` nodes are placed (the rest collapse into this root's
@@ -213,7 +215,7 @@ fn layout_subtree(
             continue;
         }
         let sub_budget = budget.saturating_sub(1).saturating_sub(used);
-        let (mut sub, mut sub_edges, height) = layout_subtree(src, child, root, y, sub_budget);
+        let (mut sub, mut sub_edges, height) = layout_subtree(src, child, root, y, sub_budget, dx);
         used += sub.len();
         edges.append(&mut sub_edges);
         points.append(&mut sub);
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn opera_mainline_is_a_straight_line() {
         let b = board(OPERA);
-        let layout = layout(&b);
+        let layout = layout(&b, TREE_DX);
         // 33 plies + root = 34 nodes, all mainline, no sidelines.
         assert_eq!(b.nodes.len(), 34);
         assert_eq!(layout.points.len(), 34);
@@ -308,7 +310,7 @@ mod tests {
     #[test]
     fn sidelines_hang_below_their_branch() {
         let b = board(VAR_PGN);
-        let layout = layout(&b);
+        let layout = layout(&b, TREE_DX);
         // Every node is placed exactly once.
         assert_eq!(layout.points.len(), b.nodes.len());
         let mut seen: Vec<usize> = layout.points.iter().map(|p| p.node).collect();
@@ -414,7 +416,7 @@ mod tests {
             branches: 300,
             chain_len: 20,
         };
-        let layout = layout(&star);
+        let layout = layout(&star, TREE_DX);
         assert!(
             layout.points.len() <= MAX_TREE_NODES,
             "cap holds: {} points",
@@ -429,8 +431,8 @@ mod tests {
     #[test]
     fn layout_is_deterministic() {
         let b = board(VAR_PGN);
-        let a = layout(&b);
-        let c = layout(&b);
+        let a = layout(&b, TREE_DX);
+        let c = layout(&b, TREE_DX);
         assert_eq!(a, c, "same board => identical layout");
     }
 }
