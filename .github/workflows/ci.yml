@@ -63,6 +63,15 @@ jobs:
       - name: Tests (default features)
         run: cargo test
 
+      # DIAGNOSTIC (remove once the runner failure is understood): the suite
+      # fails on the runner with exit 101 but passes locally, and run logs
+      # need admin rights — so capture the full output to an artifact.
+      - name: Toolchain + dependency versions
+        run: |
+          cargo --version -v || cargo --version --verbose
+          rustc --version
+          cargo tree --features sound 2>/dev/null | grep -iE 'rodio|cpal|alsa|pulse' || true
+
       - name: Tests (sound feature)
         # Single-threaded on purpose: many tests isolate themselves by
         # setting the process-global PGNREADER_CONFIG env var, which races
@@ -70,16 +79,18 @@ jobs:
         # flakes CI). Locally the race happens to pass; in CI it does not.
         continue-on-error: true
         id: sound_tests
-        run: cargo test --features sound -- --test-threads=1 --nocapture
-
-      # DIAGNOSTIC (remove once the runner failure is understood): the suite
-      # fails on the runner with exit 101 but passes locally; run logs need
-      # admin rights, so surface the panic output and environment here.
-      - name: Diagnose sound-test failure
-        if: steps.sound_tests.outcome == 'failure'
         run: |
-          echo "::error::sound-feature tests failed on the runner"
-          ulimit -a || true
-          env | grep -iE 'alsa|pulse|audio|rodio|cpal' || echo "(no audio env vars)"
-          ls -la /dev/snd 2>/dev/null || echo "(no /dev/snd)"
-          exit 1
+          set -o pipefail
+          cargo test --features sound -- --test-threads=1 --nocapture 2>&1 | tee sound-tests.log || true
+
+      - name: Upload sound-test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sound-tests-log
+          path: sound-tests.log
+          if-no-files-found: warn
+
+      - name: Fail on sound-test failure
+        if: steps.sound_tests.outcome == 'failure'
+        run: exit 1
