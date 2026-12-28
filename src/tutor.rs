@@ -80,6 +80,13 @@ impl TutorSession {
         self.expected.get(self.cursor).map(String::as_str)
     }
 
+    /// The WHOLE expected line (every ply's SAN, in order) — what the
+    /// spaced-repetition schedule stores for the line (the library's
+    /// `lines` table keys on the sha256 of this sequence).
+    pub fn expected_sans(&self) -> Vec<String> {
+        self.expected.clone()
+    }
+
     /// The node index the cursor should sit on (the App keeps the board
     /// cursor in sync: root = index 0).
     pub fn cursor_node(&self) -> usize {

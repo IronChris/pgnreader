@@ -21,9 +21,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version marker (`PRAGMA user_version`). Bump + add a migration
-/// branch in `open_at` when the schema changes. Current: 2 (dashed
-/// `date_sort`; v1 databases are migrated in place).
-const SCHEMA_VERSION: i64 = 2;
+/// branch in `open_at` when the schema changes. Current: 3 (the `lines`
+/// spaced-repetition table; v1/v2 databases are migrated in place).
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
@@ -75,6 +75,31 @@ UPDATE games SET date_sort_iso =
 /// only runs the ALTER when the column is missing (a v2 database — new or
 /// already-migrated — must open without error).
 const DATE_SORT_ISO_COLUMN: &str = "date_sort_iso";
+
+/// The v3 addition: the `lines` table — one row per TRAINED LINE (a
+/// game's main line the user studies in trainer mode), carrying the
+/// spaced-repetition schedule (SM-2-style: ease factor, repetition count,
+/// the interval in days, and the due date). ADDITIVE ONLY — no existing
+/// table or column is touched, so a v1/v2 library migrates without its
+/// games changing. `line_hash` is the sha256 of the line's SAN sequence
+/// (dedup + identity); `last_result` is the most recent review outcome
+/// ("correct" | "wrong" | "revealed").
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS lines (
+    line_hash   TEXT PRIMARY KEY,
+    game_id     INTEGER NOT NULL,
+    line_text   TEXT NOT NULL,
+    ease        REAL NOT NULL DEFAULT 2.5,
+    reps        INTEGER NOT NULL DEFAULT 0,
+    interval_d  REAL NOT NULL DEFAULT 0,
+    due         TEXT NOT NULL,
+    last_review TEXT NOT NULL DEFAULT '',
+    last_result TEXT NOT NULL DEFAULT '',
+    lapses      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_lines_due ON lines(due);
+CREATE INDEX IF NOT EXISTS idx_lines_game ON lines(game_id);
+"#;
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
     let mut stmt = conn
@@ -155,6 +180,20 @@ pub struct ImportGame {
     pub game: crate::pgn::PgnGame,
 }
 
+/// One trained line's schedule row (see [`Library::due_lines`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineRow {
+    pub line_hash: String,
+    pub game_id: i64,
+    pub line_text: String,
+    pub ease: f64,
+    pub reps: i64,
+    pub interval_d: f64,
+    pub due: String,
+    pub last_result: String,
+    pub lapses: i64,
+}
+
 /// The persistent library. Open lazily (only when first imported into or
 /// read from) so a user who never touches it never creates the file.
 pub struct Library {
@@ -199,9 +238,12 @@ impl Library {
                 "CREATE INDEX IF NOT EXISTS idx_games_date_iso ON games(date_sort_iso)",
             )
             .map_err(|e| format!("library: date_sort_iso index: {}", e))?;
+            // v3: the trainer's `lines` table (additive — IF NOT EXISTS).
+            conn.execute_batch(SCHEMA_V3)
+                .map_err(|e| format!("library: creating lines table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version == 1 || version == SCHEMA_VERSION {
+        } else if version == 1 || version == 2 || version == SCHEMA_VERSION {
             // (v1 databases land here; so does an already-v2 re-open.)
             // v1 -> v2, AND the idempotent re-run for an already-v2
             // database: add the ISO column when missing (PRAGMA-guarded —
@@ -222,6 +264,10 @@ impl Library {
                 "CREATE INDEX IF NOT EXISTS idx_games_date_iso ON games(date_sort_iso)",
             )
             .map_err(|e| format!("library: date_sort_iso index: {}", e))?;
+            // v3: the trainer's `lines` table (additive — IF NOT EXISTS, so
+            // re-running on an already-v3 database is a no-op).
+            conn.execute_batch(SCHEMA_V3)
+                .map_err(|e| format!("library: creating lines table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version > SCHEMA_VERSION {
@@ -418,6 +464,156 @@ impl Library {
         self.conn
             .query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
             .map_err(|e| format!("library: count: {}", e))
+    }
+
+    // -- trainer lines (schema v3): spaced repetition over main lines -----
+
+    /// Register (or refresh) a trained line: the SAN sequence's sha256 is
+    /// its identity. A NEW line starts due immediately (due today); an
+    /// existing line keeps its schedule. `line_text` is the SAN sequence
+    /// joined with spaces (display/debug).
+    pub fn upsert_line(&mut self, game_id: i64, sans: &[String]) -> Result<(), String> {
+        if sans.is_empty() {
+            return Err("library: empty line".to_string());
+        }
+        let hash = content_sha256(&sans.join(" "));
+        let text = sans.join(" ");
+        let now = utc_now_rfc3339();
+        self.conn
+            .execute(
+                "INSERT INTO lines (line_hash, game_id, line_text, due) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(line_hash) DO UPDATE SET game_id = excluded.game_id, \
+                 line_text = excluded.line_text",
+                rusqlite::params![hash, game_id, text, now],
+            )
+            .map_err(|e| format!("library: upsert line: {}", e))?;
+        Ok(())
+    }
+
+    /// Record a review of a line and reschedule it (SM-2-style):
+    ///
+    /// - `correct`: reps+1, interval grows 1 -> 6 -> 14 -> then *ease;
+    ///   ease nudged up (capped at 3.0);
+    /// - `wrong` / `revealed`: the line LAPSES — reps reset to 0, interval
+    ///   to 0 (due again immediately), ease nudged down (floor 1.3),
+    ///   lapses+1.
+    ///
+    /// The due date is stored as an RFC3339 timestamp (lexicographically
+    /// comparable, like every other date column here).
+    pub fn review_line(&mut self, line_hash: &str, correct: bool) -> Result<(), String> {
+        let (ease, reps, interval, lapses): (f64, i64, f64, i64) = self
+            .conn
+            .query_row(
+                "SELECT ease, reps, interval_d, lapses FROM lines WHERE line_hash = ?1",
+                rusqlite::params![line_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("library: line lookup: {}", e))?
+            .ok_or_else(|| format!("library: no line {}", line_hash))?;
+        let (ease, reps, interval, lapses, result) = if correct {
+            let reps = reps + 1;
+            let interval = match reps {
+                1 => 1.0,
+                2 => 6.0,
+                _ => (interval * ease).max(1.0),
+            };
+            let ease = (ease + 0.1).min(3.0);
+            (ease, reps, interval, lapses, "correct")
+        } else {
+            ((ease - 0.2).max(1.3), 0, 0.0, lapses + 1, "wrong")
+        };
+        let due = days_from_now_rfc3339(interval);
+        self.conn
+            .execute(
+                "UPDATE lines SET ease = ?2, reps = ?3, interval_d = ?4, due = ?5, \
+                 last_review = ?6, last_result = ?7, lapses = ?8 WHERE line_hash = ?1",
+                rusqlite::params![
+                    line_hash,
+                    ease,
+                    reps,
+                    interval,
+                    due,
+                    utc_now_rfc3339(),
+                    result,
+                    lapses
+                ],
+            )
+            .map_err(|e| format!("library: review line: {}", e))?;
+        Ok(())
+    }
+
+    /// The lines due for review NOW (due <= now), soonest-due first —
+    /// the trainer's queue. `limit` caps the queue (0 = no cap).
+    pub fn due_lines(&self, limit: usize) -> Result<Vec<LineRow>, String> {
+        let now = utc_now_rfc3339();
+        let mut sql = String::from(
+            "SELECT line_hash, game_id, line_text, ease, reps, interval_d, due, \
+             last_result, lapses FROM lines WHERE due <= ?1 ORDER BY due, line_hash",
+        );
+        if limit > 0 {
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("library: due lines: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![now], |row| {
+                Ok(LineRow {
+                    line_hash: row.get(0)?,
+                    game_id: row.get(1)?,
+                    line_text: row.get(2)?,
+                    ease: row.get(3)?,
+                    reps: row.get(4)?,
+                    interval_d: row.get(5)?,
+                    due: row.get(6)?,
+                    last_result: row.get(7)?,
+                    lapses: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("library: due lines rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: due lines row: {}", e))?;
+        Ok(rows)
+    }
+
+    /// One line's schedule row by hash (None when the line is unknown).
+    pub fn line_row(&self, line_hash: &str) -> Result<Option<LineRow>, String> {
+        self.conn
+            .query_row(
+                "SELECT line_hash, game_id, line_text, ease, reps, interval_d, due, \
+                 last_result, lapses FROM lines WHERE line_hash = ?1",
+                rusqlite::params![line_hash],
+                |row| {
+                    Ok(LineRow {
+                        line_hash: row.get(0)?,
+                        game_id: row.get(1)?,
+                        line_text: row.get(2)?,
+                        ease: row.get(3)?,
+                        reps: row.get(4)?,
+                        interval_d: row.get(5)?,
+                        due: row.get(6)?,
+                        last_result: row.get(7)?,
+                        lapses: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("library: line row: {}", e))
+    }
+
+    /// How many lines are due now (the trainer's badge count).
+    pub fn due_count(&self) -> Result<usize, String> {
+        let now = utc_now_rfc3339();
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM lines WHERE due <= ?1",
+                rusqlite::params![now],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|c| c.max(0) as usize)
+            .map_err(|e| format!("library: due count: {}", e))
     }
 
     fn find_by_sha(&self, sha: &str) -> Result<Option<i64>, String> {
@@ -630,6 +826,19 @@ fn utc_now_rfc3339() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let (y, mo, d, h, mi, s) = unix_to_ymdhms(secs);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s)
+}
+
+/// An RFC3339 timestamp `days` (fractional) from now — the trainer's due
+/// dates. Same civil-from-days algorithm as [`unix_to_ymdhms`]; the
+/// fractional part keeps sub-day precision (a 0-day interval is "now").
+fn days_from_now_rfc3339(days: f64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+        + days * 86_400.0;
+    let (y, mo, d, h, mi, s) = unix_to_ymdhms(secs as u64);
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s)
 }
 
@@ -1011,7 +1220,7 @@ mod tests {
         let version: i64 = conn
             .pragma_update_only("user_version")
             .expect("read version");
-        assert_eq!(version, SCHEMA_VERSION, "migrated to v2");
+        assert_eq!(version, SCHEMA_VERSION, "migrated to the current schema");
         assert!(
             has_column(&conn, "games", "date_sort_iso").expect("column check"),
             "the ISO column was added"
@@ -1212,6 +1421,112 @@ mod tests {
             let reparsed = crate::pgn::parse(&exported).expect("reparse export");
             assert_eq!(reparsed[0].movetext, g.movetext);
         }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Schema v3: the trainer's `lines` table — upsert (identity by the
+    /// SAN sequence's hash), the SM-2-style schedule (1 -> 6 -> ~15 days
+    /// on correct runs, lapse-to-now on a miss), the due queue, and the
+    /// ADDITIVE migration from a v1 database (games untouched, lines
+    /// table added, idempotent re-run).
+    #[test]
+    fn trainer_lines_schedule_and_v3_migration() {
+        // --- the schedule on a fresh (v3) library -------------------------
+        let (mut lib, path) = temp_lib("trainer");
+        let game_id = lib.store_game(ONE_GAME, "test").expect("store");
+        let sans: Vec<String> = ["e4", "e5", "Nf3", "Nc6"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        lib.upsert_line(game_id, &sans).expect("upsert");
+        // A new line is due immediately.
+        assert_eq!(lib.due_count().expect("due count"), 1);
+        let due = lib.due_lines(0).expect("due");
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].line_text, "e4 e5 Nf3 Nc6");
+        assert_eq!(due[0].game_id, game_id);
+        // Upserting the SAME line again is a no-op for the schedule (it
+        // stays due); a DIFFERENT line is a second row.
+        lib.upsert_line(game_id, &sans).expect("re-upsert");
+        assert_eq!(lib.due_count().expect("due count 2"), 1);
+        let other: Vec<String> = ["d4", "d5"].iter().map(|s| s.to_string()).collect();
+        lib.upsert_line(game_id, &other).expect("upsert other");
+        assert_eq!(lib.due_count().expect("due count 3"), 2);
+
+        // A correct review: reps 1, interval 1 day -> NOT due anymore.
+        let hash = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(sans.join(" ").as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<String>()
+        };
+        lib.review_line(&hash, true).expect("review correct");
+        assert_eq!(
+            lib.due_count().expect("due after correct"),
+            1,
+            "the other line"
+        );
+        // Second correct: interval 6 days. Third: ~6 * ease (>= 6).
+        lib.review_line(&hash, true).expect("review 2");
+        lib.review_line(&hash, true).expect("review 3");
+        let row = lib.line_row(&hash).expect("row").expect("the line exists");
+        assert!(row.interval_d >= 6.0, "interval grew: {}", row.interval_d);
+        assert_eq!(row.reps, 3);
+        // A MISS lapses the line: due again immediately, ease down.
+        lib.review_line(&hash, false).expect("review wrong");
+        let due = lib.due_lines(0).expect("due after lapse");
+        assert!(
+            due.iter().any(|r| r.line_hash == hash),
+            "lapsed line is due again"
+        );
+        let row = lib.line_row(&hash).expect("row").unwrap();
+        assert_eq!(row.reps, 0);
+        assert_eq!(row.interval_d, 0.0);
+        // The ease DROPPED from its pre-lapse value (2.5 + 3 correct
+        // reviews nudged it up to 2.8; the lapse pulls it back down).
+        assert!(row.ease < 2.8, "ease dropped: {}", row.ease);
+        assert_eq!(row.lapses, 1);
+        // Reviewing an unknown line is an error, not a panic.
+        assert!(lib.review_line("nope", true).is_err());
+        std::fs::remove_file(&path).ok();
+
+        // --- the v1 -> v3 migration is additive ---------------------------
+        let path = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-v3mig-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = Connection::open(&path).expect("open v1 db");
+            conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+            conn.pragma_update_only_set("user_version", 1)
+                .expect("version 1");
+            conn.execute(
+                "INSERT INTO games (pgn, imported_at, source, white, black, result, content_sha) \
+                 VALUES (?1, '2026-01-01T00:00:00Z', 'import', 'A', 'B', '1-0', 'seed')",
+                rusqlite::params![ONE_GAME],
+            )
+            .expect("seed row");
+        }
+        {
+            let mut lib = Library::open_at(&path).expect("migrate v1 -> v3");
+            assert_eq!(lib.count().unwrap(), 1, "the game survived");
+            // The lines table exists and is usable.
+            lib.upsert_line(1, &sans).expect("upsert after migration");
+            assert_eq!(lib.due_count().unwrap(), 1);
+        }
+        // Idempotent re-run: nothing changes, no error.
+        {
+            let lib = Library::open_at(&path).expect("re-open v3");
+            assert_eq!(lib.count().unwrap(), 1);
+            assert_eq!(lib.due_count().unwrap(), 1);
+        }
+        let conn = Connection::open(&path).expect("reopen");
+        let version: i64 = conn.pragma_update_only("user_version").expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
         std::fs::remove_file(&path).ok();
     }
 }

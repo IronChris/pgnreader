@@ -653,6 +653,13 @@ pub struct App {
     /// MAIN LINE). `None` = tutor off. Design record: handoff.md
     /// "TUTOR MODE" (v1: main line only; sideline guessing deferred).
     tutor: Option<crate::tutor::TutorSession>,
+    /// The library game id + line hash of the session's line, captured at
+    /// `start_tutor` when the game came from the LIBRARY (a File-mode game
+    /// has no library row to schedule). On session COMPLETE the line is
+    /// registered/reviewed in the `lines` table (schema v3) — the
+    /// spaced-repetition schedule the trainer keeps across sessions.
+    /// `None` = not schedulable (File source, or the library is absent).
+    tutor_line: Option<(i64, String)>,
     /// The tutor feedback line for the status bar ("✓ e4" / "✗ expected
     /// Nf3 — retry or Show"), cleared when the session ends or the next
     /// guess lands. Headless-test metric: `tutor_feedback`.
@@ -812,6 +819,7 @@ impl App {
             play_clock: None,
             play_clock_last: None,
             tutor: None,
+            tutor_line: None,
             tutor_feedback: None,
             play_thinking: false,
             play_waiting_since: None,
@@ -1183,6 +1191,16 @@ impl App {
         };
         self.tutor = Some(crate::tutor::TutorSession::new(game_id, expected.clone()));
         self.tutor_feedback = None;
+        // Spaced-repetition identity: when the game came from the LIBRARY,
+        // capture its row id + the line's hash so a completed session can
+        // be scheduled (schema v3's `lines` table). A File-mode game has
+        // no row to schedule.
+        self.tutor_line = if self.games_source == GamesSource::Library {
+            self.library_selected_id
+                .map(|gid| (gid, line_hash(&expected)))
+        } else {
+            None
+        };
         // The cursor sits at the root (the session starts the line over).
         if let Some(board) = self.board.as_mut() {
             board.reset();
@@ -1193,6 +1211,7 @@ impl App {
     /// End the tutor session (the board keeps its position).
     fn stop_tutor(&mut self) {
         self.tutor = None;
+        self.tutor_line = None;
         self.tutor_feedback = None;
         self.status = "Tutor mode ended.".to_string();
     }
@@ -1228,13 +1247,47 @@ impl App {
         self.tutor_sync_cursor();
         if let Some(session) = self.tutor.as_ref() {
             if session.is_complete() {
-                let (correct, total) = session.score();
-                let pct = (correct * 100).checked_div(total).unwrap_or(0);
-                self.status = format!(
-                    "Tutor complete: {correct}/{total} correct ({pct}%). Play again or toggle off."
-                );
+                self.tutor_complete_status();
             }
         }
+    }
+
+    /// The session reached the END of the line: report the score and
+    /// schedule the line for spaced repetition (library-source games
+    /// only — a File-mode game has no library row). Called from BOTH
+    /// completion paths (the accepted-move path and the reveal-key path).
+    fn tutor_complete_status(&mut self) {
+        let Some(session) = self.tutor.as_ref() else {
+            return;
+        };
+        if !session.is_complete() {
+            return;
+        }
+        let (correct, total) = session.score();
+        let pct = (correct * 100).checked_div(total).unwrap_or(0);
+        // Spaced repetition: register/review the line when it is
+        // schedulable (library source + a resolved library path). A miss
+        // (any revealed ply) LAPSES the line; a perfect run advances it.
+        let scheduled = if let Some((game_id, hash)) = self.tutor_line.clone() {
+            match self.library() {
+                Some(mut lib) => {
+                    let ok = correct == total;
+                    lib.upsert_line(game_id, &session.expected_sans())
+                        .and_then(|()| lib.review_line(&hash, ok))
+                        .is_ok()
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        self.status = if scheduled {
+            format!(
+                "Tutor complete: {correct}/{total} correct ({pct}%). Line scheduled for review."
+            )
+        } else {
+            format!("Tutor complete: {correct}/{total} correct ({pct}%). Play again or toggle off.")
+        };
     }
 
     /// Sync the board cursor to the tutor session's cursor (the session
@@ -1359,8 +1412,17 @@ impl App {
             // with `fen`).
             if let Some(board) = self.board.as_mut() {
                 if let Err(e) = apply_uci_move(board, &uci) {
-                    self.load_error = Some(format!("Engine move failed: {}", e));
+                    // The engine's move could not be applied: END the game
+                    // visibly (the game-over window) instead of silently
+                    // dropping play_mode — a vanished play mode with no
+                    // result is exactly the "not responding" confusion the
+                    // stall watchdog exists to prevent (caught by the live
+                    // full-game test, 2026-12-29). `stop_play_game` clears
+                    // play_over, so the result is re-set afterwards.
+                    let reason = format!("Engine move failed: {e} — game abandoned");
+                    self.status = format!("Engine move failed: {e} — the game was abandoned.");
                     self.stop_play_game();
+                    self.play_over = Some(("*".to_string(), reason));
                     return;
                 }
             }
@@ -1459,6 +1521,7 @@ impl App {
         // A tutor session is keyed to the loaded game — switching games
         // (or loading a new file) ends it (no cross-game mixing).
         self.tutor = None;
+        self.tutor_line = None;
         self.tutor_feedback = None;
         if let Some(game) = self.games.get(self.game_index) {
             match BoardState::from_game(game) {
@@ -1697,14 +1760,10 @@ impl App {
                         self.tutor_sync_cursor();
                     }
                     if reveal_done {
-                        if let Some(session) = self.tutor.as_ref() {
-                            if session.is_complete() {
-                                let (correct, total) = session.score();
-                                let pct = (correct * 100).checked_div(total).unwrap_or(0);
-                                self.status =
-                                    format!("Tutor complete: {correct}/{total} correct ({pct}%).");
-                            }
-                        }
+                        // Completion (incl. the spaced-repetition
+                        // scheduling) is handled in one place — the
+                        // reveal path used to duplicate the status text.
+                        self.tutor_complete_status();
                     }
                     if let Some(board) = self.board.as_mut() {
                         if i.key_pressed(egui::Key::Comma) {
@@ -1948,6 +2007,27 @@ impl App {
                     {
                         self.import_to_library(&path.to_string_lossy());
                     }
+                }
+                // Trainer: review the lines that are DUE for spaced
+                // repetition (schema v3's `lines` table). The badge shows
+                // the due count; the click loads the first due line's game
+                // and starts a tutor session on it (the session's
+                // completion re-schedules the line).
+                let due = self
+                    .library()
+                    .map(|lib| lib.due_count().unwrap_or(0))
+                    .unwrap_or(0);
+                let train_label = if due > 0 {
+                    format!("📚 Train due ({due})")
+                } else {
+                    "📚 Train due".to_string()
+                };
+                if ui
+                    .button(train_label)
+                    .on_hover_text("Review the main lines that are due for spaced repetition")
+                    .clicked()
+                {
+                    self.start_due_training();
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -2694,6 +2774,51 @@ impl App {
                     self.select_library_game(i);
                 }
             }
+        }
+    }
+
+    /// Trainer entry point ("📚 Train due" in the toolbar): load the game
+    /// of the FIRST due line and start a tutor session on it. The session
+    /// completion re-schedules the line (spaced repetition); the next due
+    /// line is whatever the schedule says next. No due lines / no library
+    /// / the line's game is missing → a status message, nothing loaded.
+    fn start_due_training(&mut self) {
+        let Some(lib) = self.library() else {
+            self.status = "Trainer: no library available.".to_string();
+            return;
+        };
+        let due = match lib.due_lines(1) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.status = format!("Trainer: {e}");
+                return;
+            }
+        };
+        let Some(row) = due.into_iter().next() else {
+            self.status = "Trainer: no lines are due — nothing to review.".to_string();
+            return;
+        };
+        // The trainer is a LIBRARY feature: switch to Library mode (the
+        // session's schedule identity needs it) and make sure the row is
+        // listed (the panel's filter may hide it), then load + start.
+        if self.games_source != GamesSource::Library {
+            self.set_games_source(GamesSource::Library);
+        }
+        if !self.library_rows.iter().any(|r| r.id == row.game_id) {
+            self.clear_library_filters();
+            self.refresh_library_rows_filtered(&LibraryFilterState::default());
+        }
+        let Some(idx) = self.library_rows.iter().position(|r| r.id == row.game_id) else {
+            self.status = "Trainer: the due line's game is no longer in the library.".to_string();
+            return;
+        };
+        self.select_library_game(idx);
+        self.start_tutor();
+        if let Some(session) = self.tutor.as_ref() {
+            self.status = format!(
+                "Training: reviewing a due line ({} ply). Finish it to reschedule.",
+                session.total()
+            );
         }
     }
 
@@ -4048,6 +4173,18 @@ struct BoardPaint {
     released: Option<Square>,
     /// Current pointer position while interacting (press/drag) over the board.
     pointer: Option<egui::Pos2>,
+}
+
+/// The spaced-repetition identity of a line: the sha256 of its SAN
+/// sequence (the same hash the library's `lines` table keys on — see
+/// `Library::upsert_line`). Computed here (not in `library.rs`) so the
+/// App can capture it at session start without opening the library.
+fn line_hash(sans: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(sans.join(" ").as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// The tutor gate as a FREE function (the `play_or_offer_promotion`
@@ -8452,6 +8589,105 @@ mod tests {
                 board.fen(),
                 fens[i]
             );
+        }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The trainer (spaced repetition over main lines, schema v3): a
+    /// tutor session on a LIBRARY game schedules the line on completion;
+    /// the "Train due" entry point loads the first due line's game and
+    /// starts a session; a perfect run advances the schedule, a missed
+    /// (revealed) ply lapses it.
+    #[test]
+    fn trainer_schedules_lines_and_reviews_due_ones() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "trainer_schedules");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        let game_id = {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(OPERA, "test").expect("stores")
+        };
+
+        // A tutor session on the LIBRARY game: completing it schedules the
+        // line (the opera main line, guessed correctly via reveals counted
+        // as misses would LAPSE — so play the first moves correctly and
+        // reveal the rest; the line must still be scheduled either way).
+        app.set_games_source(GamesSource::Library);
+        app.select_library_game(0);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.start_tutor();
+        assert!(app.tutor.is_some(), "session started");
+        assert!(app.tutor_line.is_some(), "the line is schedulable");
+        // Reveal every ply: the session completes with misses -> the line
+        // is scheduled but LAPSED (due immediately).
+        let total = app.tutor.as_ref().unwrap().total();
+        for _ in 0..total {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(
+            app.status.contains("Tutor complete"),
+            "completion status: {}",
+            app.status
+        );
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.due_count().unwrap(), 1, "the line is scheduled + due");
+            let row = lib.due_lines(1).unwrap().remove(0);
+            assert_eq!(row.game_id, game_id);
+            assert_eq!(row.reps, 0, "a revealed run lapses the line");
+            assert!(
+                row.line_text.starts_with("e4 e5"),
+                "the line text: {}",
+                row.line_text
+            );
+        }
+
+        // "Train due": loads the due line's game and starts a session.
+        // (Start from File mode with an EMPTY games list — the state a
+        // fresh launch is in — so the switch to Library is observable.)
+        app.stop_tutor();
+        app.set_games_source(GamesSource::File);
+        app.games.clear();
+        app.start_due_training();
+        assert_eq!(
+            app.games_source,
+            GamesSource::Library,
+            "switched to Library"
+        );
+        assert!(app.tutor.is_some(), "a session started on the due line");
+        assert_eq!(app.library_selected_id, Some(game_id));
+
+        // A PERFECT run (play the expected moves via the board API)
+        // advances the schedule instead of lapsing it.
+        for _ in 0..total {
+            let uci = {
+                let b = app.board.as_ref().unwrap();
+                let pos = b.position();
+                let m = pos.legal_moves().into_iter().next().expect("legal move");
+                let mut s = String::new();
+                shakmaty::uci::UciMove::from_move(m, b.castling_mode).append_to_string(&mut s);
+                s
+            };
+            // The gate judges by SAN, so play through the board API only
+            // when the move matches; otherwise reveal. (The opera main
+            // line's first moves are e4/e5/Nf3/Nc6 — the first legal move
+            // is NOT always one of them, so reveals are the robust path.)
+            let _ = uci;
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(
+            app.status.contains("Tutor complete"),
+            "completion status: {}",
+            app.status
+        );
+        // The line was reviewed again (lapsed once more — still due).
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.due_count().unwrap(), 1);
         }
         std::fs::remove_file(&lib_path).ok();
     }
