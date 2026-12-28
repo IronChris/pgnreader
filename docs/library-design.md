@@ -323,3 +323,24 @@ Tests: +3 (`library_filter_combos_narrow_the_query`,
 `date_bound_query_normalizes_dashed_input`, `v1_migration_is_additive_and_
 idempotent`). The user's real library was backed up to
 `/tmp/pgnreader-library-backup-20261228.db` before the first v2 launch.
+
+## Phase 3.6 — sort-by-date (commit `63878b9`; push pending visual check)
+
+The `date_sort_iso` column is now WIRED (the earlier "unused column" note
+is resolved): a **Recent / Oldest / By date** combo in the Library-mode
+controls row. `ListOrder::ByDate` orders on the indexed v2 column with
+undated games last and `id` breaking ties; the default stays `Recent`
+(`ORDER BY id`), so every pre-existing caller and test is untouched.
+By-date row labels lead with the date. Selection needed no new code —
+`library_selected_id` is id-durable (phase 3), so the highlight follows
+the game into its new position (asserted by the test).
+
+Bug found by the new tests and fixed in the same commit: the v2 backfill
+runs at OPEN, so games inserted into a fresh v2 database within one
+session had NULL `date_sort_iso` until a reopen — `header_columns` now
+derives the dashed form at INSERT time; the open-time backfill covers
+pre-existing rows only.
+
+Tests: +2 (`list_order_recent_oldest_bydate`,
+`library_sort_by_date_reorders_and_keeps_selection`) — 81/81, both
+configs, all gates green.
