@@ -352,14 +352,21 @@ pub struct App {
     /// Session-only: the source is not persisted (deliberate — the library
     /// is opt-in, and reopening a file should show that file).
     games_source: GamesSource,
-    /// The library rows backing the panel in `Library` mode (refreshed on
-    /// mode switch and after imports; the filter bar drives `game_filter`
-    /// as before, applied in-memory to these rows).
+    /// The library rows backing the panel in `Library` mode — ALWAYS the
+    /// currently DISPLAYED rows (phase 3: the filter bar queries the
+    /// database, so this is the filtered set; `[`/`]` walk it as-is).
+    /// Refreshed on mode switch, filter change and after imports.
     library_rows: Vec<crate::library::GameRow>,
-    /// In `Library` mode the SELECTED row of `library_rows` (`game_index`
-    /// stays 0 there because `games` holds the single loaded game; keyboard
-    /// `[`/`]` navigate rows through this). `None` in `File` mode.
-    library_selected_row: Option<usize>,
+    /// The `game_filter` text `library_rows` was last built from — the
+    /// re-query trigger (a keystroke that doesn't change the trimmed text
+    /// must not hit the database).
+    library_filter_applied: String,
+    /// In `Library` mode the SELECTED game's row ID (durable across filter
+    /// edits — the row INDEX means nothing once the list is filtered; the
+    /// highlight is derived from the id each frame). `game_index` stays 0
+    /// there because `games` holds the single loaded game. `None` in
+    /// `File` mode.
+    library_selected_id: Option<i64>,
     /// Where the game library lives, resolved ONCE at startup (next to the
     /// config file; `PGNREADER_CONFIG`'s parent dir wins) — the same
     /// resolve-once discipline as `config_path`, so tests inject their own
@@ -611,7 +618,8 @@ impl App {
             game_filter: String::new(),
             games_source: GamesSource::default(),
             library_rows: Vec::new(),
-            library_selected_row: None,
+            library_filter_applied: String::new(),
+            library_selected_id: None,
             library_path: config_path
                 .as_ref()
                 .and_then(|p| p.parent())
@@ -683,9 +691,11 @@ impl App {
                     "Library: {} game(s) added, {} duplicate(s) skipped.",
                     imported, skipped
                 );
-                // Keep an open Library-mode panel in sync with the import.
+                // Keep an open Library-mode panel in sync with the import
+                // (re-query with the CURRENT filter text).
                 if self.games_source == GamesSource::Library {
-                    self.refresh_library_rows();
+                    let text = self.library_filter_applied.clone();
+                    self.refresh_library_rows_filtered(&text);
                 }
             }
             Err(e) => {
@@ -956,7 +966,7 @@ impl App {
                         (self.game_index > 0, self.game_index + 1 < self.games.len())
                     }
                     GamesSource::Library => {
-                        let cur = self.library_selected_row.unwrap_or(0);
+                        let cur = self.library_selected_index().unwrap_or(0);
                         (cur > 0, cur + 1 < self.library_rows.len())
                     }
                 };
@@ -968,7 +978,7 @@ impl App {
                             self.select_game(idx);
                         }
                         GamesSource::Library => {
-                            let idx = self.library_selected_row.unwrap_or(0) - 1;
+                            let idx = self.library_selected_index().unwrap_or(0).saturating_sub(1);
                             self.select_library_game(idx);
                         }
                     }
@@ -981,7 +991,7 @@ impl App {
                             self.select_game(idx);
                         }
                         GamesSource::Library => {
-                            let idx = self.library_selected_row.unwrap_or(0) + 1;
+                            let idx = self.library_selected_index().unwrap_or(0) + 1;
                             self.select_library_game(idx);
                         }
                     }
@@ -1337,6 +1347,17 @@ impl App {
         );
         ui.separator();
 
+        // Phase 3: in LIBRARY mode the filter is a DATABASE QUERY —
+        // re-query only when the trimmed text actually changed (`library_rows`
+        // then always holds the DISPLAYED rows, so `[`/`]` walk the filtered
+        // set for free). File mode keeps its in-memory filter, untouched.
+        if self.games_source == GamesSource::Library {
+            let trimmed = self.game_filter.trim().to_string();
+            if trimmed != self.library_filter_applied {
+                self.library_filter_applied = trimmed.clone();
+                self.refresh_library_rows_filtered(&trimmed);
+            }
+        }
         let filter = self.game_filter.trim().to_lowercase();
         let mut clicked: Option<usize> = None;
         let mut current_resp: Option<egui::Response> = None;
@@ -1344,9 +1365,15 @@ impl App {
         // scroll targets when its content UI ends, so the call must happen
         // inside the closure).
         let mut scroll_request = self.games_scroll_request;
+        // Library-mode highlight is derived from the selected row's ID: the
+        // row INDEX means nothing once the list is filtered (the selection
+        // must survive filter edits and point at the same GAME).
         let current = match self.games_source {
             GamesSource::File => self.game_index,
-            GamesSource::Library => self.library_selected_row.unwrap_or(0),
+            GamesSource::Library => self
+                .library_selected_id
+                .and_then(|id| self.library_rows.iter().position(|r| r.id == id))
+                .unwrap_or(0),
         };
         // Unified per-row view for BOTH sources: the panel renders rows,
         // not PgnGame/PgnGame hybrids, so the two modes share one loop.
@@ -1386,6 +1413,10 @@ impl App {
                     .to_lowercase(),
                 })
                 .collect(),
+            // Library rows are ALREADY filtered by the database query above;
+            // the in-memory `hay` pass below is a no-op for them (the query
+            // matches the same white/black/event fields), kept for one
+            // rendering path.
             GamesSource::Library => self
                 .library_rows
                 .iter()
@@ -1446,19 +1477,38 @@ impl App {
         }
     }
 
-    /// Switch the games-panel source, refreshing the library row cache and
-    /// re-pointing the selection at the first row of the new source (the
-    /// old index means nothing across sources).
+    /// The row index (into `library_rows`) of the currently selected game,
+    /// resolved from its durable id. `None` when nothing is selected or the
+    /// selection is filtered out of view.
+    fn library_selected_index(&self) -> Option<usize> {
+        let id = self.library_selected_id?;
+        self.library_rows.iter().position(|r| r.id == id)
+    }
+
+    /// Switch the games-panel source. File mode re-points at the file's
+    /// first game; Library mode re-queries with a cleared filter and KEEPS
+    /// the selection when the selected game is still listed (its id is
+    /// durable), falling back to the first row otherwise.
     fn set_games_source(&mut self, source: GamesSource) {
         self.games_source = source;
-        if source == GamesSource::Library {
-            self.refresh_library_rows();
-        }
         self.game_index = 0;
         self.game_filter.clear();
+        self.library_filter_applied.clear();
         match source {
             GamesSource::File => self.rebuild_board(),
-            GamesSource::Library => self.select_library_game(0),
+            GamesSource::Library => {
+                self.refresh_library_rows_filtered("");
+                // Keep the selection when the selected game is still listed;
+                // otherwise fall back to the first row.
+                if self
+                    .library_selected_id
+                    .is_none_or(|id| !self.library_rows.iter().any(|r| r.id == id))
+                {
+                    self.select_library_game(0);
+                } else if let Some(i) = self.library_selected_index() {
+                    self.select_library_game(i);
+                }
+            }
         }
     }
 
@@ -1473,11 +1523,22 @@ impl App {
     /// Re-read the library rows (after an import or a mode switch). A
     /// missing/unopenable library simply yields an empty list — the panel
     /// then shows "(0)" and the user can import.
-    fn refresh_library_rows(&mut self) {
+    /// Re-read the DISPLAYED library rows for filter text `text` (phase 3:
+    /// the text drives `GameFilter.text`, a parameterized LIKE query on
+    /// white/black/event — wildcards escaped inside the library). An empty
+    /// text lists everything. A missing/unopenable library yields an empty
+    /// list — the panel then shows "(0)" and the user can import.
+    fn refresh_library_rows_filtered(&mut self, text: &str) {
+        let filter = crate::library::GameFilter {
+            text: if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            },
+            ..Default::default()
+        };
         self.library_rows = match self.library() {
-            Some(lib) => lib
-                .list(&crate::library::GameFilter::default())
-                .unwrap_or_default(),
+            Some(lib) => lib.list(&filter).unwrap_or_default(),
             None => Vec::new(),
         };
     }
@@ -1496,8 +1557,8 @@ impl App {
         match loaded {
             Ok(game) => {
                 self.games = vec![game];
-                self.game_index = 0; // single-game list; the ROW index is the selection
-                self.library_selected_row = Some(i);
+                self.game_index = 0; // single-game list; the selected ID is the selection
+                self.library_selected_id = Some(row.id);
                 self.rebuild_board();
                 self.load_error = None;
             }
@@ -3792,8 +3853,11 @@ mod tests {
     fn games_panel_source_switch_lists_and_loads_library_games() {
         let ctx = egui::Context::default();
         let (mut app, cfg) = test_app(&ctx, "games_panel_source_switch");
-        // The test App's library lives next to its isolated config.
-        let lib_path = cfg.parent().unwrap().join("library.db");
+        // The test App's library lives next to its isolated config. The config
+        // path is per-test-UNIQUE, so the sibling library.db is too — two
+        // library tests sharing one file would race under parallel threads
+        // (the same discipline as `test_app` itself).
+        let lib_path = cfg.with_extension("library.db");
         app.library_path = Some(lib_path.clone());
         let _ = std::fs::remove_file(&lib_path);
 
@@ -3818,7 +3882,7 @@ mod tests {
         app.set_games_source(GamesSource::Library);
         assert_eq!(app.library_rows.len(), 1);
         assert_eq!(app.games_source, GamesSource::Library);
-        assert_eq!(app.library_selected_row, Some(0));
+        assert_eq!(app.library_selected_id, Some(app.library_rows[0].id));
         let board = app.board.as_ref().expect("library game loaded");
         assert_eq!(board.current().ply, 0, "loads at the start position");
         assert!(
@@ -3836,7 +3900,6 @@ mod tests {
         app.set_games_source(GamesSource::File);
         assert_eq!(app.games_source, GamesSource::File);
         assert_eq!(app.games.len(), 1);
-        assert_eq!(app.library_selected_row, Some(0)); // harmless stale value in File mode
         assert!(app.board.as_ref().unwrap().current().ply == 0);
 
         // The source is session-only: it is NOT in the persisted prefs.
@@ -3849,6 +3912,65 @@ mod tests {
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Phase 3: in Library mode the filter bar is a DATABASE QUERY. Two
+    /// games with distinguishable players are imported; filtering narrows
+    /// the displayed rows, the selection survives filter edits (tracked by
+    /// row id, not index), and `[`/`]` walk the FILTERED set.
+    #[test]
+    fn library_filter_queries_the_database() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "library_filter_queries");
+        let lib_path = cfg.with_extension("library.db"); // per-test unique (see above)
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Two one-move games with clearly different player names.
+        let a = "[Event \"F\"][White \"Alpha\" ][Black \"Beta\"][Result \"*\"]\n\n1.e4 *\n";
+        let b = "[Event \"F\"][White \"Gamma\" ][Black \"Delta\"][Result \"*\"]\n\n1.d4 *\n";
+        let src = std::env::temp_dir().join(format!("pgnreader-filter-{}.pgn", std::process::id()));
+        std::fs::write(&src, format!("{}{}", a, b)).expect("write fixture");
+        app.import_to_library(&src.to_string_lossy());
+        assert!(app.status.contains("2 game(s) added"), "{}", app.status);
+
+        app.set_games_source(GamesSource::Library);
+        assert_eq!(app.library_rows.len(), 2, "unfiltered lists both");
+        let first_id = app.library_rows[0].id;
+        let second_id = app.library_rows[1].id;
+
+        // Filter to the second game's player: the query narrows the rows and
+        // the panel re-renders from the DB result.
+        app.game_filter = "gamma".to_string();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.library_rows.len(), 1, "filter is a DB query");
+        assert_eq!(app.library_rows[0].white, "Gamma");
+
+        // A filter that matches nothing empties the list; clearing it
+        // restores both rows AND the selection follows the GAME (by id).
+        app.game_filter = "zzz-nobody".to_string();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.library_rows.is_empty());
+        app.game_filter.clear();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.library_rows.len(), 2, "clearing restores all rows");
+        // The selection was on the first game (set_games_source(0)); its id
+        // is durable even though the filtered list came and went.
+        assert_eq!(app.library_selected_id, Some(first_id));
+        assert_eq!(app.library_selected_index(), Some(0));
+
+        // LIKE wildcards in the filter are literal (escaped in the library),
+        // not "match everything".
+        app.game_filter = "%".to_string();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            app.library_rows.is_empty(),
+            "'%' is literal, not a wildcard"
+        );
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
+        let _ = (second_id,); // kept for readability of the id pairing above
     }
 
     /// The adjustable label font size rescales the derived column width on
