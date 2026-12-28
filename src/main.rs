@@ -131,7 +131,55 @@ fn selftest() -> eframe::Result<()> {
         println!("library: round-trip ok (store/list/load/export/reparse)");
     }
 
-    // 5. engine (optional)
+    // 5. chess960 round-trip (night session 2026-12-28, task T4): a random
+    //    960 start replays through a tagged [FEN] game (the same path the
+    //    "Chess960" play-game entry point uses) — the position survives the
+    //    FEN round-trip and the game is detected as 960.
+    {
+        let mut rng: u32 = 0x5EED_1234; // deterministic — the selftest must not vary
+        let start = board::random_chess960_chess(&mut || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            (rng >> 24) as u8
+        });
+        let fen =
+            shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Legal).to_string();
+        let game = pgn::parse(&format!(
+            "[Event \"selftest 960\"][Variant \"Chess960\"][FEN \"{}\"]\n\n*\n",
+            fen
+        ))
+        .expect("selftest: parse 960 fixture")
+        .remove(0);
+        assert!(game.is_chess960(), "selftest: 960 tag detected");
+        let b = board::BoardState::from_game(&game).expect("selftest: 960 replay");
+        assert_eq!(
+            b.fen(),
+            fen,
+            "selftest: the 960 position survives the FEN round-trip"
+        );
+        println!("chess960: round-trip ok ({})", fen);
+    }
+
+    // 6. clock + tutor smoke checks (night session 2026-12-28, task T4):
+    //    pure-logic sanity of the two newest modules, no engine/egui.
+    {
+        let mut c = clock::ClockState::new(300.0, 0.0);
+        c.tick(shakmaty::Color::White, 5.0);
+        assert_eq!(c.white, 295.0);
+        assert_eq!(c.format(shakmaty::Color::White), "4:55");
+        c.tick(shakmaty::Color::White, 1000.0);
+        assert!(c.flagged(shakmaty::Color::White), "selftest: flag fall");
+        let mut t = tutor::TutorSession::new("selftest", vec!["e4".into(), "e5".into()]);
+        assert_eq!(t.submit("e4"), tutor::Outcome::Correct);
+        assert_eq!(t.submit("d5"), tutor::Outcome::Wrong);
+        t.reveal();
+        assert!(t.is_complete());
+        assert_eq!(t.score(), (1, 2));
+        println!("clock + tutor: smoke ok");
+    }
+
+    // 7. engine (optional)
     match engine::Engine::find_binary() {
         None => println!("engine: no stockfish binary found, skipping"),
         Some(binary) => {
