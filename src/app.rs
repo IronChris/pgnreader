@@ -7113,9 +7113,13 @@ mod tests {
             app.board.as_ref().unwrap().current().san.as_deref(),
             Some("e4")
         );
-        // Wait (up to ~20 s of frames) for the engine's reply.
+        // Wait for the engine's reply — bounded by WALL CLOCK, not a frame
+        // count: the engine worker runs on real time while headless frames
+        // run in microseconds (a fixed count can expire before the search
+        // has had a millisecond — see the eval-bar wait below).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut plies = 1;
-        for _ in 0..400 {
+        while std::time::Instant::now() < deadline {
             run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
             plies = app.board.as_ref().unwrap().path.len();
             if plies >= 2 {
@@ -7160,9 +7164,11 @@ mod tests {
             app.board.as_ref().unwrap().current().san.as_deref(),
             Some("e4")
         );
-        // The engine must STILL reply despite the analysis loop running.
+        // The engine must STILL reply despite the analysis loop running
+        // (wall-clock bound — same reason as the eval-bar wait below).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut plies = 1;
-        for _ in 0..400 {
+        while std::time::Instant::now() < deadline {
             run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
             plies = app.board.as_ref().unwrap().path.len();
             if plies >= 2 {
@@ -7175,10 +7181,17 @@ mod tests {
             plies
         );
         // The USER-VISIBLE ask: with the dedicated play engine running,
-        // the ANALYSIS engine keeps the eval bar live during play — give
-        // the analysis search time to complete and require the snapshot
-        // to update (depth > 0) while the play game is live.
-        for _ in 0..200 {
+        // the ANALYSIS engine keeps the eval bar live during play.
+        //
+        // GOTCHA (found 2026-12-28, user-reported play-mode hang): the
+        // engine's worker thread runs on REAL wall-clock time, but these
+        // headless frames run in microseconds — a fixed frame count can
+        // burn all 200 iterations before the analysis search has had a
+        // single millisecond to produce output (the snapshot even lags:
+        // its FEN only fills in once the worker starts the search). The
+        // wait below is therefore bounded by WALL CLOCK, not frames.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
             run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
             if app.engine_info.depth > 0 {
                 break;
