@@ -444,6 +444,45 @@ impl BoardState {
         Fen::from_position(self.position(), EnPassantMode::Always).to_string()
     }
 
+    /// FEN-sync invariant (user ask, 2026-12-29): the board's FEN must
+    /// round-trip — parsing [`Self::fen`] back through shakmaty in the
+    /// board's castling mode must rebuild the EXACT same position. This is
+    /// the check the play loop runs before any `go` is sent to the engine:
+    /// a position that does not survive its own FEN must never be searched
+    /// (the engine would answer for a phantom position — the "not a legal
+    /// move" / desync class). Returns false on a parse failure, a rebuild
+    /// failure, or a position mismatch.
+    pub fn fen_sync_ok(&self) -> bool {
+        let fen = self.fen();
+        let Ok(parsed) = fen.parse::<Fen>() else {
+            return false;
+        };
+        // Strict rebuild first; the lossy fallback (invalid castling rights
+        // ignored — the same pattern `start_position` uses for 960 FENs)
+        // only when the strict path rejects the position. The comparison is
+        // POSITION-level, so a lossy rebuild that drops rights the position
+        // never had still matches.
+        let rebuilt = match Chess::from_setup(parsed.clone().into_setup(), self.castling_mode) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                #[allow(clippy::result_large_err)]
+                fn fwd(
+                    e: shakmaty::PositionError<Chess>,
+                ) -> Result<Chess, shakmaty::PositionError<Chess>> {
+                    e.ignore_invalid_castling_rights()
+                }
+                parsed
+                    .into_setup()
+                    .position::<Chess>(self.castling_mode)
+                    .ok()
+            }
+        };
+        match rebuilt {
+            Some(p) => p == *self.position(),
+            None => false,
+        }
+    }
+
     pub fn turn(&self) -> Color {
         self.position().turn()
     }
@@ -1866,6 +1905,43 @@ mod tests960 {
             let to = Square::from_ascii(&uci.as_bytes()[2..]).unwrap();
             assert_eq!(cleared.board().role_at(to), Some(Role::Rook));
         }
+    }
+
+    /// FEN-sync invariant on real fixtures: every mainline position of a
+    /// standard game AND a real 960 game (both castlings, off-e start) must
+    /// survive the FEN round-trip in the board's castling mode — the check
+    /// the play loop runs before any `go` is sent.
+    #[test]
+    fn fen_sync_holds_over_a_full_standard_and_960_game() {
+        // Standard: the opera game, every ply.
+        let games = crate::pgn::parse(include_str!("../examples/opera_game.pgn")).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        let mut plies = 0;
+        while !b.at_end() {
+            assert!(b.fen_sync_ok(), "opera ply {plies}: {}", b.fen());
+            b.forward();
+            plies += 1;
+        }
+        assert!(plies >= 30, "the opera game is long enough: {plies}");
+        // 960: the real Lichess fixture (off-e start, both castlings).
+        let games = crate::pgn::parse(G960).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        assert_eq!(b.castling_mode, shakmaty::CastlingMode::Chess960);
+        let mut plies = 0;
+        let mut castled = 0;
+        while !b.at_end() {
+            assert!(b.fen_sync_ok(), "960 ply {plies}: {}", b.fen());
+            if b.current()
+                .san
+                .as_deref()
+                .is_some_and(|s| s.starts_with("O-O"))
+            {
+                castled += 1;
+            }
+            b.forward();
+            plies += 1;
+        }
+        assert!(castled >= 2, "the fixture castles twice: {castled}");
     }
 
     /// REGRESSION (user-reported play-mode abort, 2026-12-29: "Engine move

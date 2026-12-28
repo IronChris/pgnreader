@@ -1378,6 +1378,25 @@ impl App {
             }
             return;
         }
+        // FEN-SYNC GUARD (user ask, 2026-12-29): the position sent to the
+        // engine must survive its own FEN round-trip in the board's castling
+        // mode (`BoardState::fen_sync_ok`). A position that does not — a
+        // serialization bug, a desynced board — must NEVER be searched: the
+        // engine would answer for a phantom position and its move would be
+        // rejected (the "not a legal move" / "engine move failed" class).
+        // On a mismatch the game ends LOUDLY with the FEN in the message.
+        if !board.fen_sync_ok() {
+            self.play_over = Some((
+                "*".to_string(),
+                format!("Position desync — FEN failed its round-trip: {fen}"),
+            ));
+            self.status = format!("Position desync (FEN round-trip failed): {fen}");
+            self.play_thinking = false;
+            self.play_waiting_since = None;
+            self.play_request_fen = None;
+            ctx.request_repaint();
+            return;
+        }
         // Engine's turn: request a search when the position changed. The
         // time budget scales with the Skill Level pref (weak levels answer
         // almost instantly AND play sloppily; higher levels think longer AND
@@ -8764,6 +8783,11 @@ mod tests {
             if app.board.as_ref().unwrap().path.len() > ply {
                 ply = app.board.as_ref().unwrap().path.len();
                 last_progress = std::time::Instant::now();
+                // FEN-SYNC at every ply (user ask): the position the engine
+                // was asked about must survive its own FEN round-trip — a
+                // mismatch fails the test LOUDLY with the FEN.
+                let b = app.board.as_ref().unwrap();
+                assert!(b.fen_sync_ok(), "FEN desync at ply {ply}: {}", b.fen());
             }
         }
         assert!(

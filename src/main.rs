@@ -76,15 +76,24 @@ fn selftest() -> eframe::Result<()> {
         assert_eq!(got, want, "perft mismatch at depth {}", d);
     }
 
-    // 2. opera game replay
+    // 2. opera game replay + FEN-SYNC at every ply (user ask, 2026-12-29):
+    //    the position the engine is asked about must survive its own FEN
+    //    round-trip — a mismatch fails the selftest LOUDLY with the FEN.
     let games = pgn::parse(include_str!("../examples/opera_game.pgn")).expect("parse opera");
     let mut b = board::BoardState::from_game(&games[0]).expect("replay opera");
     // Games open at the start; step to the end for the replay check.
+    let mut ply = 0;
     while !b.at_end() {
+        assert!(
+            b.fen_sync_ok(),
+            "selftest: FEN desync at opera ply {ply}: {}",
+            b.fen()
+        );
         b.forward();
+        ply += 1;
     }
     println!(
-        "opera game: {} plies, checkmate={}, fen={}",
+        "opera game: {} plies, checkmate={}, fen-sync ok, fen={}",
         b.current().ply,
         b.position().is_checkmate(),
         b.fen()
