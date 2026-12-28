@@ -22,11 +22,15 @@ fn main() -> eframe::Result<()> {
         return selftest();
     }
 
+    // The window caption carries the crate version AND the short commit sha
+    // of the build (baked in at compile time by build.rs), so it is always
+    // clear WHICH build is running — a stale-binary hang report is a real
+    // support scenario (2026-12-28: the user played against an old build).
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_title("PGN Reader — Analysis Board"),
+            .with_title(app_title()),
         ..Default::default()
     };
 
@@ -34,6 +38,18 @@ fn main() -> eframe::Result<()> {
         "pgnreader",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, args.clone())))),
+    )
+}
+
+/// The window caption: "PGN Reader — Analysis Board (v0.1.0 abc1234)".
+/// The sha comes from build.rs (`PGNREADER_GIT_SHA` at compile time);
+/// "dev" when the build has no git metadata (e.g. a source tarball).
+fn app_title() -> String {
+    let sha = option_env!("PGNREADER_GIT_SHA").unwrap_or("dev");
+    format!(
+        "PGN Reader — Analysis Board (v{} {})",
+        env!("CARGO_PKG_VERSION"),
+        sha
     )
 }
 
