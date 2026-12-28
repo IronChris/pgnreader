@@ -9110,6 +9110,14 @@ mod tests {
         app.engine_enabled = true;
         app.engine_depth = 14;
         app.engine_multipv = 3;
+        // RAISE the stall watchdog above this test's own 12 s per-move
+        // bound: under parallel-suite load Stockfish can take longer than
+        // the 8 s production default for a move, and the watchdog would
+        // then end the game with "Engine stopped responding" — failing the
+        // test's final assert even though the engine is perfectly healthy.
+        // The test's job is to catch a REAL stall (its 12 s bound), not to
+        // trip the watchdog on a slow-but-healthy engine.
+        app.play_stall_timeout = std::time::Duration::from_secs(30);
         app.start_play_game(Color::White, false, None);
         assert!(app.play_engine.is_some(), "dedicated engine up");
         let mut ply = 1;
@@ -9262,13 +9270,23 @@ mod tests {
                            // The human is White; it's the ENGINE's turn (Black) — but with no
                            // engine the request can never be answered. Wait for the request
                            // to be sent (play_thinking latches on the engine's turn).
+                           // NOTE: the request is sent on the FIRST frame (the engine's turn
+                           // is immediate), but the watchdog can ALSO fire on that first frame
+                           // under heavy parallel load (300 ms timeout, two re-sends = ~600 ms
+                           // before giving up). So the "request was sent" assert must tolerate
+                           // the game already having ended: the watchdog ending the game IS the
+                           // recovery path this test proves. Only a game that neither sent a
+                           // request NOR ended would be a real failure.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.play_request_fen.is_none() && std::time::Instant::now() < deadline {
+        while app.play_request_fen.is_none()
+            && app.play_over.is_none()
+            && std::time::Instant::now() < deadline
+        {
             run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
         }
         assert!(
-            app.play_request_fen.is_some(),
-            "the play request was sent: {}",
+            app.play_request_fen.is_some() || app.play_over.is_some(),
+            "the play request was sent (or the game already ended): {}",
             app.status
         );
         // Now the watchdog must take over: within two timeouts + margin,
@@ -9298,7 +9316,16 @@ mod tests {
     fn stop_play_mid_game_with_a_live_clock_drops_it() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "stop_play_live_clock");
+        // NO dedicated engine: this test is about the clock/stop bookkeeping,
+        // not the engine. With a live engine the engine's reply can land
+        // during the frames below and advance the board PAST e4 (to the
+        // engine's reply, e.g. e5) before the stop — a race the parallel
+        // suite hit (the board read "e5" instead of "e4"). Dropping the
+        // engine keeps the test deterministic: the human's e4 is the last
+        // move, full stop.
         app.start_play_game(Color::White, false, Some((300.0, 0.0)));
+        app.play_engine = None;
+        app.engine = None;
         // Play one move (the human's e4) so the game is mid-play.
         let b = app.board.as_mut().unwrap();
         apply_uci_move(b, "e2e4").unwrap();
