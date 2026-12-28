@@ -1539,6 +1539,48 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// The real course file as a COURSE (skip-if-missing): every game with a
+    /// mainline is scheduled as a quiz line (the due count equals the number
+    /// of such games), and the schedule survives a re-import. This is the
+    /// scale check for `import_as_course` — 166 games, deep variations.
+    #[test]
+    fn import_course_file_as_course_at_scale() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        let (mut lib, path) = temp_lib("course-as-course");
+        let (imported, skipped, scheduled) = lib
+            .import_as_course(std::path::Path::new(course))
+            .expect("course import");
+        let parsed = crate::pgn::parse(&std::fs::read_to_string(course).unwrap()).unwrap();
+        assert_eq!(imported, parsed.len(), "every parsed game is stored");
+        assert_eq!(skipped, 0);
+        assert_eq!(lib.count().unwrap(), parsed.len());
+        // Every game with a non-empty mainline is scheduled; games without
+        // one are skipped. The due count equals the scheduled count.
+        let expected_scheduled = parsed.iter().filter(|g| !g.movetext.is_empty()).count();
+        assert_eq!(
+            scheduled, expected_scheduled,
+            "every mainline game is scheduled"
+        );
+        assert_eq!(lib.due_count().unwrap(), scheduled, "all lines due now");
+
+        // Re-import: games dedup, the SAME lines are re-upserted (no
+        // duplicate rows), schedules preserved.
+        let (imported2, skipped2, scheduled2) = lib
+            .import_as_course(std::path::Path::new(course))
+            .expect("re-import");
+        assert_eq!((imported2, skipped2), (0, parsed.len()));
+        assert_eq!(scheduled2, scheduled, "the same lines re-upserted");
+        assert_eq!(lib.count().unwrap(), parsed.len(), "no duplicate games");
+        // One line row per scheduled game (the identity is the SAN sequence).
+        let rows = lib.list(&GameFilter::default()).expect("list");
+        assert_eq!(rows.len(), parsed.len());
+        std::fs::remove_file(&path).ok();
+    }
+
     /// Schema v3: the trainer's `lines` table — upsert (identity by the
     /// SAN sequence's hash), the SM-2-style schedule (1 -> 6 -> ~15 days
     /// on correct runs, lapse-to-now on a miss), the due queue, and the
