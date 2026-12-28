@@ -2143,11 +2143,72 @@ impl App {
                         self.start_tutor();
                     }
                 }
-                if ui
-                    .button("Open…")
-                    .on_hover_text("Open a PGN file (O)")
-                    .clicked()
-                {
+                // File & library actions behind ONE menu button (the
+                // toolbar was getting cluttered): Open, Add to library,
+                // Import as course, Train due. The due count stays visible
+                // on the menu button's label so the review reminder survives
+                // the menu. Behavior is unchanged — same actions, same
+                // effects; only the grouping moved.
+                let due = self
+                    .library()
+                    .map(|lib| lib.due_count().unwrap_or(0))
+                    .unwrap_or(0);
+                let file_label = if due > 0 {
+                    format!("📂 File ({due} due)")
+                } else {
+                    "📂 File".to_string()
+                };
+                let mut open_clicked = false;
+                let mut add_lib_clicked = false;
+                let mut course_clicked = false;
+                let mut train_clicked = false;
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button(file_label, |ui| {
+                        if ui
+                            .button("Open…")
+                            .on_hover_text("Open a PGN file (O)")
+                            .clicked()
+                        {
+                            open_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("Add to library…")
+                            .on_hover_text(
+                                "Import the games of a PGN file into the persistent library",
+                            )
+                            .clicked()
+                        {
+                            add_lib_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("📚 Import as course…")
+                            .on_hover_text(
+                                "Import a PGN file as a course: every game's main line \n\
+                                 becomes a spaced-repetition quiz line",
+                            )
+                            .clicked()
+                        {
+                            course_clicked = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(if due > 0 {
+                                format!("📚 Train due ({due})")
+                            } else {
+                                "📚 Train due".to_string()
+                            })
+                            .on_hover_text("Review the lines that are due for spaced repetition")
+                            .clicked()
+                        {
+                            train_clicked = true;
+                            ui.close_menu();
+                        }
+                    });
+                });
+                if open_clicked {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PGN", &["pgn", "txt"])
                         .pick_file()
@@ -2155,11 +2216,7 @@ impl App {
                         self.load_path(&path.to_string_lossy());
                     }
                 }
-                if ui
-                    .button("Add to library…")
-                    .on_hover_text("Import the games of a PGN file into the persistent library")
-                    .clicked()
-                {
+                if add_lib_clicked {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PGN", &["pgn", "txt"])
                         .pick_file()
@@ -2167,17 +2224,7 @@ impl App {
                         self.import_to_library(&path.to_string_lossy());
                     }
                 }
-                // Course import (spaced repetition): the games go into the
-                // library AND every game's mainline becomes a quiz line the
-                // "📚 Train due" button reviews.
-                if ui
-                    .button("📚 Import as course…")
-                    .on_hover_text(
-                        "Import a PGN file as a course: every game's main line \n\
-                         becomes a spaced-repetition quiz line",
-                    )
-                    .clicked()
-                {
+                if course_clicked {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PGN", &["pgn", "txt"])
                         .pick_file()
@@ -2185,25 +2232,7 @@ impl App {
                         self.import_as_course(&path.to_string_lossy());
                     }
                 }
-                // Trainer: review the lines that are DUE for spaced
-                // repetition (schema v3's `lines` table). The badge shows
-                // the due count; the click loads the first due line's game
-                // and starts a tutor session on it (the session's
-                // completion re-schedules the line).
-                let due = self
-                    .library()
-                    .map(|lib| lib.due_count().unwrap_or(0))
-                    .unwrap_or(0);
-                let train_label = if due > 0 {
-                    format!("📚 Train due ({due})")
-                } else {
-                    "📚 Train due".to_string()
-                };
-                if ui
-                    .button(train_label)
-                    .on_hover_text("Review the main lines that are due for spaced repetition")
-                    .clicked()
-                {
+                if train_clicked {
                     self.start_due_training();
                 }
                 // Engine-play mode (phase 4 full): start a game against the
