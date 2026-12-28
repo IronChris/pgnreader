@@ -331,9 +331,41 @@ fn bump_base_font(ctx: &egui::Context) {
     });
 }
 
+/// Which list backs the games panel (phase 2 of the game library, see
+/// `docs/library-design.md`). Session-only — deliberately not persisted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum GamesSource {
+    /// The games of the currently loaded PGN file (the historical default).
+    #[default]
+    File,
+    /// The persistent library (`src/library.rs`).
+    Library,
+}
+
 pub struct App {
     games: Vec<PgnGame>,
     game_index: usize,
+    /// Games-panel source (phase 2 of the library, docs/library-design.md):
+    /// `File` lists the games of the currently loaded PGN (today's
+    /// behavior, the default); `Library` lists the persistent library's
+    /// rows (lazy `GameRow`s — no movetext — loaded on selection).
+    /// Session-only: the source is not persisted (deliberate — the library
+    /// is opt-in, and reopening a file should show that file).
+    games_source: GamesSource,
+    /// The library rows backing the panel in `Library` mode (refreshed on
+    /// mode switch and after imports; the filter bar drives `game_filter`
+    /// as before, applied in-memory to these rows).
+    library_rows: Vec<crate::library::GameRow>,
+    /// In `Library` mode the SELECTED row of `library_rows` (`game_index`
+    /// stays 0 there because `games` holds the single loaded game; keyboard
+    /// `[`/`]` navigate rows through this). `None` in `File` mode.
+    library_selected_row: Option<usize>,
+    /// Where the game library lives, resolved ONCE at startup (next to the
+    /// config file; `PGNREADER_CONFIG`'s parent dir wins) — the same
+    /// resolve-once discipline as `config_path`, so tests inject their own
+    /// path and never touch the environment (see
+    /// `docs/pgnreader-config-isolation.md`).
+    library_path: Option<std::path::PathBuf>,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -577,6 +609,14 @@ impl App {
             tree_label_px: saved.tree_label_px,
             tree_viewport: None,
             game_filter: String::new(),
+            games_source: GamesSource::default(),
+            library_rows: Vec::new(),
+            library_selected_row: None,
+            library_path: config_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .map(|d| d.join("library.db"))
+                .or_else(|| crate::library::default_library_path().ok()),
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -633,14 +673,20 @@ impl App {
     /// the file. Phase 1 of the library design: storage only, no UI change
     /// to the games panel (see `docs/library-design.md`).
     fn import_to_library(&mut self, path: &str) {
-        let result = crate::library::Library::open_default()
-            .and_then(|mut lib| lib.import_file(std::path::Path::new(path)));
+        let result = match self.library() {
+            Some(mut lib) => lib.import_file(std::path::Path::new(path)),
+            None => Err("cannot resolve the library path".to_string()),
+        };
         match result {
             Ok((imported, skipped)) => {
                 self.status = format!(
                     "Library: {} game(s) added, {} duplicate(s) skipped.",
                     imported, skipped
                 );
+                // Keep an open Library-mode panel in sync with the import.
+                if self.games_source == GamesSource::Library {
+                    self.refresh_library_rows();
+                }
             }
             Err(e) => {
                 self.load_error = Some(format!("Library import failed: {}", e));
@@ -903,16 +949,42 @@ impl App {
                 if i.key_pressed(egui::Key::O) {
                     want_open = true;
                 }
-                if i.key_pressed(egui::Key::OpenBracket) && self.game_index > 0 {
-                    let idx = self.game_index - 1;
+                // `[` / `]` cycle the games panel — through the LIBRARY rows
+                // in Library mode, through the file's games otherwise.
+                let (can_prev, can_next) = match self.games_source {
+                    GamesSource::File => {
+                        (self.game_index > 0, self.game_index + 1 < self.games.len())
+                    }
+                    GamesSource::Library => {
+                        let cur = self.library_selected_row.unwrap_or(0);
+                        (cur > 0, cur + 1 < self.library_rows.len())
+                    }
+                };
+                if i.key_pressed(egui::Key::OpenBracket) && can_prev {
                     self.games_scroll_request = true;
-                    self.select_game(idx);
+                    match self.games_source {
+                        GamesSource::File => {
+                            let idx = self.game_index - 1;
+                            self.select_game(idx);
+                        }
+                        GamesSource::Library => {
+                            let idx = self.library_selected_row.unwrap_or(0) - 1;
+                            self.select_library_game(idx);
+                        }
+                    }
                 }
-                if i.key_pressed(egui::Key::CloseBracket) && self.game_index + 1 < self.games.len()
-                {
-                    let idx = self.game_index + 1;
+                if i.key_pressed(egui::Key::CloseBracket) && can_next {
                     self.games_scroll_request = true;
-                    self.select_game(idx);
+                    match self.games_source {
+                        GamesSource::File => {
+                            let idx = self.game_index + 1;
+                            self.select_game(idx);
+                        }
+                        GamesSource::Library => {
+                            let idx = self.library_selected_row.unwrap_or(0) + 1;
+                            self.select_library_game(idx);
+                        }
+                    }
                 }
             });
         }
@@ -1225,9 +1297,39 @@ impl App {
 
     /// Left panel: searchable list of all games in the file; click to jump.
     fn games_panel(&mut self, ui: &mut egui::Ui) {
+        // Source switch (phase 2): File = the loaded PGN (default),
+        // Library = the persistent library. Switching refreshes the row
+        // cache; selection then routes through `select_game` / the library
+        // loader so the board, tree and move list need no changes.
         ui.horizontal(|ui| {
             ui.heading("Games");
-            ui.label(RichText::new(format!("({})", self.games.len())).weak());
+            let count = match self.games_source {
+                GamesSource::File => self.games.len(),
+                GamesSource::Library => self.library_rows.len(),
+            };
+            ui.label(RichText::new(format!("({})", count)).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut to = None;
+                if ui
+                    .small_button("Library")
+                    .on_hover_text("List the games of the persistent library")
+                    .clicked()
+                    && self.games_source != GamesSource::Library
+                {
+                    to = Some(GamesSource::Library);
+                }
+                if ui
+                    .small_button("File")
+                    .on_hover_text("List the games of the currently loaded PGN file")
+                    .clicked()
+                    && self.games_source != GamesSource::File
+                {
+                    to = Some(GamesSource::File);
+                }
+                if let Some(src) = to {
+                    self.set_games_source(src);
+                }
+            });
         });
         ui.add(
             egui::TextEdit::singleline(&mut self.game_filter)
@@ -1242,42 +1344,81 @@ impl App {
         // scroll targets when its content UI ends, so the call must happen
         // inside the closure).
         let mut scroll_request = self.games_scroll_request;
-        let games = &self.games;
-        let current = self.game_index;
-        egui::ScrollArea::vertical()
-            .id_salt("game_list")
-            .show(ui, |ui| {
-                for (i, g) in games.iter().enumerate() {
-                    if !filter.is_empty() {
-                        let hay = format!(
-                            "{} {} {} {}",
-                            g.white(),
-                            g.black(),
-                            g.event(),
-                            g.result_str()
-                        )
-                        .to_lowercase();
-                        if !hay.contains(&filter) {
-                            continue;
-                        }
-                    }
-                    let selected = i == current;
-                    let label = format!(
+        let current = match self.games_source {
+            GamesSource::File => self.game_index,
+            GamesSource::Library => self.library_selected_row.unwrap_or(0),
+        };
+        // Unified per-row view for BOTH sources: the panel renders rows,
+        // not PgnGame/PgnGame hybrids, so the two modes share one loop.
+        struct PanelRow {
+            label: String,
+            hover: String,
+            hay: String,
+        }
+        let rows: Vec<PanelRow> = match self.games_source {
+            GamesSource::File => self
+                .games
+                .iter()
+                .enumerate()
+                .map(|(i, g)| PanelRow {
+                    label: format!(
                         "{}. {} – {} {}",
                         i + 1,
                         trunc(g.white(), 24),
                         trunc(g.black(), 24),
                         g.result_str()
-                    );
-                    let resp = ui.selectable_label(selected, label);
-                    let resp = resp.on_hover_text(format!(
+                    ),
+                    hover: format!(
                         "{} vs {}\n{} · {} · {}",
                         g.white(),
                         g.black(),
                         g.event(),
                         g.date(),
                         g.round()
-                    ));
+                    ),
+                    hay: format!(
+                        "{} {} {} {}",
+                        g.white(),
+                        g.black(),
+                        g.event(),
+                        g.result_str()
+                    )
+                    .to_lowercase(),
+                })
+                .collect(),
+            GamesSource::Library => self
+                .library_rows
+                .iter()
+                .map(|r| PanelRow {
+                    label: format!(
+                        "{}. {} – {} {}",
+                        r.id,
+                        trunc(&r.white, 24),
+                        trunc(&r.black, 24),
+                        r.result
+                    ),
+                    hover: format!(
+                        "{} vs {}\n{}{}{}",
+                        r.white,
+                        r.black,
+                        if r.event.is_empty() { "?" } else { &r.event },
+                        r.date_sort.as_deref().unwrap_or(""),
+                        r.ec0.as_deref().unwrap_or(""),
+                    ),
+                    hay: format!("{} {} {}", r.white, r.black, r.event).to_lowercase(),
+                })
+                .collect(),
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("game_list")
+            .show(ui, |ui| {
+                for (i, row) in rows.iter().enumerate() {
+                    if !filter.is_empty() && !row.hay.contains(&filter) {
+                        continue;
+                    }
+                    let selected = i == current;
+                    let resp = ui.selectable_label(selected, &row.label);
+                    let resp = resp.on_hover_text(&row.hover);
                     if selected {
                         current_resp = Some(resp.clone());
                     }
@@ -1298,7 +1439,71 @@ impl App {
         self.games_scroll_request = scroll_request;
 
         if let Some(i) = clicked {
-            self.select_game(i);
+            match self.games_source {
+                GamesSource::File => self.select_game(i),
+                GamesSource::Library => self.select_library_game(i),
+            }
+        }
+    }
+
+    /// Switch the games-panel source, refreshing the library row cache and
+    /// re-pointing the selection at the first row of the new source (the
+    /// old index means nothing across sources).
+    fn set_games_source(&mut self, source: GamesSource) {
+        self.games_source = source;
+        if source == GamesSource::Library {
+            self.refresh_library_rows();
+        }
+        self.game_index = 0;
+        self.game_filter.clear();
+        match source {
+            GamesSource::File => self.rebuild_board(),
+            GamesSource::Library => self.select_library_game(0),
+        }
+    }
+
+    /// The library for this App, opened at the startup-resolved path (or
+    /// None when no path could be resolved — the panel then shows an empty
+    /// list rather than failing).
+    fn library(&self) -> Option<crate::library::Library> {
+        let path = self.library_path.as_ref()?;
+        crate::library::Library::open_at(path).ok()
+    }
+
+    /// Re-read the library rows (after an import or a mode switch). A
+    /// missing/unopenable library simply yields an empty list — the panel
+    /// then shows "(0)" and the user can import.
+    fn refresh_library_rows(&mut self) {
+        self.library_rows = match self.library() {
+            Some(lib) => lib
+                .list(&crate::library::GameFilter::default())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+    }
+
+    /// Load library row `i` onto the board — the library counterpart of
+    /// `select_game`. The stored PGN is parsed once here; everything
+    /// downstream (board, tree, move list) sees a plain `PgnGame`.
+    fn select_library_game(&mut self, i: usize) {
+        let Some(row) = self.library_rows.get(i).cloned() else {
+            return;
+        };
+        let loaded = self
+            .library()
+            .map(|lib| lib.load_game(row.id))
+            .unwrap_or_else(|| Err("cannot resolve the library path".to_string()));
+        match loaded {
+            Ok(game) => {
+                self.games = vec![game];
+                self.game_index = 0; // single-game list; the ROW index is the selection
+                self.library_selected_row = Some(i);
+                self.rebuild_board();
+                self.load_error = None;
+            }
+            Err(e) => {
+                self.load_error = Some(format!("Library load failed: {}", e));
+            }
         }
     }
 
@@ -3575,6 +3780,75 @@ mod tests {
             !load_prefs_from(&app.config_path).show_tree_view,
             "closing the panel persists the hidden state"
         );
+    }
+
+    /// Phase 2 of the game library: the games panel's source switch.
+    /// File mode is the default and behaves exactly as before; switching to
+    /// Library mode lists the library's rows and loading one puts a real
+    /// `PgnGame` on the board (so the tree / move list need no changes).
+    /// The library path is the test App's injected one — the real library
+    /// is never touched (no env vars; see the config-isolation doc).
+    #[test]
+    fn games_panel_source_switch_lists_and_loads_library_games() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "games_panel_source_switch");
+        // The test App's library lives next to its isolated config.
+        let lib_path = cfg.parent().unwrap().join("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Default is File mode; an empty library lists nothing.
+        assert_eq!(app.games_source, GamesSource::File);
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.games.len(), 1, "the opera file has one game");
+
+        // Import a game into the test library through the App's own path.
+        let src = std::env::temp_dir().join(format!("pgnreader-src-{}.pgn", std::process::id()));
+        std::fs::write(&src, OPERA).expect("write fixture");
+        app.import_to_library(&src.to_string_lossy());
+        assert!(
+            app.status.contains("1 game(s) added"),
+            "import reported: {}",
+            app.status
+        );
+
+        // Switch to Library mode: rows are listed, and the first row loads
+        // onto the board as a real game.
+        app.set_games_source(GamesSource::Library);
+        assert_eq!(app.library_rows.len(), 1);
+        assert_eq!(app.games_source, GamesSource::Library);
+        assert_eq!(app.library_selected_row, Some(0));
+        let board = app.board.as_ref().expect("library game loaded");
+        assert_eq!(board.current().ply, 0, "loads at the start position");
+        assert!(
+            app.load_error.is_none(),
+            "no load error: {:?}",
+            app.load_error
+        );
+
+        // Selecting a row re-loads that game (idempotent here: one row).
+        app.select_library_game(0);
+        assert!(app.board.is_some());
+
+        // Switching back to File mode restores the file's games and the
+        // file-mode selection semantics.
+        app.set_games_source(GamesSource::File);
+        assert_eq!(app.games_source, GamesSource::File);
+        assert_eq!(app.games.len(), 1);
+        assert_eq!(app.library_selected_row, Some(0)); // harmless stale value in File mode
+        assert!(app.board.as_ref().unwrap().current().ply == 0);
+
+        // The source is session-only: it is NOT in the persisted prefs.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let saved_text = std::fs::read_to_string(&cfg).expect("read config");
+        assert!(
+            !saved_text.contains("games_source"),
+            "the source switch must not be persisted"
+        );
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
     }
 
     /// The adjustable label font size rescales the derived column width on

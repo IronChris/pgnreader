@@ -525,7 +525,9 @@ fn unix_to_ymdhms(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
 /// The platform library path: next to the config file. Honors
 /// `PGNREADER_CONFIG` (its PARENT directory) so automation/tests can point
 /// the whole app at a sandbox — same discipline as the config isolation doc.
-fn default_library_path() -> Result<std::path::PathBuf, String> {
+/// Read ONCE at App startup and stored on the App (like `config_path`), so
+/// nothing reads the environment per-operation.
+pub(crate) fn default_library_path() -> Result<std::path::PathBuf, String> {
     if let Ok(p) = std::env::var("PGNREADER_CONFIG") {
         let path = std::path::PathBuf::from(p);
         if let Some(dir) = path.parent() {
