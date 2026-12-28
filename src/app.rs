@@ -972,9 +972,12 @@ impl App {
             let _ = engine.take_play_result();
             return;
         }
-        // Engine's turn: request a search when the position changed.
+        // Engine's turn: request a search when the position changed. The
+        // time budget scales with the Skill Level pref (weak levels answer
+        // almost instantly AND play sloppily; higher levels think longer AND
+        // play more precisely — the level "feels" stronger as it rises).
         if self.play_request_fen.as_deref() != Some(fen.as_str()) {
-            engine.play(&fen, PLAY_MOVETIME_MS);
+            engine.play(&fen, play_movetime_ms(self.engine_skill));
             self.play_request_fen = Some(fen);
             self.play_thinking = true;
             ctx.request_repaint();
@@ -1664,8 +1667,9 @@ impl App {
                     });
                     ui.add_space(6.0);
                     ui.label(format!(
-                        "Engine strength: Skill Level {} (Engine panel)",
-                        self.engine_skill
+                        "Engine strength: Skill Level {} (~{} ms/move) (Engine panel)",
+                        self.engine_skill,
+                        play_movetime_ms(self.engine_skill)
                     ));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -3086,7 +3090,8 @@ impl App {
                         ui.add(egui::Slider::new(&mut self.engine_skill, 0..=20).text("Skill"))
                             .on_hover_text(
                                 "UCI Skill Level (0–20): deliberately weaker play — \n\
-                                 20 (the default) is full strength",
+                                 20 (the default) is full strength. In play mode it\n\
+                                 also scales the think time (weak = fast + sloppy).",
                             );
                         ui.checkbox(&mut self.engine_ponder, "Ponder")
                             .on_hover_text(
@@ -3387,14 +3392,26 @@ fn play_or_offer_promotion(
     }
 }
 
-/// Time budget (ms) for engine-play moves. A TIME budget, not a depth:
-/// play mode must answer in about a second at ANY skill level. A fixed
-/// depth search (the first cut used depth 12) grinds for many seconds even
-/// at Skill Level 0-3, because Skill Level only weakens the engine's move
-/// CHOICE, not its search depth. 800 ms is prompt at full strength and
-/// still reaches deep enough to be strong; the Skill Level pref (applied
-/// via UCI) modulates strength independently.
-const PLAY_MOVETIME_MS: u64 = 800;
+/// Time budget (ms) for engine-play moves at FULL strength (Skill Level
+/// 20). A TIME budget, not a depth: play mode must answer promptly at any
+/// skill level. A fixed depth search (the first cut used depth 12) grinds
+/// for many seconds even at Skill Level 0-3, because Skill Level only
+/// weakens the engine's move CHOICE, not its search depth.
+const PLAY_MOVETIME_MAX_MS: u64 = 800;
+/// Time budget (ms) at Skill Level 0 (weakest). Stockfish's Skill Level
+/// already weakens the move choice; scaling the budget with it makes the
+/// WEAKNESS FEEL stronger at higher levels (a level-8 engine both thinks
+/// longer AND plays more precisely than a level-1 one). Linear from here
+/// to [`PLAY_MOVETIME_MAX_MS`] at level 20.
+const PLAY_MOVETIME_MIN_MS: u64 = 100;
+
+/// The play-mode time budget (ms) for a given Skill Level (0..=20):
+/// linear from [`PLAY_MOVETIME_MIN_MS`] to [`PLAY_MOVETIME_MAX_MS`].
+/// Out-of-range levels clamp to the ends.
+fn play_movetime_ms(skill: u32) -> u64 {
+    let span = PLAY_MOVETIME_MAX_MS - PLAY_MOVETIME_MIN_MS;
+    PLAY_MOVETIME_MIN_MS + span * u64::from(skill.min(20)) / 20
+}
 
 /// Today's date as a PGN `Date` tag value (`YYYY.??.??`-ish; we know the
 /// real date, so use it). No chrono dep — computed from `std::time`.
@@ -6887,6 +6904,29 @@ mod tests {
         // days_to_ymd spot checks (known epoch days).
         assert_eq!(days_to_ymd(0), (1970, 1, 1));
         assert_eq!(days_to_ymd(19782), (2024, 2, 29)); // a leap day
+    }
+
+    /// The play time budget scales with the Skill Level: level 0 is the
+    /// minimum, level 20 the maximum, and the ramp is monotonic (a level-8
+    /// engine thinks longer than a level-1 one). Out-of-range levels clamp.
+    #[test]
+    fn play_movetime_scales_with_skill() {
+        assert_eq!(play_movetime_ms(0), PLAY_MOVETIME_MIN_MS);
+        assert_eq!(play_movetime_ms(20), PLAY_MOVETIME_MAX_MS);
+        assert_eq!(play_movetime_ms(25), PLAY_MOVETIME_MAX_MS); // clamped
+        let mut prev = 0;
+        for skill in 0..=20 {
+            let ms = play_movetime_ms(skill);
+            assert!(ms >= prev, "monotonic at level {skill}");
+            prev = ms;
+        }
+        // Level 8 must think longer than level 1 (the user-visible ask).
+        assert!(play_movetime_ms(8) > play_movetime_ms(1));
+        // Every budget stays within the prompt window.
+        for skill in 0..=20 {
+            let ms = play_movetime_ms(skill);
+            assert!((PLAY_MOVETIME_MIN_MS..=PLAY_MOVETIME_MAX_MS).contains(&ms));
+        }
     }
 
     /// apply_uci_move plays a normal move; the UCI parser accepts the
