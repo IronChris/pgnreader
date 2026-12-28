@@ -586,9 +586,11 @@ pub struct App {
     /// Stockfish's own default (full strength), so applying it changes
     /// nothing until the user lowers it. Persisted.
     engine_skill: u32,
-    /// The (threads, hash, ponder, show_wdl, skill) tuple last sent to the
-    /// engine; re-sent on change and on every fresh engine start.
-    engine_opts_applied: Option<(u32, u32, bool, bool, u32)>,
+    /// The (threads, hash, ponder, show_wdl, skill, chess960) tuple last sent
+    /// to the engine; re-sent on change and on every fresh engine start. The
+    /// 960 flag follows the LOADED game (`UCI_Chess960`), so switching from a
+    /// standard to a Chess960 game re-sends it.
+    engine_opts_applied: Option<(u32, u32, bool, bool, u32, bool)>,
     /// Last (fen, multipv) sent to the engine; a change re-triggers analysis
     /// (the depth slider keeps the old behavior: it applies to the next
     /// position, since restarting the search mid-drag would thrash).
@@ -907,12 +909,19 @@ impl App {
         // Apply UCI options (Threads/Hash/Ponder/WDL/Skill) on start and on
         // change.
         if let Some(engine) = self.engine.as_ref() {
+            // Chess960 games need the engine's castling mode to match the
+            // board (king-takes-own-rook UCI); it follows the loaded game.
+            let chess960 = self
+                .board
+                .as_ref()
+                .is_some_and(|b| b.castling_mode == shakmaty::CastlingMode::Chess960);
             let opts = (
                 self.engine_threads,
                 self.engine_hash,
                 self.engine_ponder,
                 self.engine_show_wdl,
                 self.engine_skill,
+                chess960,
             );
             if self.engine_opts_applied != Some(opts) {
                 engine.set_option("Threads", &opts.0.to_string());
@@ -920,6 +929,7 @@ impl App {
                 engine.set_option("Ponder", if opts.2 { "true" } else { "false" });
                 engine.set_option("UCI_ShowWDL", if opts.3 { "true" } else { "false" });
                 engine.set_option("Skill Level", &opts.4.to_string());
+                engine.set_option("UCI_Chess960", if opts.5 { "true" } else { "false" });
                 self.engine_opts_applied = Some(opts);
             }
         }

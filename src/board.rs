@@ -77,19 +77,60 @@ pub struct BoardState {
     /// Cue of the most recent user move, pending for the UI to play (see
     /// [`BoardState::take_last_cue`]).
     last_cue: Option<crate::sound::SoundCue>,
+    /// Castling mode of the loaded game (Standard, or Chess960 for 960
+    /// games). UCI move emission uses it so castling moves are written
+    /// king-to-rook (960) or king-to-g/c-file (standard), matching the
+    /// positions' mode.
+    pub castling_mode: CastlingMode,
 }
 
 /// Reconstruct the starting position of a game: `[FEN ...]` tag if present,
-/// otherwise the standard start position.
+/// otherwise the standard start position. Chess960 games (see
+/// [`PgnGame::is_chess960`]) are built in [`CastlingMode::Chess960`]; the
+/// strict setup check can reject valid 960 positions (its positional `KQkq`
+/// fallbacks add rights the FEN did not carry), so fall back to the lossy
+/// path — the same pattern shakmaty's own tests use.
 pub fn start_position(game: &PgnGame) -> Result<Chess, String> {
+    let mode = if game.is_chess960() {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
+    };
     if let Some(fen) = game.start_fen() {
         let fen = fen
             .parse::<Fen>()
             .map_err(|e| format!("bad [FEN] tag: {}", e))?;
-        Chess::from_setup(fen.into_setup(), CastlingMode::Standard)
-            .map_err(|e| format!("bad [FEN] setup: {:?}", e))
+        let setup = fen.into_setup();
+        // The strict check can reject valid 960 positions (its positional
+        // KQkq fallbacks add rights the FEN did not carry); fall back to
+        // the lossy path — the same pattern shakmaty's own tests use.
+        let built = if let Ok(p) = Chess::from_setup(setup.clone(), mode) {
+            Ok(p)
+        } else {
+            // shakmaty's PositionError is a large enum; the closure only
+            // forwards it, so the size warning does not apply here.
+            #[allow(clippy::result_large_err)]
+            fn fwd(
+                e: shakmaty::PositionError<Chess>,
+            ) -> Result<Chess, shakmaty::PositionError<Chess>> {
+                e.ignore_invalid_castling_rights()
+            }
+            setup.position::<Chess>(mode).or_else(fwd)
+        };
+        built.map_err(|e| format!("bad [FEN] setup: {:?}", e))
     } else {
         Ok(Chess::default())
+    }
+}
+
+/// The castling mode a game plays in — [`PgnGame::is_chess960`] decides.
+/// Stored on [`BoardState`] so UCI move emission and the engine options
+/// agree with the position's mode.
+pub fn castling_mode_for(game: &PgnGame) -> CastlingMode {
+    if game.is_chess960() {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
     }
 }
 
@@ -115,6 +156,7 @@ impl BoardState {
             redo: Vec::new(),
             load_warnings: Vec::new(),
             last_cue: None,
+            castling_mode: castling_mode_for(game),
         };
         for (vi, var) in game.root_variations.iter().enumerate() {
             b.extend_line(0, var)
@@ -297,7 +339,7 @@ impl BoardState {
                 .to_move(&node.pos)
                 .map_err(|e| format!("illegal move `{}`: {}", m.san, e))?;
             let mut uci = String::new();
-            UciMove::from_move(mv, CastlingMode::Standard).append_to_string(&mut uci);
+            UciMove::from_move(mv, self.castling_mode).append_to_string(&mut uci);
 
             let mut pos = node.pos.clone();
             pos.play_unchecked(mv);
@@ -529,7 +571,7 @@ impl BoardState {
         };
 
         let mut uci = String::new();
-        UciMove::from_move(mv, CastlingMode::Standard).append_to_string(&mut uci);
+        UciMove::from_move(mv, self.castling_mode).append_to_string(&mut uci);
 
         // reuse an existing child with the same move
         if let Some(&existing) = node
@@ -1478,5 +1520,81 @@ mod tests {
         b.selected = Some(shakmaty::Square::A1); // rook blocked by nothing but can't reach h1..a1->b1? actually Ra1-b1 is pseudo-legal only if... rook moves along rank 1: b1..d1 occupied by B/N? Bc1, Nb1, so A1 rook has no moves
         let res = b.play(shakmaty::Square::H1);
         assert!(res.is_err());
+    }
+}
+#[cfg(test)]
+mod tests960 {
+    use super::*;
+
+    const OPERA960: &str = include_str!("../examples/opera_game.pgn");
+
+    /// A real Lichess Chess960 game (TV feed, 2026-12-28): off-e start with
+    /// BOTH castlings in the mainline (11. O-O-O O-O) — the round-trip case
+    /// that matters: 960 UCI is king-takes-own-rook, SAN side is file-based.
+    const G960: &str = r#"[Event "Hourly Chess960 Arena"]
+[Site "https://lichess.org/game/YydNoKLJ"]
+[Date "2026.12.28"]
+[Round "-"]
+[White "NECK_REG_VR_PCL"]
+[Black "retisangil1"]
+[Result "*"]
+[GameId "YydNoKLJ"]
+[UTCDate "2026.12.28"]
+[UTCTime "11:25:10"]
+[WhiteElo "1804"]
+[BlackElo "1962"]
+[Variant "Chess960"]
+[TimeControl "60+0"]
+[Termination "Unterminated"]
+[FEN "rnkrnbbq/pppppppp/8/8/8/8/PPPPPPPP/RNKRNBBQ w KQkq - 0 1"]
+[SetUp "1"]
+
+1. f4 Nc6 2. e4 f6 3. g3 d5 4. exd5 Bxd5 5. Bg2 Bxg2 6. Qxg2 Nd6 7. Nf3 e6 8. Nc3 Qg8 9. d4 Qf7 10. Rd2 Be7 11. O-O-O O-O 12. Re2 Kh8 13. Rde1 e5 14. dxe5 fxe5 15. Nxe5 Nxe5 16. Rxe5 Bf6 17. Re6 Bxc3 18. bxc3 Rae8 *
+"#;
+
+    #[test]
+    fn chess960_game_replays_in_960_mode() {
+        let games = crate::pgn::parse(G960).unwrap();
+        assert_eq!(games.len(), 1, "parses as one game");
+        let g = &games[0];
+        assert!(g.is_chess960(), "[Variant Chess960] detected");
+        let mut b = BoardState::from_game(g).unwrap();
+        assert_eq!(b.castling_mode, shakmaty::CastlingMode::Chess960);
+        b.goto_mainline_end();
+        assert_eq!(
+            b.current().ply,
+            g.movetext.len() as u32,
+            "every ply replays"
+        );
+        // the castling moves are present and stored as 960 UCI (king-to-rook)
+        let castles: Vec<_> = b
+            .nodes
+            .iter()
+            .filter(|n| n.san.as_deref().is_some_and(|s| s.starts_with("O-O")))
+            .collect();
+        assert!(!castles.is_empty(), "castling moves exist");
+        for n in &castles {
+            let uci = n.uci.as_deref().unwrap();
+            assert_eq!(uci.len(), 4, "uci {}", uci);
+        }
+        // round-trip: serialize and reparse
+        let out = b.to_pgn_game(g);
+        let text = crate::serializer::game_to_pgn(&out);
+        let reparsed = crate::pgn::parse(&text).unwrap();
+        assert_eq!(reparsed.len(), 1);
+        assert!(
+            reparsed[0].is_chess960(),
+            "variant tag survives the round trip"
+        );
+        let b2 = BoardState::from_game(&reparsed[0]).unwrap();
+        assert_eq!(b2.castling_mode, shakmaty::CastlingMode::Chess960);
+    }
+
+    #[test]
+    fn standard_games_stay_standard() {
+        let games = crate::pgn::parse(OPERA960).unwrap();
+        assert!(!games[0].is_chess960());
+        let b = BoardState::from_game(&games[0]).unwrap();
+        assert_eq!(b.castling_mode, shakmaty::CastlingMode::Standard);
     }
 }

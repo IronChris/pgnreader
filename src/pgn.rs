@@ -72,6 +72,48 @@ impl PgnGame {
     pub fn start_fen(&self) -> Option<&str> {
         self.tag("FEN")
     }
+
+    /// Whether this game is a Chess960 (Fischer Random) game: the `[Variant]`
+    /// tag says so (`Chess960`, `Fischer Random Chess`, `From Position` — the
+    /// latter with a non-standard `[FEN]`), or the `[FEN]` castling field
+    /// carries non-positional rights (Shredder-style file letters such as
+    /// `AHah`, which only occur in 960 games). Standard `KQkq`-style rights
+    /// are positional (a1/h1) and never trigger this.
+    pub fn is_chess960(&self) -> bool {
+        if let Some(v) = self.tag("Variant") {
+            let v = v.trim();
+            if v.eq_ignore_ascii_case("Chess960")
+                || v.eq_ignore_ascii_case("Fischer Random Chess")
+                || v.eq_ignore_ascii_case("CRC")
+            {
+                return true;
+            }
+            if v.eq_ignore_ascii_case("From Position") {
+                // `From Position` alone is ambiguous (any start position);
+                // only treat it as 960 when the FEN says so.
+                return self.fen_castling_is_nonstandard();
+            }
+        }
+        self.fen_castling_is_nonstandard()
+    }
+
+    /// True when the `[FEN]` tag's castling field contains letters outside
+    /// the positional `KQkq` set (Shredder-style 960 notation).
+    fn fen_castling_is_nonstandard(&self) -> bool {
+        let Some(fen) = self.start_fen() else {
+            return false;
+        };
+        // Castling field = 5th space-separated token (board, turn, move
+        // number is NOT in a FEN — tokens: board, turn, castling, ep,
+        // halfmove, fullmove); `-` means no rights.
+        let Some(field) = fen.split_whitespace().nth(2) else {
+            return false;
+        };
+        if field == "-" || field.is_empty() {
+            return false;
+        }
+        !field.chars().all(|c| matches!(c, 'K' | 'Q' | 'k' | 'q'))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -633,5 +675,69 @@ mod downloads_check {
         }
         println!("replay errors: {} / {}", errs, games.len());
         assert_eq!(errs, 0, "some games failed to replay");
+    }
+
+    #[test]
+    fn chess960_detection() {
+        use crate::pgn::PgnGame;
+        let g = |tags: &[(&str, &str)]| -> PgnGame {
+            PgnGame {
+                tags: tags
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                movetext: Vec::new(),
+                root_variations: Vec::new(),
+                preamble: None,
+                result: None,
+            }
+        };
+        // [Variant] tag says 960
+        assert!(g(&[("Variant", "Chess960")]).is_chess960());
+        assert!(g(&[("Variant", "Fischer Random Chess")]).is_chess960());
+        assert!(g(&[("Variant", "chess960")]).is_chess960());
+        // standard variants are not
+        assert!(!g(&[("Variant", "Standard")]).is_chess960());
+        assert!(!g(&[("Variant", "From Position")]).is_chess960());
+        // no tags at all
+        assert!(!g(&[]).is_chess960());
+        // Shredder-style FEN castling letters (non-positional) => 960,
+        // even without a Variant tag. (The letters must agree with the
+        // board's rook files — a/h here.)
+        assert!(g(&[(
+            "FEN",
+            "rbbqknnr/pppppppp/8/8/8/8/PPPPPPPP/RBBQKNNR w AHah - 0 1"
+        )])
+        .is_chess960());
+        // positional KQkq is NOT 960
+        assert!(!g(&[(
+            "FEN",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        )])
+        .is_chess960());
+        assert!(!g(&[(
+            "FEN",
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1"
+        )])
+        .is_chess960());
+        // "From Position" + Shredder FEN => 960 (a non-standard [FEN] under
+        // an ambiguous variant tag is the 960 signal)
+        assert!(g(&[
+            ("Variant", "From Position"),
+            (
+                "FEN",
+                "rbbqknnr/pppppppp/8/8/8/8/PPPPPPPP/RBBQKNNR w AHah - 0 1"
+            )
+        ])
+        .is_chess960());
+        // "From Position" + standard FEN => not 960 (ambiguous tag alone)
+        assert!(!g(&[
+            ("Variant", "From Position"),
+            (
+                "FEN",
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+            )
+        ])
+        .is_chess960());
     }
 }
