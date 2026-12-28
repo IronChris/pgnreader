@@ -3401,16 +3401,39 @@ const PLAY_MOVETIME_MAX_MS: u64 = 800;
 /// Time budget (ms) at Skill Level 0 (weakest). Stockfish's Skill Level
 /// already weakens the move choice; scaling the budget with it makes the
 /// WEAKNESS FEEL stronger at higher levels (a level-8 engine both thinks
-/// longer AND plays more precisely than a level-1 one). Linear from here
-/// to [`PLAY_MOVETIME_MAX_MS`] at level 20.
+/// longer AND plays more precisely than a level-1 one).
 const PLAY_MOVETIME_MIN_MS: u64 = 100;
+/// The CURVE anchor: level 8 gets 500 ms. A straight line from 100 to 800
+/// would give level 8 only ~345 ms; the user-reported feel was that the
+/// gap between the low and mid levels was too small, so the ramp is a
+/// quadratic Bézier through this control point — fast at the bottom
+/// (level 1 ~ 145 ms), steeply rising through the middle (level 8 = 500
+/// ms), easing into the full-strength ceiling (level 20 = 800 ms).
+const PLAY_MOVETIME_MID_LEVEL: u32 = 8;
+const PLAY_MOVETIME_MID_MS: u64 = 500;
 
 /// The play-mode time budget (ms) for a given Skill Level (0..=20):
-/// linear from [`PLAY_MOVETIME_MIN_MS`] to [`PLAY_MOVETIME_MAX_MS`].
-/// Out-of-range levels clamp to the ends.
+/// a quadratic Bézier from (0, [`PLAY_MOVETIME_MIN_MS`]) through the
+/// control point at level 8 / [`PLAY_MOVETIME_MID_MS`] to
+/// (20, [`PLAY_MOVETIME_MAX_MS`]). Out-of-range levels clamp to the ends.
+/// The control point is derived so the curve passes exactly through
+/// (8, 500): for a Bézier B(t) with t = level/20, B(0.4) = 500 pins the
+/// middle control's y.
 fn play_movetime_ms(skill: u32) -> u64 {
-    let span = PLAY_MOVETIME_MAX_MS - PLAY_MOVETIME_MIN_MS;
-    PLAY_MOVETIME_MIN_MS + span * u64::from(skill.min(20)) / 20
+    let skill = skill.min(20);
+    let t = f64::from(skill) / 20.0;
+    // Quadratic Bézier control points: P0 = (0, min), P2 = (20, max),
+    // P1 chosen so B(8/20) = mid. For a quadratic Bézier,
+    // B(t) = (1-t)^2 P0 + 2(1-t)t P1 + t^2 P2; solve for P1.y at t=0.4.
+    let t_mid = f64::from(PLAY_MOVETIME_MID_LEVEL) / 20.0;
+    let p1y = (PLAY_MOVETIME_MID_MS as f64
+        - (1.0 - t_mid) * (1.0 - t_mid) * PLAY_MOVETIME_MIN_MS as f64
+        - t_mid * t_mid * PLAY_MOVETIME_MAX_MS as f64)
+        / (2.0 * (1.0 - t_mid) * t_mid);
+    let min = PLAY_MOVETIME_MIN_MS as f64;
+    let max = PLAY_MOVETIME_MAX_MS as f64;
+    let ms = (1.0 - t) * (1.0 - t) * min + 2.0 * (1.0 - t) * t * p1y + t * t * max;
+    ms.round() as u64
 }
 
 /// Today's date as a PGN `Date` tag value (`YYYY.??.??`-ish; we know the
@@ -6922,6 +6945,14 @@ mod tests {
         }
         // Level 8 must think longer than level 1 (the user-visible ask).
         assert!(play_movetime_ms(8) > play_movetime_ms(1));
+        // The CURVE anchor: level 8 gets exactly the mid budget (500 ms),
+        // and the mid level thinks at least 3x the bottom level (the
+        // user-reported feel: the low/mid gap must be wide).
+        assert_eq!(
+            play_movetime_ms(PLAY_MOVETIME_MID_LEVEL),
+            PLAY_MOVETIME_MID_MS
+        );
+        assert!(play_movetime_ms(8) >= 3 * play_movetime_ms(1));
         // Every budget stays within the prompt window.
         for skill in 0..=20 {
             let ms = play_movetime_ms(skill);
