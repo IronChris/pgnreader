@@ -342,6 +342,51 @@ enum GamesSource {
     Library,
 }
 
+/// The Library-mode filter controls' state (phase 3.5: result / ECO / date
+/// combos join the text box). Compared as a whole to decide when to
+/// re-query the database — the text box alone used to be the trigger, which
+/// would miss changes to the new controls. Session-only, like the source.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LibraryFilterState {
+    /// Substring on white / black / event (the main filter box).
+    text: String,
+    /// The STORED result token ("1-0" / "0-1" / "1/2-1/2" / "*"); empty = Any.
+    result: String,
+    /// ECO prefix ("D4" matches "D41"); empty = any.
+    eco: String,
+    /// `date_sort >= ` — "YYYY", "YYYY-MM" or "YYYY-MM-DD" (the column is
+    /// lexicographically sorted, so prefixes compare correctly).
+    date_from: String,
+    /// `date_sort <= ` — same formats as `date_from`.
+    date_to: String,
+}
+
+impl LibraryFilterState {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    /// The library query this state describes. Malformed / empty fields
+    /// simply do not apply (a bad date bound is ignored, matching the
+    /// "unparseable dates are excluded by a bound" rule); the library
+    /// escapes LIKE wildcards itself.
+    fn to_game_filter(&self) -> crate::library::GameFilter {
+        let opt = |s: &str| {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.trim().to_string())
+            }
+        };
+        crate::library::GameFilter {
+            text: opt(&self.text),
+            result: opt(&self.result),
+            eco: opt(&self.eco),
+            date_from: opt(&self.date_from),
+            date_to: opt(&self.date_to),
+        }
+    }
+}
+
 pub struct App {
     games: Vec<PgnGame>,
     game_index: usize,
@@ -357,10 +402,17 @@ pub struct App {
     /// database, so this is the filtered set; `[`/`]` walk it as-is).
     /// Refreshed on mode switch, filter change and after imports.
     library_rows: Vec<crate::library::GameRow>,
-    /// The `game_filter` text `library_rows` was last built from — the
-    /// re-query trigger (a keystroke that doesn't change the trimmed text
-    /// must not hit the database).
-    library_filter_applied: String,
+    /// The Library-mode filter controls' CURRENT state (text is synced in
+    /// from `game_filter` each frame). Phase 3.5.
+    library_filter: LibraryFilterState,
+    /// The filter state `library_rows` was last built from — `library_filter`
+    /// != this triggers the re-query (compared as a WHOLE, so every control
+    /// triggers it; a frame with no actual change must not hit the DB).
+    library_rows_built_from: LibraryFilterState,
+    /// The result combo's choice index into `games_panel`'s RESULTS table
+    /// (0 = Any). egui combos need a stable selected_text; the mapping from
+    /// index to the stored PGN token lives there.
+    library_result_pick: usize,
     /// In `Library` mode the SELECTED game's row ID (durable across filter
     /// edits — the row INDEX means nothing once the list is filtered; the
     /// highlight is derived from the id each frame). `game_index` stays 0
@@ -618,7 +670,9 @@ impl App {
             game_filter: String::new(),
             games_source: GamesSource::default(),
             library_rows: Vec::new(),
-            library_filter_applied: String::new(),
+            library_filter: LibraryFilterState::default(),
+            library_rows_built_from: LibraryFilterState::default(),
+            library_result_pick: 0,
             library_selected_id: None,
             library_path: config_path
                 .as_ref()
@@ -692,10 +746,10 @@ impl App {
                     imported, skipped
                 );
                 // Keep an open Library-mode panel in sync with the import
-                // (re-query with the CURRENT filter text).
+                // (re-query with the CURRENT filter state).
                 if self.games_source == GamesSource::Library {
-                    let text = self.library_filter_applied.clone();
-                    self.refresh_library_rows_filtered(&text);
+                    let state = self.library_filter.clone();
+                    self.refresh_library_rows_filtered(&state);
                 }
             }
             Err(e) => {
@@ -1345,17 +1399,71 @@ impl App {
             egui::TextEdit::singleline(&mut self.game_filter)
                 .hint_text("Filter by name / event / result…"),
         );
+
+        // Phase 3.5: in LIBRARY mode a second row of filter controls joins
+        // the text box — result combo, ECO prefix box, date bounds — all
+        // driving the SAME database query. File mode shows none of this and
+        // keeps its in-memory filter, untouched.
+        if self.games_source == GamesSource::Library {
+            ui.horizontal(|ui| {
+                // Result: display label <-> stored PGN token ("½-½" is shown,
+                // "1/2-1/2" is what the column holds).
+                const RESULTS: [(&str, &str); 5] = [
+                    ("Any result", ""),
+                    ("1-0", "1-0"),
+                    ("0-1", "0-1"),
+                    ("½-½", "1/2-1/2"),
+                    ("Unfinished *", "*"),
+                ];
+                let pick = self.library_result_pick.min(RESULTS.len() - 1);
+                egui::ComboBox::from_id_salt("lib_result")
+                    .selected_text(RESULTS[pick].0)
+                    .show_ui(ui, |ui| {
+                        for (i, (l, _)) in RESULTS.iter().enumerate() {
+                            if ui.selectable_label(i == pick, *l).clicked() {
+                                self.library_result_pick = i;
+                                self.library_filter.result = RESULTS[i].1.to_string();
+                            }
+                        }
+                    });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.library_filter.eco)
+                        .hint_text("ECO")
+                        .desired_width(46.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.library_filter.date_from)
+                        .hint_text("from")
+                        .desired_width(70.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.library_filter.date_to)
+                        .hint_text("to")
+                        .desired_width(70.0),
+                );
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Clear all library filters")
+                    .clicked()
+                {
+                    self.game_filter.clear();
+                    self.library_result_pick = 0;
+                    self.library_filter = LibraryFilterState::default();
+                }
+            });
+        }
         ui.separator();
 
-        // Phase 3: in LIBRARY mode the filter is a DATABASE QUERY —
-        // re-query only when the trimmed text actually changed (`library_rows`
-        // then always holds the DISPLAYED rows, so `[`/`]` walk the filtered
-        // set for free). File mode keeps its in-memory filter, untouched.
+        // Phase 3/3.5: in LIBRARY mode the filters are a DATABASE QUERY —
+        // re-query only when the filter state ACTUALLY changed (compared as
+        // a whole, so every control triggers it; `library_rows` then always
+        // holds the DISPLAYED rows, so `[`/`]` walk the filtered set for
+        // free). File mode keeps its in-memory filter, untouched.
         if self.games_source == GamesSource::Library {
-            let trimmed = self.game_filter.trim().to_string();
-            if trimmed != self.library_filter_applied {
-                self.library_filter_applied = trimmed.clone();
-                self.refresh_library_rows_filtered(&trimmed);
+            self.library_filter.text = self.game_filter.trim().to_string();
+            if self.library_filter != self.library_rows_built_from {
+                self.library_rows_built_from = self.library_filter.clone();
+                self.refresh_library_rows_filtered(&self.library_rows_built_from.clone());
             }
         }
         let filter = self.game_filter.trim().to_lowercase();
@@ -1485,6 +1593,15 @@ impl App {
         self.library_rows.iter().position(|r| r.id == id)
     }
 
+    /// Reset every Library-mode filter control (text box, result combo, ECO,
+    /// date bounds) to "no filtering". The next frame's change detection
+    /// re-queries with the cleared state.
+    fn clear_library_filters(&mut self) {
+        self.game_filter.clear();
+        self.library_result_pick = 0;
+        self.library_filter = LibraryFilterState::default();
+    }
+
     /// Switch the games-panel source. File mode re-points at the file's
     /// first game; Library mode re-queries with a cleared filter and KEEPS
     /// the selection when the selected game is still listed (its id is
@@ -1492,12 +1609,12 @@ impl App {
     fn set_games_source(&mut self, source: GamesSource) {
         self.games_source = source;
         self.game_index = 0;
-        self.game_filter.clear();
-        self.library_filter_applied.clear();
         match source {
             GamesSource::File => self.rebuild_board(),
             GamesSource::Library => {
-                self.refresh_library_rows_filtered("");
+                self.clear_library_filters();
+                self.refresh_library_rows_filtered(&LibraryFilterState::default());
+                self.library_rows_built_from = LibraryFilterState::default();
                 // Keep the selection when the selected game is still listed;
                 // otherwise fall back to the first row.
                 if self
@@ -1520,23 +1637,13 @@ impl App {
         crate::library::Library::open_at(path).ok()
     }
 
-    /// Re-read the library rows (after an import or a mode switch). A
-    /// missing/unopenable library simply yields an empty list — the panel
-    /// then shows "(0)" and the user can import.
-    /// Re-read the DISPLAYED library rows for filter text `text` (phase 3:
-    /// the text drives `GameFilter.text`, a parameterized LIKE query on
-    /// white/black/event — wildcards escaped inside the library). An empty
-    /// text lists everything. A missing/unopenable library yields an empty
-    /// list — the panel then shows "(0)" and the user can import.
-    fn refresh_library_rows_filtered(&mut self, text: &str) {
-        let filter = crate::library::GameFilter {
-            text: if text.is_empty() {
-                None
-            } else {
-                Some(text.to_string())
-            },
-            ..Default::default()
-        };
+    /// Re-read the DISPLAYED library rows for the given filter state
+    /// (phase 3.5: text + result + ECO prefix + date bounds, all ANDed by
+    /// `Library::list`; an empty state lists everything). A
+    /// missing/unopenable library yields an empty list — the panel then
+    /// shows "(0)" and the user can import.
+    fn refresh_library_rows_filtered(&mut self, state: &LibraryFilterState) {
+        let filter = state.to_game_filter();
         self.library_rows = match self.library() {
             Some(lib) => lib.list(&filter).unwrap_or_default(),
             None => Vec::new(),
@@ -3880,7 +3987,12 @@ mod tests {
         // Switch to Library mode: rows are listed, and the first row loads
         // onto the board as a real game.
         app.set_games_source(GamesSource::Library);
-        assert_eq!(app.library_rows.len(), 1);
+        assert_eq!(
+            app.library_rows.len(),
+            1,
+            "rows after switch: {:?}",
+            app.library_rows
+        );
         assert_eq!(app.games_source, GamesSource::Library);
         assert_eq!(app.library_selected_id, Some(app.library_rows[0].id));
         let board = app.board.as_ref().expect("library game loaded");
@@ -3971,6 +4083,116 @@ mod tests {
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
         let _ = (second_id,); // kept for readability of the id pairing above
+    }
+
+    /// Phase 3.5: the result / ECO / date controls drive the SAME database
+    /// query as the text box — each narrows the rows on its own, they AND
+    /// together, and the ✕ reset restores everything. Driven through the
+    /// filter STATE (what the controls write), not through synthetic clicks,
+    /// so the test covers the query wiring without egui interaction plumbing.
+    #[test]
+    fn library_filter_combos_narrow_the_query() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "library_filter_combos");
+        let lib_path = cfg.with_extension("library.db"); // per-test unique (see above)
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Four games: two results, two ECO families, two date eras. One tag
+        // per line — the PGN spec's seven-space separator is not required by
+        // the parser, but keeping the fixtures conventional avoids surprises.
+        let mk = |white: &str, eco: &str, date: &str, result: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white} \"]\n[Black \"Z\"]\n[Result \"{result}\"]\n\
+                 [Date \"{date}\"]\n[ECO \"{eco}\"]\n\n1.e4 *\n"
+            )
+        };
+        let text = format!(
+            "{}{}{}{}",
+            mk("Alpha", "D41", "2021.11.23", "1-0"),
+            mk("Bravo", "B90", "2021.11.24", "0-1"),
+            mk("Charlie", "D41", "1985.01.01", "1-0"),
+            mk("Delta", "B90", "1985.01.02", "*"),
+        );
+        let src = std::env::temp_dir().join(format!("pgnreader-combos-{}.pgn", std::process::id()));
+        std::fs::write(&src, text).expect("write fixture");
+        app.import_to_library(&src.to_string_lossy());
+        assert!(app.status.contains("4 game(s) added"), "{}", app.status);
+
+        app.set_games_source(GamesSource::Library);
+        assert_eq!(app.library_rows.len(), 4);
+        // Sanity: the header columns the filters query were extracted.
+        assert!(
+            app.library_rows.iter().all(|r| !r.result.is_empty()),
+            "fixture results extracted: {:?}",
+            app.library_rows
+                .iter()
+                .map(|r| &r.result)
+                .collect::<Vec<_>>()
+        );
+        let run = |app: &mut App| run_frames(&ctx, app, 1200.0, 800.0, 2);
+
+        // Result combo: exact token (the ½-½ label maps to "1/2-1/2").
+        app.library_filter.result = "1-0".to_string();
+        run(&mut app);
+        assert_eq!(app.library_rows.len(), 2, "result = 1-0");
+        assert!(app.library_rows.iter().all(|r| r.result == "1-0"));
+
+        // ECO prefix narrows independently.
+        app.clear_library_filters();
+        run(&mut app);
+        app.library_filter.eco = "B9".to_string();
+        run(&mut app);
+        assert_eq!(app.library_rows.len(), 2, "ECO prefix B9");
+        assert!(app
+            .library_rows
+            .iter()
+            .all(|r| r.ec0.as_deref() == Some("B90")));
+
+        // Date bounds (dashed input is normalized to the column's dotted
+        // form — see the library's date_bound test). `date_from` is a LOWER
+        // bound: ">= 1985-01-01" keeps both games; an UPPER bound is what
+        // isolates an era.
+        app.clear_library_filters();
+        run(&mut app);
+        app.library_filter.date_from = "1985-01-01".to_string();
+        run(&mut app);
+        assert_eq!(app.library_rows.len(), 4, "date_from 1985-01-01 keeps all");
+        app.library_filter.date_to = "1990-01-01".to_string();
+        run(&mut app);
+        assert_eq!(
+            app.library_rows.len(),
+            2,
+            "date_to 1990-01-01 keeps the 1985 games"
+        );
+        assert!(app.library_rows.iter().all(|r| r
+            .date_sort
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("1985")));
+
+        // Controls AND together: ECO B9 + unfinished (*) = Delta only.
+        app.library_filter.eco = "B9".to_string();
+        app.library_filter.result = "*".to_string();
+        run(&mut app);
+        assert_eq!(app.library_rows.len(), 1, "ECO AND result");
+        // The fixture pads player names with a trailing space (PGN
+        // convention for the parser's tag scanning); compare trimmed.
+        assert_eq!(app.library_rows[0].white.trim(), "Delta");
+
+        // Text + combos AND: a non-matching name empties the list.
+        app.game_filter = "alph".to_string();
+        run(&mut app);
+        assert!(app.library_rows.is_empty(), "text AND ECO AND result");
+
+        // ✕ resets everything and the next frame restores all rows.
+        app.clear_library_filters();
+        run(&mut app);
+        assert_eq!(app.library_rows.len(), 4, "clear restores all rows");
+        assert!(app.library_filter.is_empty());
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
     }
 
     /// The adjustable label font size rescales the derived column width on

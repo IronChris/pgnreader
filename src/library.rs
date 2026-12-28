@@ -21,8 +21,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version marker (`PRAGMA user_version`). Bump + add a migration
-/// branch in `open_at` when the schema changes.
-const SCHEMA_VERSION: i64 = 1;
+/// branch in `open_at` when the schema changes. Current: 2 (dashed
+/// `date_sort`; v1 databases are migrated in place).
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
@@ -57,6 +58,40 @@ CREATE INDEX idx_games_date   ON games(date_sort);
 CREATE INDEX idx_games_eco    ON games(ec0);
 CREATE INDEX idx_games_event  ON games(event);
 "#;
+
+/// The v1 -> v2 migration: ADD a dashed `date_sort_iso` column alongside
+/// the original dotted `date_sort`. The dotted column is KEPT and stays the
+/// query target (date-bound filters normalize user input to it — see
+/// `Library::list`); the ISO column exists for future display/sort use.
+/// Additive-only, so the migration is trivially safe to re-run.
+const SCHEMA_V2: &str = r#"
+UPDATE games SET date_sort_iso =
+    substr(date_sort, 1, 4) || '-' || substr(date_sort, 6, 2) || '-' || substr(date_sort, 9, 2)
+    WHERE date_sort IS NOT NULL AND date_sort_iso IS NULL;
+"#;
+
+/// The additive column the v2 migration adds. SQLite has no
+/// `ADD COLUMN IF NOT EXISTS`, so `open_at` checks `PRAGMA table_info` and
+/// only runs the ALTER when the column is missing (a v2 database — new or
+/// already-migrated — must open without error).
+const DATE_SORT_ISO_COLUMN: &str = "date_sort_iso";
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({})", table))
+        .map_err(|e| format!("library: table_info: {}", e))?;
+    let mut found = false;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("library: table_info rows: {}", e))?;
+    for name in rows {
+        if name.map_err(|e| format!("library: table_info row: {}", e))? == column {
+            found = true;
+            break;
+        }
+    }
+    Ok(found)
+}
 
 /// One games-panel row: cheap display fields, NO movetext (the panel lists
 /// hundreds of games without parsing any of them).
@@ -130,10 +165,45 @@ impl Library {
         if version == 0 {
             conn.execute_batch(SCHEMA_V1)
                 .map_err(|e| format!("library: creating schema: {}", e))?;
+            if !has_column(&conn, "games", DATE_SORT_ISO_COLUMN)? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE games ADD COLUMN {} TEXT",
+                    DATE_SORT_ISO_COLUMN
+                ))
+                .map_err(|e| format!("library: adding {}: {}", DATE_SORT_ISO_COLUMN, e))?;
+                conn.execute_batch(SCHEMA_V2)
+                    .map_err(|e| format!("library: populating {}: {}", DATE_SORT_ISO_COLUMN, e))?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_games_date_iso ON games(date_sort_iso)",
+            )
+            .map_err(|e| format!("library: date_sort_iso index: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version != SCHEMA_VERSION {
-            // v1 is the only schema so far; anything else is from the future.
+        } else if version == 1 || version == SCHEMA_VERSION {
+            // (v1 databases land here; so does an already-v2 re-open.)
+            // v1 -> v2, AND the idempotent re-run for an already-v2
+            // database: add the ISO column when missing (PRAGMA-guarded —
+            // SQLite has no ADD COLUMN IF NOT EXISTS), backfill rows whose
+            // ISO form is still NULL, index. ADDITIVE ONLY: no existing
+            // column or row value is altered or removed, so a v1 database's
+            // games are untouched — the migration only ever adds.
+            if !has_column(&conn, "games", DATE_SORT_ISO_COLUMN)? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE games ADD COLUMN {} TEXT",
+                    DATE_SORT_ISO_COLUMN
+                ))
+                .map_err(|e| format!("library: adding {}: {}", DATE_SORT_ISO_COLUMN, e))?;
+            }
+            conn.execute_batch(SCHEMA_V2)
+                .map_err(|e| format!("library: v2 backfill: {}", e))?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_games_date_iso ON games(date_sort_iso)",
+            )
+            .map_err(|e| format!("library: date_sort_iso index: {}", e))?;
+            conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
+                .map_err(|e| format!("library: writing schema version: {}", e))?;
+        } else if version > SCHEMA_VERSION {
             return Err(format!(
                 "library schema version {} is newer than this build ({})",
                 version, SCHEMA_VERSION
@@ -238,12 +308,14 @@ impl Library {
             params.push(format!("{}%", like_escape(e)));
         }
         if let Some(d) = &filter.date_from {
+            // The column holds the tag's DOTTED form; normalize user input
+            // ("1985-01-01" or "1985.01.01") to it so both spellings work.
             conds.push("date_sort IS NOT NULL AND date_sort >= ?".to_string());
-            params.push(d.clone());
+            params.push(normalize_date(d).unwrap_or_else(|| d.clone()));
         }
         if let Some(d) = &filter.date_to {
             conds.push("date_sort IS NOT NULL AND date_sort <= ?".to_string());
-            params.push(d.clone());
+            params.push(normalize_date(d).unwrap_or_else(|| d.clone()));
         }
         if !conds.is_empty() {
             sql.push_str(" WHERE ");
@@ -420,7 +492,10 @@ fn header_columns(
         white_elo: elo("WhiteElo"),
         black: game.black().to_string(),
         black_elo: elo("BlackElo"),
-        result: game.result.clone().or_else(|| tag("Result")),
+        // The [Result] TAG is authoritative for the column: `game.result`
+        // is the movetext's terminal token, which is "*" for unfinished
+        // games and would shadow the tag. (They agree for decided games.)
+        result: tag("Result").or_else(|| game.result.clone()),
         time_control: tag("TimeControl"),
         utc_date: tag("UTCDate"),
         ec0: tag("ECO"),
@@ -443,8 +518,17 @@ fn count_mainline_plies(game: &crate::pgn::PgnGame) -> usize {
 /// "????.??.??", "2021.11.23" and the plain "2021.11.23" forms; returns
 /// None when the year is unparseable (the game then sorts out of date
 /// ranges rather than pretending to be old).
+///
+///
+/// The output keeps the tag's DOTS (the column's native form); the
+/// date-bound filters normalize USER input ("1985-01-01") through this
+/// same function so both spellings compare against one format.
 fn normalize_date(date: &str) -> Option<String> {
-    let parts: Vec<&str> = date.split('.').collect();
+    // Accept BOTH separators: the tag's dots ("1985.01.01") and the
+    // filter UI's dashes ("1985-01-01") normalize to the same dotted form
+    // the column stores.
+    let normalized = date.replace('-', ".");
+    let parts: Vec<&str> = normalized.split('.').collect();
     if parts.len() < 3 {
         return None;
     }
@@ -751,7 +835,7 @@ mod tests {
         );
         assert!(
             lib.list(&GameFilter {
-                date_from: Some("2026.01.02".into()),
+                date_from: Some("2026-01-02".into()),
                 ..Default::default()
             })
             .unwrap()
@@ -760,11 +844,169 @@ mod tests {
         );
         assert!(lib
             .list(&GameFilter {
-                date_to: Some("2026.01.01".into()),
+                date_to: Some("2026-01-01".into()),
                 ..Default::default()
             })
             .unwrap()
             .is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn date_bound_query_normalizes_dashed_input() {
+        // The combos hand the filter DASHED dates ("1985-01-01"); the column
+        // stores DOTTED ("1985.01.01"). The query must normalize user input
+        // to the column's form — this is the exact regression the filter
+        // combos hit (a dashed bound silently matched everything).
+        let (mut lib, _path) = temp_lib("datebound");
+        // One tag per line, conventional PGN (the parser does not require
+        // the spec's seven-space separator, but fixtures should not rely on
+        // leniency).
+        let game_text = |white: &str, black: &str, date: &str, mv: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white}\"]\n[Black \"{black}\"][Result \"*\"]\n[Date \"{date}\"]\n\n{mv} *\n"
+            )
+        };
+        let imports: Vec<ImportGame> = [
+            ("A", "B", "1985.01.01", "1.e4"),
+            ("C", "D", "2021.11.23", "1.d4"),
+        ]
+        .iter()
+        .map(|&(w, b, d, m)| {
+            let pgn = game_text(w, b, d, m);
+            let game = crate::pgn::parse(&pgn).unwrap().remove(0);
+            ImportGame { pgn, game }
+        })
+        .collect();
+        lib.import_games(None, &imports).unwrap();
+        assert_eq!(lib.count().unwrap(), 2);
+        // Sanity: the Date tags were extracted into date_sort.
+        let all = lib.list(&GameFilter::default()).unwrap();
+        assert!(
+            all.iter().all(|r| r.date_sort.is_some()),
+            "date_sort extracted: {:?}",
+            all.iter().map(|r| &r.date_sort).collect::<Vec<_>>()
+        );
+
+        // Dashed bound (what the UI sends) behaves like the dotted one.
+        let dashed = lib
+            .list(&GameFilter {
+                date_from: Some("1985-01-01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let dotted = lib
+            .list(&GameFilter {
+                date_from: Some("1985.01.01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        // `date_from` is a LOWER bound: ">= 1985-01-01" keeps BOTH games
+        // (1985 and 2021 are both after it) — the dashed and dotted bounds
+        // must agree, and an UPPER bound is what isolates the 1985 game.
+        assert_eq!(dashed.len(), 2, "date_from keeps everything at/after 1985");
+        assert_eq!(dashed[0].white, dotted[0].white, "both spellings agree");
+        let to_dashed = lib
+            .list(&GameFilter {
+                date_to: Some("1990-01-01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let to_dotted = lib
+            .list(&GameFilter {
+                date_to: Some("1990.01.01".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(to_dashed.len(), 1, "date_to isolates the 1985 game");
+        assert_eq!(to_dashed[0].white, to_dotted[0].white);
+        assert_eq!(to_dashed[0].white, "A");
+    }
+
+    /// The v1 -> v2 migration must be ADDITIVE: an existing v1 database
+    /// (no `date_sort_iso` column) opens, gains the column + ISO values,
+    /// and every pre-existing row keeps its data — including the original
+    /// dotted `date_sort` and the stored PGN. Re-opening (the idempotent
+    /// re-run) changes nothing further.
+    #[test]
+    fn v1_migration_is_additive_and_idempotent() {
+        let path = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-v1mig-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        // Build a v1 database the OLD way (SCHEMA_V1 only, version 1) and
+        // store one game through it.
+        {
+            let conn = Connection::open(&path).expect("open v1 db");
+            conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+            conn.pragma_update_only_set("user_version", 1)
+                .expect("version 1");
+        }
+        // Seed the v1 database DIRECTLY (raw SQL, v1 column list) so the row
+        // exists BEFORE any migration runs — the assertions below then
+        // inspect the migration's effect on a pre-existing row.
+        let original_pgn = ONE_GAME.to_string();
+        {
+            let conn = Connection::open(&path).expect("seed v1");
+            conn.execute(
+                "INSERT INTO games (pgn, imported_at, source, \"date\", date_sort,                  white, black, result, move_count, content_sha)                  VALUES (?1, '2026-01-01T00:00:00Z', 'import', '2026.01.02', '2026.01.02',                          'A', 'B', '1-0', 5, 'seed')",
+                rusqlite::params![original_pgn],
+            )
+            .expect("seed row");
+        }
+        {
+            // Re-open: this is the v1 -> v2 migration under test.
+            let _lib = Library::open_at(&path).expect("migrate v1 -> v2");
+        }
+
+        // Inspect the migrated database directly.
+        let conn = Connection::open(&path).expect("reopen");
+        let version: i64 = conn
+            .pragma_update_only("user_version")
+            .expect("read version");
+        assert_eq!(version, SCHEMA_VERSION, "migrated to v2");
+        assert!(
+            has_column(&conn, "games", "date_sort_iso").expect("column check"),
+            "the ISO column was added"
+        );
+        // The pre-existing columns and their values are intact: the row
+        // count, the stored PGN, and the ORIGINAL dotted date_sort.
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(count, 1);
+        let (pgn, date_sort): (String, Option<String>) = conn
+            .query_row("SELECT pgn, date_sort FROM games WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("row");
+        assert_eq!(pgn, original_pgn, "stored PGN untouched by migration");
+        assert_eq!(
+            date_sort.as_deref(),
+            Some("2026.01.02"),
+            "the dotted date_sort is unchanged"
+        );
+        // And the ISO column was backfilled from it.
+        let iso: Option<String> = conn
+            .query_row("SELECT date_sort_iso FROM games WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("iso");
+        assert_eq!(iso.as_deref(), Some("2026-01-02"));
+
+        // Re-open: the idempotent re-run must not fail or change anything.
+        {
+            let lib = Library::open_at(&path).expect("re-open v2");
+            assert_eq!(lib.count().unwrap(), 1);
+        }
+        let count2: i64 = Connection::open(&path)
+            .expect("reopen 2")
+            .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
+            .expect("count 2");
+        assert_eq!(count2, 1, "re-run changed nothing");
+
         std::fs::remove_file(&path).ok();
     }
 
