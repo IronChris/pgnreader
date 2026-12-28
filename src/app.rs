@@ -1146,14 +1146,27 @@ impl App {
             }
         }
 
-        if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
-            let fen = board.fen();
-            // Re-analyze when the position or the MultiPV count changes.
-            let key = (fen.clone(), self.engine_multipv);
-            if self.engine_request.as_ref() != Some(&key) {
-                engine.analyze(&fen, self.engine_depth, self.engine_multipv);
-                self.engine_request = Some(key);
+        // Analysis requests are suppressed WHILE A PLAY GAME IS LIVE: the
+        // play channel and the analysis channel share one UCI state machine,
+        // and every Analyze sends `stop` + `isready` first. With analysis on
+        // during play, a per-frame analyze could interrupt (and, on the
+        // engine side, pre-empt) the play search — the engine then never
+        // delivers the play bestmove and play mode hangs on "thinking".
+        // The eval bar/arrow simply stay stale during play; they resume the
+        // moment play mode ends. (User-reported: "the engine is not
+        // responding" in play mode.)
+        if self.play_mode.is_none() {
+            if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
+                let fen = board.fen();
+                // Re-analyze when the position or the MultiPV count changes.
+                let key = (fen.clone(), self.engine_multipv);
+                if self.engine_request.as_ref() != Some(&key) {
+                    engine.analyze(&fen, self.engine_depth, self.engine_multipv);
+                    self.engine_request = Some(key);
+                }
             }
+        }
+        if let (Some(_board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
             let snap = engine.snapshot();
             if snap != self.engine_info {
                 self.engine_info = snap;
@@ -6880,6 +6893,55 @@ mod tests {
         assert!(plies >= 2, "engine replied (path len {})", plies);
         let san = app.board.as_ref().unwrap().current().san.clone().unwrap();
         assert!(!san.is_empty());
+    }
+
+    /// REGRESSION (user-reported: "the engine is not responding" in play
+    /// mode): the analysis loop must NOT fight the play search. With a live
+    /// play game and the engine enabled, `poll_engine` used to send an
+    /// `analyze` (stop + isready) every time the position changed — which
+    /// pre-empted the play search so its bestmove never landed and play
+    /// mode hung on "thinking". This test drives the FULL frame loop (so
+    /// poll_engine runs alongside poll_play_engine) and requires the engine
+    /// to still reply.
+    #[test]
+    #[ignore = "requires a live engine; run with --ignored when Stockfish is present"]
+    fn play_engine_replies_with_analysis_loop_live() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_engine_analysis_loop_live");
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish");
+            return;
+        };
+        app.engine = Some(Engine::start(&binary).expect("engine starts"));
+        app.engine_enabled = true;
+        app.start_play_game(Color::White);
+        // Human plays 1.e4 by dragging (full frames: poll_engine + analysis).
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let rect = app.board_rect.expect("board rect");
+        let cell = rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            rect.min + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4")
+        );
+        // The engine must STILL reply despite the analysis loop running.
+        let mut plies = 1;
+        for _ in 0..400 {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
+            plies = app.board.as_ref().unwrap().path.len();
+            if plies >= 2 {
+                break;
+            }
+        }
+        assert!(
+            plies >= 2,
+            "engine replied despite the analysis loop (path len {})",
+            plies
+        );
     }
 
     /// Game-over detection: a played-out mate sets `play_over` with the
