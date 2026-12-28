@@ -96,11 +96,15 @@ impl EngineInfo {
 
 enum Msg {
     Analyze(String, u32, u32),
-    /// Play-mode request: search `fen` at `depth` for a MOVE to play (not an
-    /// analysis). Delivered through the same state machine as `Analyze`, but
-    /// the resulting bestmove is reported via `take_play_result` instead of
-    /// the analysis snapshot, so the analysis loop never consumes it.
-    Play(String, u32),
+    /// Play-mode request: search `fen` for up to `millis` MILLISECONDS and
+    /// report the best move (not an analysis). Delivered through the same
+    /// state machine as `Analyze`, but the resulting bestmove is reported via
+    /// `take_play_result` instead of the analysis snapshot, so the analysis
+    /// loop never consumes it. A TIME budget (UCI `go movetime`), not a depth:
+    /// play mode must answer in about a second at ANY skill level — a fixed
+    /// depth search grinds for many seconds even at Skill Level 0-3, because
+    /// Skill Level only weakens the engine's move CHOICE, not its search.
+    Play(String, u64),
     Stop,
     Quit,
     SetOption(String, String),
@@ -200,6 +204,9 @@ impl Engine {
             // play channel) rather than an analysis (bestmove mirrors into
             // the snapshot).
             let mut pending_is_play = false;
+            // Time budget (ms) for a pending PLAY request (`go movetime`);
+            // `None` for analyses (`go depth`).
+            let mut pending_play_ms: Option<u64> = None;
             // setoption requests received before the engine is ready are
             // queued and flushed at readyok (before any pending search).
             let mut pending_opts: Vec<(String, String)> = Vec::new();
@@ -234,7 +241,16 @@ impl Engine {
                                         );
                                     }
                                     let _ = writeln!(stdin, "position fen {}", fen);
-                                    let _ = writeln!(stdin, "go depth {}", depth);
+                                    match pending_play_ms.take() {
+                                        // Play request: a TIME budget, so the
+                                        // engine always answers in ~this long.
+                                        Some(ms) => {
+                                            let _ = writeln!(stdin, "go movetime {}", ms);
+                                        }
+                                        None => {
+                                            let _ = writeln!(stdin, "go depth {}", depth);
+                                        }
+                                    }
                                     searching = true;
                                     let mut info = info_w.lock().unwrap();
                                     *info = EngineInfo {
@@ -278,14 +294,17 @@ impl Engine {
                         let _ = writeln!(stdin, "isready");
                         pending = Some((fen, depth, multipv));
                         pending_is_play = false;
+                        pending_play_ms = None;
                     }
-                    Ok(Msg::Play(fen, depth)) => {
+                    Ok(Msg::Play(fen, millis)) => {
                         // Same flush-and-queue path as an analysis, but the
-                        // bestmove lands in the play channel (see above).
+                        // bestmove lands in the play channel (see above) and
+                        // the search is bound by TIME, not depth.
                         let _ = writeln!(stdin, "stop");
                         let _ = writeln!(stdin, "isready");
-                        pending = Some((fen, depth, 1));
+                        pending = Some((fen, 1, 1));
                         pending_is_play = true;
+                        pending_play_ms = Some(millis.max(1));
                     }
                     Ok(Msg::Stop) => {
                         let _ = writeln!(stdin, "stop");
@@ -328,13 +347,14 @@ impl Engine {
         }
     }
 
-    /// Ask the engine to PLAY: search `fen` at `depth` and report the
-    /// bestmove through [`Engine::take_play_result`] (not the analysis
-    /// snapshot). Used by engine-play mode so a play search never disturbs
-    /// the analysis view.
-    pub fn play(&self, fen: &str, depth: u32) {
+    /// Ask the engine to PLAY: search `fen` for up to `millis` milliseconds
+    /// and report the bestmove through [`Engine::take_play_result`] (not the
+    /// analysis snapshot). Used by engine-play mode so a play search never
+    /// disturbs the analysis view. A TIME budget (not a depth) keeps the
+    /// reply prompt at any Skill Level.
+    pub fn play(&self, fen: &str, millis: u64) {
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Msg::Play(fen.to_string(), depth.max(1)));
+            let _ = tx.send(Msg::Play(fen.to_string(), millis.max(1)));
         }
     }
 

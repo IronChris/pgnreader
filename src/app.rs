@@ -974,7 +974,7 @@ impl App {
         }
         // Engine's turn: request a search when the position changed.
         if self.play_request_fen.as_deref() != Some(fen.as_str()) {
-            engine.play(&fen, PLAY_DEPTH);
+            engine.play(&fen, PLAY_MOVETIME_MS);
             self.play_request_fen = Some(fen);
             self.play_thinking = true;
             ctx.request_repaint();
@@ -3387,11 +3387,14 @@ fn play_or_offer_promotion(
     }
 }
 
-/// Search depth for engine-play moves. Deliberately modest: play mode wants
-/// a quick, strong answer, not a deep analysis (the analysis slider stays
-/// independent). 12 is near-full strength at interactive speed on any modern
-/// machine; the Skill Level pref (applied via UCI) modulates strength.
-const PLAY_DEPTH: u32 = 12;
+/// Time budget (ms) for engine-play moves. A TIME budget, not a depth:
+/// play mode must answer in about a second at ANY skill level. A fixed
+/// depth search (the first cut used depth 12) grinds for many seconds even
+/// at Skill Level 0-3, because Skill Level only weakens the engine's move
+/// CHOICE, not its search depth. 800 ms is prompt at full strength and
+/// still reaches deep enough to be strong; the Skill Level pref (applied
+/// via UCI) modulates strength independently.
+const PLAY_MOVETIME_MS: u64 = 800;
 
 /// Today's date as a PGN `Date` tag value (`YYYY.??.??`-ish; we know the
 /// real date, so use it). No chrono dep — computed from `std::time`.
