@@ -8775,6 +8775,67 @@ mod tests {
         );
     }
 
+    /// END-TO-END watchdog proof with a REAL process: a fake engine that
+    /// completes the UCI handshake (uciok/readyok, accepts setoption) but
+    /// NEVER answers a search — the wedged/died-engine class behind the
+    /// "not responding after ~13 moves" reports. The full chain runs:
+    /// process spawn → play request → position/go dispatched → no bestmove
+    /// → watchdog re-sends once → second timeout ends the game with the
+    /// "Engine stopped responding" result. No Stockfish needed; runs in CI.
+    #[test]
+    fn play_stall_watchdog_end_to_end_with_a_stuck_engine() {
+        // The fake engine: a shell script that answers the handshake and
+        // swallows everything else (position/go/stop/setoption).
+        let script = std::env::temp_dir().join(format!(
+            "pgnreader-stuck-engine-{}-e2e.sh",
+            std::process::id()
+        ));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    uci) echo \"id name Stuck\"; echo \"uciok\";;\n    isready) echo \"readyok\";;\n    quit) exit 0;;\n  esac\ndone\n",
+        )
+        .expect("write fake engine");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake engine");
+        }
+        let engine = Engine::start(script.to_str().unwrap()).expect("fake engine starts");
+
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_stall_e2e");
+        // A short timeout so the test runs fast; the production default
+        // (8 s) is what the user sees.
+        app.play_stall_timeout = std::time::Duration::from_millis(400);
+        // Inject the fake BEFORE start_play_game: it keeps an existing
+        // play engine instead of launching a real one.
+        app.play_engine = Some(engine);
+        // Human is BLACK: the engine (White) must OPEN the game, so the
+        // stall hits on move 1 — no human move needed.
+        app.start_play_game(Color::Black, false, None);
+        assert!(
+            app.play_engine.is_some(),
+            "the fake engine is the play engine"
+        );
+        // Wall-clock bound (the f5e78ea lesson): two timeouts + margin.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.play_over.is_none() && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        }
+        let (_, label) = app
+            .play_over
+            .clone()
+            .expect("the watchdog ended the stalled game (no hang)");
+        assert!(
+            label.contains("stopped responding"),
+            "the give-up label: {label}"
+        );
+        // The re-send happened exactly once before giving up.
+        assert_eq!(app.play_stall_retries, 1, "one re-send, then give up");
+        std::fs::remove_file(&script).ok();
+    }
+
     /// REGRESSION (user-reported: "game going after 13 moves the computer
     /// not responding"): a play request the engine NEVER answers must not
     /// wedge the app on "engine thinking…" forever. The stall watchdog

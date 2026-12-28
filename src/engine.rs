@@ -155,11 +155,19 @@ impl Engine {
     }
 
     pub fn start(binary: &str) -> std::io::Result<Engine> {
+        // Wire tracing (opt-in): `PGNREADER_ENGINE_TRACE=1 ./target/release/pgnreader`
+        // logs EVERY UCI line in and out (with the engine's pid) to stderr —
+        // the debugging aid that found the df9d3dd hang in one run. Off by
+        // default (zero overhead in normal use).
+        let trace = std::env::var("PGNREADER_ENGINE_TRACE").is_ok();
         let mut child = Command::new(binary)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        if trace {
+            eprintln!("[engine] started pid {} ({binary})", child.id());
+        }
         let mut stdin = child
             .stdin
             .take()
@@ -182,12 +190,18 @@ impl Engine {
             for line in BufReader::new(stdout).lines() {
                 match line {
                     Ok(l) => {
+                        if trace {
+                            eprintln!("[engine <-] {l}");
+                        }
                         if line_tx.send(FromEngine::Line(l)).is_err() {
                             break;
                         }
                     }
                     Err(_) => break,
                 }
+            }
+            if trace {
+                eprintln!("[engine] stdout closed (engine died?)");
             }
             let _ = line_tx.send(FromEngine::Died);
         });
@@ -218,6 +232,20 @@ impl Engine {
             let mut searching = false;
             let mut died = false;
 
+            // Send a UCI command to the engine, tracing it when enabled
+            // (a plain fn: a closure would borrow `stdin` for the whole
+            // scope and conflict with the final writes below).
+            fn send_cmd(trace: bool, stdin: &mut std::process::ChildStdin, cmd: &str) {
+                if trace {
+                    eprintln!("[engine ->] {cmd}");
+                }
+                let _ = writeln!(stdin, "{cmd}");
+            }
+            macro_rules! send {
+                ($cmd:expr) => {
+                    send_cmd(trace, &mut stdin, &$cmd)
+                };
+            }
             while !died {
                 // 1. drain engine output
                 while let Ok(msg) = line_rx.try_recv() {
@@ -229,13 +257,12 @@ impl Engine {
                         FromEngine::Line(line) => {
                             if line == "uciok" {
                                 if !ready {
-                                    let _ = writeln!(stdin, "isready");
+                                    send!("isready");
                                 }
                             } else if line == "readyok" {
                                 ready = true;
                                 for (name, value) in pending_opts.drain(..) {
-                                    let _ =
-                                        writeln!(stdin, "setoption name {} value {}", name, value);
+                                    send!(&format!("setoption name {} value {}", name, value));
                                 }
                                 if let Some((fen, depth, multipv)) = pending.take() {
                                     if multipv > 1 {
@@ -245,15 +272,15 @@ impl Engine {
                                             multipv
                                         );
                                     }
-                                    let _ = writeln!(stdin, "position fen {}", fen);
+                                    send!(&format!("position fen {}", fen));
                                     match pending_play_ms.take() {
                                         // Play request: a TIME budget, so the
                                         // engine always answers in ~this long.
                                         Some(ms) => {
-                                            let _ = writeln!(stdin, "go movetime {}", ms);
+                                            send!(&format!("go movetime {}", ms));
                                         }
                                         None => {
-                                            let _ = writeln!(stdin, "go depth {}", depth);
+                                            send!(&format!("go depth {}", depth));
                                         }
                                     }
                                     searching = true;
@@ -310,8 +337,8 @@ impl Engine {
                 match cmd_rx.recv_timeout(Duration::from_millis(10)) {
                     Ok(Msg::Analyze(fen, depth, multipv)) => {
                         // Flush any running search, then queue the new one.
-                        let _ = writeln!(stdin, "stop");
-                        let _ = writeln!(stdin, "isready");
+                        send!("stop");
+                        send!("isready");
                         pending = Some((fen, depth, multipv));
                         pending_is_play = false;
                         pending_play_ms = None;
@@ -320,14 +347,14 @@ impl Engine {
                         // Same flush-and-queue path as an analysis, but the
                         // bestmove lands in the play channel (see above) and
                         // the search is bound by TIME, not depth.
-                        let _ = writeln!(stdin, "stop");
-                        let _ = writeln!(stdin, "isready");
+                        send!("stop");
+                        send!("isready");
                         pending = Some((fen, 1, 1));
                         pending_is_play = true;
                         pending_play_ms = Some(millis.max(1));
                     }
                     Ok(Msg::Stop) => {
-                        let _ = writeln!(stdin, "stop");
+                        send!("stop");
                         searching = false;
                         pending = None;
                         // NOTE: `search_fen`/`pending_is_play` deliberately
@@ -338,7 +365,7 @@ impl Engine {
                     }
                     Ok(Msg::SetOption(name, value)) => {
                         if ready {
-                            let _ = writeln!(stdin, "setoption name {} value {}", name, value);
+                            send!(&format!("setoption name {} value {}", name, value));
                         } else {
                             pending_opts.push((name, value));
                         }
@@ -350,7 +377,7 @@ impl Engine {
                 let _ = stdin.flush();
             }
 
-            let _ = writeln!(stdin, "quit");
+            send!("quit");
             let _ = stdin.flush();
             let _ = child.kill();
             let _ = child.wait();
