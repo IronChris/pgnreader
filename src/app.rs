@@ -991,12 +991,18 @@ impl App {
         // game replays as 960 and the engine gets UCI_Chess960.
         let mut board_override: Option<Result<BoardState, String>> = None;
         if chess960 {
-            // Seed the PRNG from the system time (nanoseconds) — the app has
-            // no `rand` dependency and this only needs variety between games.
-            let seed = std::time::SystemTime::now()
+            // Seed the PRNG from the system time — the app has no `rand`
+            // dependency and this only needs variety between games. The seed
+            // mixes SECONDS and NANOS: `subsec_nanos` ALONE is only ~100 ns
+            // of resolution on some platforms, so two `start_play_game` calls
+            // in the same test (the two-consecutive-960-games test) could draw
+            // the SAME seed and the SAME start position — the games would then
+            // dedup to one row (the flake the soak caught). Seconds xor nanos
+            // make consecutive draws distinct in practice.
+            let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(42);
+                .unwrap_or_default();
+            let seed = (now.as_secs() as u32) ^ now.subsec_nanos();
             let mut rng: u32 = if seed == 0 { 1 } else { seed };
             let start = crate::board::random_chess960_chess(&mut || {
                 // A cheap xorshift32 step so consecutive draws differ.
