@@ -535,6 +535,74 @@ impl BoardState {
         out
     }
 
+    /// Resolve a user click/drag destination `to` for the piece on `from`
+    /// into the move's REAL target square. Normally `to` IS the target.
+    /// The one special case is CASTLING: shakmaty encodes a castle as
+    /// king-takes-own-rook in BOTH castling modes (the destination IS the
+    /// rook square, `castle_side` names the side), so "put the king on the
+    /// rook" already castles — but the user may also drop the king ANYWHERE
+    /// along the castle path (the squares between the king and the rook),
+    /// which is not itself a legal destination. This resolves those path
+    /// squares to the castle's rook-square destination. Returns `None` when
+    /// `to` is not a legal destination at all.
+    pub fn resolve_user_target(&self, from: Square, to: Square) -> Option<Square> {
+        if self
+            .position()
+            .legal_moves()
+            .iter()
+            .any(|m| m.from() == Some(from) && m.to() == to)
+        {
+            return Some(to);
+        }
+        // Castling by proxy: a king move whose destination lies on a legal
+        // castle's path (the wing segment of the king's rank between the
+        // king and the rook) resolves to that castle's destination (the
+        // rook square).
+        let piece = self.position().board().piece_at(from);
+        if piece.is_some_and(|p| p.role == Role::King) {
+            for m in self.position().legal_moves().iter() {
+                if m.from() == Some(from) && m.castling_side().is_some() {
+                    let kf = from.file().to_u32();
+                    let kr = from.rank().to_u32();
+                    let rf = m.to().file().to_u32();
+                    let lo = kf.min(rf);
+                    let hi = kf.max(rf);
+                    if to.rank().to_u32() == kr && (lo..=hi).contains(&to.file().to_u32()) {
+                        return Some(m.to());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The squares a user move FROM `from` may legally land on, for the
+    /// board's move-dot overlay: every legal destination PLUS the path
+    /// squares of any castle from `from` (the wing segment between the king
+    /// and the rook) — so "castle by dropping the king on the rook" (or
+    /// anywhere along the way) is discoverable. Deduplicated, `from` itself
+    /// excluded.
+    pub fn move_target_squares(&self, from: Square) -> Vec<Square> {
+        let mut out = self.legal_targets(from);
+        let piece = self.position().board().piece_at(from);
+        if piece.is_some_and(|p| p.role == Role::King) {
+            for m in self.position().legal_moves().iter() {
+                if m.from() == Some(from) && m.castling_side().is_some() {
+                    let kf = from.file().to_u32();
+                    let kr = from.rank().to_u32();
+                    let rf = m.to().file().to_u32();
+                    for file in kf.min(rf)..=kf.max(rf) {
+                        let sq = Square::new(file + kr * 8);
+                        if sq != from && !out.contains(&sq) {
+                            out.push(sq);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Play a user move from the selected square to `to`. Promotions
     /// auto-queen; use [`Self::promotion_choices`] + [`Self::play_role`] to
     /// let the user pick the piece (the UI does). Replays an existing child
@@ -1788,6 +1856,82 @@ mod tests960 {
             // King-takes-own-rook: the destination square holds a rook.
             let to = Square::from_ascii(&uci.as_bytes()[2..]).unwrap();
             assert_eq!(cleared.board().role_at(to), Some(Role::Rook));
+        }
+    }
+
+    /// Castling-by-proxy resolution (user ask: "to make the castle you need
+    /// to put the king on the rook"). shakmaty encodes a castle as
+    /// king-takes-own-rook in BOTH castling modes (the destination IS the
+    /// rook square), so king-onto-rook already castles; the proxy ADDS the
+    /// path squares (dropping the king anywhere between it and the rook
+    /// castles too). Non-castle moves pass through; illegal destinations
+    /// resolve to None.
+    #[test]
+    fn resolve_user_target_castles_by_proxy() {
+        // A position with both castlings available (pawns off the back
+        // ranks so the fixture stays minimal), in BOTH castling modes.
+        let fen = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
+        let make = |chess960: bool| {
+            BoardState::from_game(&PgnGame {
+                tags: if chess960 {
+                    vec![
+                        ("Variant".to_string(), "Chess960".to_string()),
+                        ("FEN".to_string(), fen.to_string()),
+                    ]
+                } else {
+                    vec![("FEN".to_string(), fen.to_string())]
+                },
+                movetext: Vec::new(),
+                root_variations: Vec::new(),
+                preamble: None,
+                result: None,
+            })
+            .unwrap()
+        };
+        for chess960 in [false, true] {
+            let b = make(chess960);
+            let e1 = Square::E1;
+            let h1 = Square::H1;
+            let a1 = Square::A1;
+            // The rook squares ARE legal king destinations in both modes
+            // (the castle UCI is king-takes-own-rook) and resolve directly:
+            assert!(b.legal_targets(e1).contains(&h1), "960={chess960}");
+            assert!(b.legal_targets(e1).contains(&a1), "960={chess960}");
+            assert_eq!(b.resolve_user_target(e1, h1), Some(h1), "960={chess960}");
+            assert_eq!(b.resolve_user_target(e1, a1), Some(a1), "960={chess960}");
+            // Path squares resolve to a castle: the squares BETWEEN king
+            // and rook (G1/B1) resolve to the rook square; the king's own
+            // step squares (F1/D1) are legal destinations in their own right
+            // (stepping the king there also sets up the castle next move —
+            // shakmaty's behavior, unchanged).
+            assert_eq!(
+                b.resolve_user_target(e1, Square::G1),
+                Some(h1),
+                "kingside path, 960={chess960}"
+            );
+            assert_eq!(
+                b.resolve_user_target(e1, Square::B1),
+                Some(a1),
+                "queenside path, 960={chess960}"
+            );
+            assert!(b.resolve_user_target(e1, Square::F1).is_some());
+            assert!(b.resolve_user_target(e1, Square::D1).is_some());
+            // A non-castle move passes through; an illegal one is None:
+            assert_eq!(b.resolve_user_target(e1, Square::E2), Some(Square::E2));
+            assert_eq!(b.resolve_user_target(e1, Square::A5), None);
+            // The dot overlay includes the path squares (discoverability):
+            let dots = b.move_target_squares(e1);
+            assert!(dots.contains(&Square::F1), "960={chess960}");
+            assert!(dots.contains(&Square::D1), "960={chess960}");
+            assert!(dots.contains(&h1), "960={chess960}");
+            assert!(!dots.contains(&e1), "the origin is not a target");
+        }
+        // The castle actually PLAYS from the rook square (both modes):
+        for chess960 in [false, true] {
+            let mut b = make(chess960);
+            b.selected = Some(Square::E1);
+            b.play(Square::H1).expect("castle plays");
+            assert_eq!(b.current().san.as_deref(), Some("O-O"), "960={chess960}");
         }
     }
 }

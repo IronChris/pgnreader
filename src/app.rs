@@ -3802,20 +3802,26 @@ impl App {
                     if let Some(drag) = self.piece_drag.take() {
                         if drag.active {
                             if let Some(sq) = paint.released {
-                                if sq != drag.from && board.legal_targets(drag.from).contains(&sq) {
+                                // Castling by proxy: dropping the king on the
+                                // rook (or anywhere along the castle path)
+                                // resolves to the castle's real target.
+                                let target = board
+                                    .resolve_user_target(drag.from, sq)
+                                    .filter(|t| *t != drag.from);
+                                if let Some(to) = target {
                                     if tutor_live {
                                         if let Some(session) = self.tutor.as_mut() {
                                             let (accept, fb) =
-                                                tutor_judge(board, session, drag.from, sq);
+                                                tutor_judge(board, session, drag.from, to);
                                             tutor_feedback = fb;
                                             if accept {
-                                                tutor_accept = Some((drag.from, sq));
+                                                tutor_accept = Some((drag.from, to));
                                             } else {
                                                 tutor_rejected = true;
                                             }
                                         }
                                     } else {
-                                        tutor_accept = Some((drag.from, sq));
+                                        tutor_accept = Some((drag.from, to));
                                     }
                                 }
                                 // Invalid/off-board drop: the piece returns;
@@ -3834,18 +3840,22 @@ impl App {
                             board.selected = None;
                         } else if board.selected.is_some() {
                             let from = board.selected.expect("just checked");
-                            if tutor_live {
-                                if let Some(session) = self.tutor.as_mut() {
-                                    let (accept, fb) = tutor_judge(board, session, from, sq);
-                                    tutor_feedback = fb;
-                                    if accept {
-                                        tutor_accept = Some((from, sq));
-                                    } else {
-                                        tutor_rejected = true;
+                            // Castling by proxy (see the drag path above).
+                            let target = board.resolve_user_target(from, sq);
+                            if let Some(to) = target {
+                                if tutor_live {
+                                    if let Some(session) = self.tutor.as_mut() {
+                                        let (accept, fb) = tutor_judge(board, session, from, to);
+                                        tutor_feedback = fb;
+                                        if accept {
+                                            tutor_accept = Some((from, to));
+                                        } else {
+                                            tutor_rejected = true;
+                                        }
                                     }
+                                } else {
+                                    tutor_accept = Some((from, to));
                                 }
-                            } else {
-                                tutor_accept = Some((from, sq));
                             }
                         } else if piece_is_mine(board, sq) {
                             board.selected = Some(sq);
@@ -4338,7 +4348,12 @@ fn handle_board_painting(
     };
 
     let selected = board.selected;
-    let targets: Vec<Square> = selected.map(|s| board.legal_targets(s)).unwrap_or_default();
+    // Move dots: legal destinations PLUS the castle path squares (so
+    // "castle by dropping the king on the rook / anywhere along the way"
+    // is discoverable — the user ask of 2026-12-29).
+    let targets: Vec<Square> = selected
+        .map(|s| board.move_target_squares(s))
+        .unwrap_or_default();
 
     // squares
     for file in 0..8 {
