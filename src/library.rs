@@ -105,6 +105,24 @@ pub struct GameRow {
     pub date_sort: Option<String>,
     pub ec0: Option<String>,
     pub move_count: i64,
+    /// The dashed "YYYY-MM-DD" form (`date_sort_iso`, schema v2) — what
+    /// [`ListOrder::ByDate`] sorts on and what the panel shows next to a
+    /// row when sorted by date. `None` when the [Date] tag was unparseable.
+    pub date_iso: Option<String>,
+}
+
+/// Row ordering for [`Library::list`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListOrder {
+    /// Newest import first — the historical default (`ORDER BY id`).
+    #[default]
+    Recent,
+    /// Oldest import first.
+    Oldest,
+    /// Chronological by game date (`date_sort_iso`, schema v2's indexed
+    /// column): undated games LAST, `id` breaking ties so the order is
+    /// stable.
+    ByDate,
 }
 
 /// Search/sort criteria for [`Library::list`] — all optional, ANDed. v1
@@ -121,6 +139,9 @@ pub struct GameFilter {
     /// date are EXCLUDED by a date bound — they can't be ordered).
     pub date_from: Option<String>,
     pub date_to: Option<String>,
+    /// Row ordering (default [`ListOrder::Recent`] = import order, so
+    /// existing callers are unaffected).
+    pub order: ListOrder,
 }
 
 /// A parsed game plus the original text it came from — what
@@ -290,7 +311,7 @@ impl Library {
     pub fn list(&self, filter: &GameFilter) -> Result<Vec<GameRow>, String> {
         let mut sql = String::from(
             "SELECT id, white, black, COALESCE(result,''), COALESCE(event,''), \
-             date_sort, ec0, COALESCE(move_count,0) FROM games",
+             date_sort, ec0, COALESCE(move_count,0), date_sort_iso FROM games",
         );
         let mut conds: Vec<String> = Vec::new();
         let mut params: Vec<String> = Vec::new();
@@ -321,7 +342,14 @@ impl Library {
             sql.push_str(" WHERE ");
             sql.push_str(&conds.join(" AND "));
         }
-        sql.push_str(" ORDER BY id");
+        // Ordering: the default stays `ORDER BY id` (import order — every
+        // existing caller/test); ByDate uses the v2 column's index, with
+        // undated games last and id breaking ties for stability.
+        match filter.order {
+            ListOrder::Recent => sql.push_str(" ORDER BY id"),
+            ListOrder::Oldest => sql.push_str(" ORDER BY id DESC"),
+            ListOrder::ByDate => sql.push_str(" ORDER BY date_sort_iso IS NULL, date_sort_iso, id"),
+        }
 
         let mut stmt = self
             .conn
@@ -338,6 +366,7 @@ impl Library {
                     date_sort: row.get(5)?,
                     ec0: row.get(6)?,
                     move_count: row.get(7)?,
+                    date_iso: row.get(8)?,
                 })
             })
             .map_err(|e| format!("library: list rows: {}", e))?
@@ -408,8 +437,9 @@ impl Library {
             .execute(
                 "INSERT INTO games (pgn, source_file, imported_at, source, event, site, round, \
                  \"date\", date_sort, white, white_elo, black, black_elo, result, time_control, \
-                 utc_date, ec0, ec0_url, opening, move_count, start_fen, content_sha) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                 utc_date, ec0, ec0_url, opening, move_count, start_fen, content_sha, \
+                 date_sort_iso) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
                 rusqlite::params![
                     rec.pgn,
                     rec.source_file,
@@ -433,6 +463,7 @@ impl Library {
                     rec.move_count,
                     rec.start_fen,
                     rec.content_sha,
+                    rec.date_iso,
                 ],
             )
             .map_err(|e| format!("library: insert: {}", e))?;
@@ -466,6 +497,10 @@ struct GameRecord {
     move_count: i64,
     start_fen: Option<String>,
     content_sha: String,
+    /// The dashed ISO form of `date` (schema v2's column) — derived at
+    /// INSERT time so a fresh database never has NULL `date_sort_iso` for a
+    /// dated game (the v2 backfill only covers pre-existing rows).
+    date_iso: Option<String>,
 }
 
 fn header_columns(
@@ -504,7 +539,17 @@ fn header_columns(
         move_count: count_mainline_plies(game) as i64,
         start_fen: game.start_fen().map(str::to_string),
         content_sha: sha.to_string(),
+        date_iso: tag("Date")
+            .and_then(|d| normalize_date(&d))
+            .as_deref()
+            .map(dashed),
     }
+}
+
+/// "2021.11.23" -> "2021-11-23" (the v2 column's dashed form). Input is
+/// already a normalized dotted date from `normalize_date`.
+fn dashed(dotted: &str) -> String {
+    dotted.replace('.', "-")
 }
 
 /// Mainline plies (variations excluded) — for the panel's "33 moves"-style
@@ -1006,6 +1051,78 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM games", [], |r| r.get(0))
             .expect("count 2");
         assert_eq!(count2, 1, "re-run changed nothing");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// ListOrder: Recent (default) = import order; Oldest reverses it;
+    /// ByDate orders chronologically on date_sort_iso with undated games
+    /// LAST and id breaking ties (stable).
+    #[test]
+    fn list_order_recent_oldest_bydate() {
+        let (mut lib, path) = temp_lib("order");
+        // Three games imported in NON-chronological order; the third has no
+        // parseable date (date_sort_iso stays NULL after the v2 backfill).
+        let game_text = |white: &str, date: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white}\"]\n[Black \"Z\"][Result \"*\"]\n[Date \"{date}\"]\n\n1.e4 *\n"
+            )
+        };
+        let fixtures = [
+            ("Mid", "2010.06.15"),
+            ("Early", "1995.01.01"),
+            ("NoDate", "????.??.??"),
+        ];
+        let imports: Vec<ImportGame> = fixtures
+            .iter()
+            .map(|&(w, d)| {
+                let pgn = game_text(w, d);
+                let game = crate::pgn::parse(&pgn).unwrap().remove(0);
+                ImportGame { pgn, game }
+            })
+            .collect();
+        lib.import_games(None, &imports).unwrap();
+        // NOTE: the v2 backfill runs on OPEN (open_at), not on import — a DB
+        // created fresh at v2 and written through in this process has NULL
+        // date_sort_iso until reopened. (The app opens the library per
+        // operation, so it always sees backfilled values; this test exercises
+        // the same lifecycle.)
+        drop(lib);
+        let lib = Library::open_at(&path).expect("re-open to backfill");
+
+        let names = |rows: &[GameRow]| -> Vec<String> {
+            rows.iter().map(|r| r.white.trim().to_string()).collect()
+        };
+
+        // Recent (default): import order.
+        let recent = lib.list(&GameFilter::default()).unwrap();
+        assert_eq!(names(&recent), vec!["Mid", "Early", "NoDate"]);
+
+        // Oldest: reversed import order.
+        let oldest = lib
+            .list(&GameFilter {
+                order: ListOrder::Oldest,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(names(&oldest), vec!["NoDate", "Early", "Mid"]);
+
+        // ByDate: chronological, undated LAST regardless of import order.
+        let by_date = lib
+            .list(&GameFilter {
+                order: ListOrder::ByDate,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            names(&by_date),
+            vec!["Early", "Mid", "NoDate"],
+            "1995 before 2010, undated last"
+        );
+        // The dated rows carry the dashed ISO form the panel displays.
+        assert_eq!(by_date[0].date_iso.as_deref(), Some("1995-01-01"));
+        assert_eq!(by_date[1].date_iso.as_deref(), Some("2010-06-15"));
+        assert_eq!(by_date[2].date_iso, None);
 
         std::fs::remove_file(&path).ok();
     }

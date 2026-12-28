@@ -359,6 +359,11 @@ struct LibraryFilterState {
     date_from: String,
     /// `date_sort <= ` — same formats as `date_from`.
     date_to: String,
+    /// Row ordering (phase 3.6): Recent = import order (the historical
+    /// default), Oldest reverses it, ByDate is chronological on the v2
+    /// `date_sort_iso` column. Part of the state, so changing it re-queries
+    /// through the same whole-state trigger as every other control.
+    order: crate::library::ListOrder,
 }
 
 impl LibraryFilterState {
@@ -383,6 +388,7 @@ impl LibraryFilterState {
             eco: opt(&self.eco),
             date_from: opt(&self.date_from),
             date_to: opt(&self.date_to),
+            order: self.order,
         }
     }
 }
@@ -1426,6 +1432,33 @@ impl App {
                             }
                         }
                     });
+                // Sort (phase 3.6): Recent / Oldest / By date. Recent is the
+                // historical default; ByDate uses the v2 date_sort_iso
+                // column. The choice lives in the filter state, so the
+                // existing whole-state trigger re-queries on change.
+                const ORDERS: [(&str, crate::library::ListOrder); 3] = [
+                    ("Recent", crate::library::ListOrder::Recent),
+                    ("Oldest", crate::library::ListOrder::Oldest),
+                    ("By date", crate::library::ListOrder::ByDate),
+                ];
+                egui::ComboBox::from_id_salt("lib_order")
+                    .selected_text(
+                        ORDERS
+                            .iter()
+                            .find(|(_, o)| *o == self.library_filter.order)
+                            .map(|(l, _)| *l)
+                            .unwrap_or("Recent"),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (l, o) in ORDERS {
+                            if ui
+                                .selectable_label(self.library_filter.order == o, l)
+                                .clicked()
+                            {
+                                self.library_filter.order = o;
+                            }
+                        }
+                    });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.library_filter.eco)
                         .hint_text("ECO")
@@ -1529,13 +1562,25 @@ impl App {
                 .library_rows
                 .iter()
                 .map(|r| PanelRow {
-                    label: format!(
-                        "{}. {} – {} {}",
-                        r.id,
-                        trunc(&r.white, 24),
-                        trunc(&r.black, 24),
-                        r.result
-                    ),
+                    // In By-date mode the label leads with the game's date
+                    // so the chronological order is legible at a glance;
+                    // other modes keep the id-numbered label unchanged.
+                    label: match self.library_filter.order {
+                        crate::library::ListOrder::ByDate => format!(
+                            "{} · {} – {} {}",
+                            r.date_iso.as_deref().unwrap_or("????"),
+                            trunc(&r.white, 20),
+                            trunc(&r.black, 20),
+                            r.result
+                        ),
+                        _ => format!(
+                            "{}. {} – {} {}",
+                            r.id,
+                            trunc(&r.white, 24),
+                            trunc(&r.black, 24),
+                            r.result
+                        ),
+                    },
                     hover: format!(
                         "{} vs {}\n{}{}{}",
                         r.white,
@@ -4190,6 +4235,73 @@ mod tests {
         run(&mut app);
         assert_eq!(app.library_rows.len(), 4, "clear restores all rows");
         assert!(app.library_filter.is_empty());
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Phase 3.6: the sort combo re-queries through the same whole-state
+    /// trigger — ByDate reorders the displayed rows chronologically (and
+    /// the selection follows the GAME by id into its new position); ✕ /
+    /// clear resets to Recent.
+    #[test]
+    fn library_sort_by_date_reorders_and_keeps_selection() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "library_sort_by_date");
+        let lib_path = cfg.with_extension("library.db"); // per-test unique
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Three games imported out of chronological order.
+        let game_text = |white: &str, date: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white} \"]\n[Black \"Z\"][Result \"*\"]\n[Date \"{date}\"]\n\n1.e4 *\n"
+            )
+        };
+        let text = format!(
+            "{}{}{}",
+            game_text("Mid", "2010.06.15"),
+            game_text("Early", "1995.01.01"),
+            game_text("Late", "2020.03.03"),
+        );
+        let src = std::env::temp_dir().join(format!("pgnreader-sort-{}.pgn", std::process::id()));
+        std::fs::write(&src, text).expect("write fixture");
+        app.import_to_library(&src.to_string_lossy());
+        assert!(app.status.contains("3 game(s) added"), "{}", app.status);
+
+        app.set_games_source(GamesSource::Library);
+        assert_eq!(app.library_rows.len(), 3);
+        // Recent (default): import order — Mid first.
+        assert_eq!(app.library_rows[0].white.trim(), "Mid");
+        let mid_id = app.library_rows[0].id;
+        // Select the FIRST row (Mid) so we can watch it move.
+        app.select_library_game(0);
+        assert_eq!(app.library_selected_id, Some(mid_id));
+
+        // Switch to ByDate: chronological — Early (1995) leads, Late (2020)
+        // second, Mid (2010) third. The selection follows Mid by id.
+        app.library_filter.order = crate::library::ListOrder::ByDate;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.library_rows.len(), 3, "re-query ran");
+        assert_eq!(app.library_rows[0].white.trim(), "Early");
+        assert_eq!(app.library_rows[1].white.trim(), "Mid");
+        assert_eq!(app.library_rows[2].white.trim(), "Late");
+        assert_eq!(
+            app.library_selected_id,
+            Some(mid_id),
+            "selection is id-durable"
+        );
+        assert_eq!(
+            app.library_selected_index(),
+            Some(1),
+            "highlight follows the game"
+        );
+
+        // Clearing resets to Recent (import order) — Mid is first again.
+        app.clear_library_filters();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.library_rows[0].white.trim(), "Mid");
+        assert_eq!(app.library_filter.order, crate::library::ListOrder::Recent);
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
