@@ -627,6 +627,27 @@ impl App {
 
     // -- loading -------------------------------------------------------------
 
+    /// "Add to library…": import every game of one PGN file into the
+    /// persistent library (SQLite container over PGN — `src/library.rs`).
+    /// The library opens lazily, so a user who never imports never creates
+    /// the file. Phase 1 of the library design: storage only, no UI change
+    /// to the games panel (see `docs/library-design.md`).
+    fn import_to_library(&mut self, path: &str) {
+        let result = crate::library::Library::open_default()
+            .and_then(|mut lib| lib.import_file(std::path::Path::new(path)));
+        match result {
+            Ok((imported, skipped)) => {
+                self.status = format!(
+                    "Library: {} game(s) added, {} duplicate(s) skipped.",
+                    imported, skipped
+                );
+            }
+            Err(e) => {
+                self.load_error = Some(format!("Library import failed: {}", e));
+            }
+        }
+    }
+
     fn load_path(&mut self, path: &str) {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -995,6 +1016,18 @@ impl App {
                         .pick_file()
                     {
                         self.load_path(&path.to_string_lossy());
+                    }
+                }
+                if ui
+                    .button("Add to library…")
+                    .on_hover_text("Import the games of a PGN file into the persistent library")
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PGN", &["pgn", "txt"])
+                        .pick_file()
+                    {
+                        self.import_to_library(&path.to_string_lossy());
                     }
                 }
 

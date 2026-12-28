@@ -1,0 +1,232 @@
+# Game library design — draft (2026-12-28)
+
+Status: DESIGN DRAFT — not approved, no code written. Needs explicit
+sign-off on the `rusqlite` dependency (new crate; the repo's ground rules
+forbid new deps without approval) before implementation starts.
+
+## Goal and non-goals
+
+**Goal:** a persistent game library that survives sessions, is searchable,
+and grows naturally to "my games" (played/annotated). PGN stays the source
+of truth: the library is a *container + index* over PGN, never a replacement
+movetext format.
+
+**Non-goals (deliberately excluded):**
+- A custom binary/compressed movetext format — zero interop, rewrites the
+  parser and all 67 tests, buys nothing over PGN-in-SQLite.
+- Lichess/ChessBase sync — future work, the schema doesn't preclude it.
+- Opening-book / repertoire features — separate future work.
+
+## Architecture in one paragraph
+
+SQLite (bundled, via `rusqlite`) at
+`~/Library/Application Support/pgnreader/library.db` (same directory as the
+config file; `PGNREADER_CONFIG`'s parent dir wins if overridden, keeping the
+test-isolation pattern). One row per game: parsed header tags as indexed
+columns, the **original PGN text (tags + movetext, byte-faithful)** as the
+payload, and cheap derived columns (move count, first FEN) so the games
+panel renders without re-parsing. `Open…` keeps working exactly as today;
+a new "Add to library…" action imports files. The parser
+(`src/pgn.rs`) is untouched — import parses to `PgnGame`, extracts headers,
+stores the original text; export is a straight SELECT.
+
+## Schema
+
+```sql
+PRAGMA user_version = 1;  -- migration marker
+
+CREATE TABLE games (
+    id          INTEGER PRIMARY KEY,
+
+    -- provenance (PGN stays the source of truth)
+    pgn         TEXT NOT NULL,          -- ORIGINAL game text, byte-faithful
+    source_file TEXT,                   -- where it was imported from (NULL for free play)
+    imported_at TEXT NOT NULL,          -- RFC3339, for "recently added" ordering
+    source      TEXT NOT NULL DEFAULT 'import',  -- 'import' | 'play' | 'annotate'
+
+    -- parsed headers: the tags the UI actually filters/sorts on, as columns
+    event       TEXT,
+    site        TEXT,
+    round       TEXT,
+    "date"      TEXT,                   -- raw tag value ("2026.09.??"); sorting uses date_sort
+    date_sort   TEXT,                   -- normalized "YYYY-MM-DD" when parseable, else NULL
+    white       TEXT NOT NULL DEFAULT '?',
+    white_elo   INTEGER,
+    black       TEXT NOT NULL DEFAULT '?',
+    black_elo   INTEGER,
+    result      TEXT,                   -- "1-0" | "0-1" | "1/2-1/2" | "*" (raw tag)
+    "time_control" TEXT,
+    "utc_date"  TEXT,
+    ec0         TEXT,                   -- ECO code, e.g. "D41"
+    ec0_url     TEXT,
+    opening     TEXT,                   -- [Opening] / [ECOUrl]-derived name when present
+
+    -- cheap derived data: the games panel lists hundreds of games; these
+    -- make list rendering O(1) per row without parsing movetext
+    move_count  INTEGER,                -- plies of the MAINLINE (variations excluded)
+    start_fen   TEXT,                   -- [FEN] tag or the standard start position
+
+    -- dedup: same file + same game order should not double-import
+    content_sha TEXT                    -- sha256 of `pgn`; UNIQUE-with-source_file
+);
+
+-- the search/sort indexes
+CREATE INDEX idx_games_white  ON games(white);
+CREATE INDEX idx_games_black  ON games(black);
+CREATE INDEX idx_games_result ON games(result);
+CREATE INDEX idx_games_date   ON games(date_sort);
+CREATE INDEX idx_games_eco    ON ec0;
+CREATE INDEX idx_games_event  ON games(event);
+
+-- FTS over the human text (optional at v1; add in v2 if list search needs it)
+-- CREATE VIRTUAL TABLE games_fts USING fts5(event, white, black, opening,
+--     content=games, content_rowid=id);
+```
+
+Schema notes:
+
+- **`pgn` stores the full original game text including the tag section**,
+  not just the movetext. Round-trip guarantee: export = SELECT pgn, and the
+  exported file reparses to an identical `PgnGame`. Header columns are a
+  *derived index*, never authoritative — if a column and the PGN disagree
+  (hand-edited DB), the PGN wins and the column is rebuilt.
+- **Dedup** is `(source_file, content_sha)` — importing the same course file
+  twice is a no-op with a count ("166 games, 0 new"). Free-play games get
+  `source_file = NULL` and dedup on `content_sha` alone (a UNIQUE index can
+ 't span NULLs, so free-play dedup is checked in code, not the DB).
+- **Reserved words** (`date`, `time_control`) are quoted; `ec0` avoids
+  colliding with nothing but reads clearly next to `eco_url`-style columns.
+- **No movetext parsing at query time, ever.** Search hits header columns +
+  FTS; loading a game parses `pgn` once (same cost as today's Open…).
+
+## `src/library.rs` layout
+
+```rust
+//! Persistent game library: SQLite container over PGN games.
+
+pub struct Library { conn: Connection }
+
+impl Library {
+    pub fn open_default() -> Result<Library, String>;   // config-dir/library.db
+    pub fn open_at(path: &Path) -> Result<Library, String>;  // tests inject
+
+    // -- write path --------------------------------------------------
+    /// Import every game of one PGN file. Returns (imported, skipped_dup).
+    /// Parses via crate::pgn::parse, stores original text + header columns.
+    pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize), String>;
+
+    /// Store one game (free play / annotations). `source` = "play"|"annotate".
+    pub fn store_game(&mut self, pgn_text: &str, source: &str) -> Result<i64, String>;
+
+    // -- read path ---------------------------------------------------
+    /// One row for the games panel: id + display fields, NO movetext.
+    pub fn list(&self, filter: &GameFilter) -> Result<Vec<GameRow>, String>;
+
+    /// Full game by id: parses `pgn` -> PgnGame. The only parse-on-read.
+    pub fn load_game(&self, id: i64) -> Result<PgnGame, String>;
+
+    /// Export one game's original text (byte-faithful).
+    pub fn export_pgn(&self, id: i64) -> Result<String, String>;
+
+    pub fn count(&self) -> usize;
+}
+
+/// Search/sort criteria for `list` — all optional, ANDed. v1 keeps this
+/// small; the games-panel filter bar grows into it.
+#[derive(Default)]
+pub struct GameFilter {
+    pub text: Option<String>,     // substring on white/black/event (v1: LIKE)
+    pub result: Option<String>,   // "1-0" | "0-1" | "1/2-1/2" | "*"
+    pub eco: Option<String>,      // prefix match, e.g. "D4"
+    pub date_from: Option<String>,// date_sort >= (normalized)
+    pub date_to: Option<String>,
+}
+
+/// One games-panel row (cheap: no movetext).
+pub struct GameRow {
+    pub id: i64,
+    pub white: String, pub black: String,
+    pub result: String, pub event: String,
+    pub date_sort: Option<String>, pub ec0: Option<String>,
+    pub move_count: i64,
+}
+```
+
+Module boundaries:
+
+- `library.rs` owns SQL only. It calls `crate::pgn::parse` for import
+  validation and `load_game`; nothing else in the app touches SQL.
+- Header extraction lives in `library.rs` as a small `fn header_columns(
+  game: &PgnGame, source_file: &str) -> GameRecord` — deliberately NOT in
+  `pgn.rs`, so the parser stays dependency-free and PGN-shape-only.
+- `date_sort` normalization (handling `????.??.??`, `2026.09.??`) is a pure
+  function with unit tests, in `library.rs`.
+- No new types leak into `board.rs` / `tree.rs` / `sound.rs` — the board
+  still consumes `PgnGame` exactly as today.
+
+## Migration path for the games panel (`src/app.rs`)
+
+The panel's contract today: `App.games: Vec<PgnGame>` + `game_index`, with
+`[`/`]` cycling, click-to-select, and the width guard. The library slots
+in **behind** that contract — `App` gains `library: Option<Library>` and a
+`Vec<GameRow>` for the panel; `PgnGame` loading happens on selection.
+
+Phased, each phase independently shippable and green:
+
+1. **Phase 1 — library exists, panel unchanged (lowest risk).**
+   `Library::open_default` at startup (lazy: only on first import/store, so
+   a user who never touches the library never creates the file). "Add to
+   library…" menu action imports the current file(s) with dedup. A hidden
+   `--library-selftest` flag round-trips a fixture game (store → list →
+   load → export → reparse-equals) for CI. **No UI behavior changes; all
+   existing tests must pass untouched.**
+2. **Phase 2 — "Library" source in the games panel.**
+   The panel gains a source switch: *Current file* (today's behavior,
+   default) vs *Library*. Library mode lists `GameRow`s (lazy-loaded, no
+   movetext), selection loads via `load_game(id)` into the existing
+   `games`/`game_index` machinery — the board, tree, and move list need
+   zero changes because they only ever see `PgnGame`. Export button on the
+   selected row.
+3. **Phase 3 — filter bar (the "search" ask).**
+   A text input above the library list driving `GameFilter` (debounced;
+   SQLite LIKE on v1, FTS5 only if it measurably lags on 10k+ games).
+   Result/ECO/date filters as small combos. This is where search becomes
+   visible; phases 1–2 deliver storage without it.
+4. **Phase 4 (optional) — free play lands in the library.**
+   When a user plays against the engine and the game ends, offer to store
+   it (`source='play'`). Small, but touches the engine-finish path in
+   `app.rs`; deliberately last.
+
+Guards that must not break (same list as the layout guards):
+`cap_headroom_guard`, `side_panel_collapsed_by_default`,
+`games_panel_width_is_pulled_back_when_window_shrinks`,
+plus the new library round-trip test. New prefs (if any) follow the
+`Prefs` round-trip pattern; the library path itself should honor
+`PGNREADER_CONFIG`'s parent dir so tests never touch the real DB
+(same isolation discipline as `docs/pgnreader-config-isolation.md`).
+
+## Dependencies and costs
+
+- **`rusqlite` with the `bundled` feature** — the one new crate, needs
+  sign-off. Bundled = compiles SQLite from source, zero runtime/system deps,
+  ~2–4 MB larger binary, ~20–40 s longer cold builds. `bundled` is REQUIRED
+  (system SQLite varies across macOS/Linux and breaks `cargo test` on CI's
+  fresh runners otherwise).
+- No async: all DB access is synchronous on the UI thread. Libraries of
+  thousands of games are fine (list queries are indexed, single-digit ms);
+  if a 100k-game library ever shows jank, the fix is a worker thread +
+  channel, not a schema change.
+- Test strategy: every test uses `Library::open_at(temp_path)` — the real
+  DB is never touched by `cargo test` (memory DBs won't work for the
+  round-trip test's re-open step; temp files match the existing
+  `test_app` isolation pattern).
+
+## Open questions for the user
+
+1. `rusqlite` (bundled) dependency — approved? (Required for everything.)
+2. Default panel source: should the library become the DEFAULT games-panel
+   source once populated, or stay opt-in behind the switch? (Draft: opt-in
+   in phase 2; revisit after phase 3.)
+3. Should `Open…` ALSO auto-import (with a toast "N games added"), or stay
+   strictly manual via "Add to library…"? (Draft: manual — auto-import
+   surprises people.)

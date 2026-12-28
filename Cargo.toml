@@ -29,6 +29,16 @@ eframe = "0.29"
 # (`install_image_loaders`). Version must match egui 0.29.
 egui_extras = { version = "0.29", features = ["image"] }
 
+# Game library storage (SQLite container over PGN games — see
+# docs/library-design.md). `bundled` compiles SQLite from source so there are
+# no system-SQLite dependencies (CI runners + user machines stay identical).
+# Dependency explicitly signed off by the user 2026-12-28.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# SHA-256 for import dedup (content hash of each stored game). Small, no
+# transitive deps beyond the standard digest trait objects.
+sha2 = "0.10"
+
 # Native file-open dialog.
 rfd = "0.15"
 

@@ -5,6 +5,7 @@
 mod app;
 mod board;
 mod engine;
+mod library;
 mod pgn;
 mod sound;
 mod tree;
@@ -80,7 +81,38 @@ fn selftest() -> eframe::Result<()> {
         board::BoardState::from_game(g).expect("replay test game");
     }
 
-    // 4. engine (optional)
+    // 4. library round-trip (phase 1 of the game library, docs/library-design.md):
+    //    store -> list -> load -> export -> reparse-equals, in a temp DB that
+    //    is removed afterwards (the real library is never touched).
+    {
+        let path =
+            std::env::temp_dir().join(format!("pgnreader-selftest-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut lib = library::Library::open_at(&path).expect("selftest: open library");
+        let games = pgn::parse(include_str!("../examples/opera_game.pgn")).expect("parse opera");
+        let id = lib
+            .store_game(include_str!("../examples/opera_game.pgn"), "import")
+            .expect("selftest: store");
+        assert_eq!(lib.count().unwrap(), 1);
+        let rows = lib
+            .list(&library::GameFilter::default())
+            .expect("selftest: list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        let loaded = lib.load_game(id).expect("selftest: load");
+        assert_eq!(loaded.movetext.len(), games[0].movetext.len());
+        let exported = lib.export_pgn(id).expect("selftest: export");
+        let reparsed = pgn::parse(&exported).expect("selftest: reparse export");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(
+            reparsed[0].movetext, games[0].movetext,
+            "round-trip is faithful"
+        );
+        std::fs::remove_file(&path).ok();
+        println!("library: round-trip ok (store/list/load/export/reparse)");
+    }
+
+    // 5. engine (optional)
     match engine::Engine::find_binary() {
         None => println!("engine: no stockfish binary found, skipping"),
         Some(binary) => {

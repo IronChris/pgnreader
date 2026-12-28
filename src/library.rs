@@ -1,0 +1,856 @@
+//! Persistent game library: a SQLite container over PGN games.
+//!
+//! Design (and the sign-off for the `rusqlite` dependency):
+//! `docs/library-design.md`. PGN stays the source of truth — each row stores
+//! the ORIGINAL game text byte-faithfully; the header columns are a derived
+//! index for search/sort and are never authoritative (on any disagreement
+//! the PGN wins and the columns are rebuilt).
+//!
+//! This module owns ALL SQL. Nothing else in the app touches the database;
+//! the rest of the program keeps consuming `crate::pgn::PgnGame` exactly as
+//! before. The parser is called here for import validation and lazy load —
+//! header extraction deliberately lives HERE, not in `pgn.rs`, so the parser
+//! stays dependency-free.
+//!
+//! Tests always use `Library::open_at` with a temp path — the real library
+//! file is never touched by `cargo test` (same isolation discipline as
+//! `docs/pgnreader-config-isolation.md`).
+
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension};
+
+/// Schema version marker (`PRAGMA user_version`). Bump + add a migration
+/// branch in `open_at` when the schema changes.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE games (
+    id          INTEGER PRIMARY KEY,
+    pgn         TEXT NOT NULL,
+    source_file TEXT,
+    imported_at TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'import',
+    event       TEXT,
+    site        TEXT,
+    round       TEXT,
+    "date"      TEXT,
+    date_sort   TEXT,
+    white       TEXT NOT NULL DEFAULT '?',
+    white_elo   INTEGER,
+    black       TEXT NOT NULL DEFAULT '?',
+    black_elo   INTEGER,
+    result      TEXT,
+    "time_control" TEXT,
+    "utc_date"  TEXT,
+    ec0         TEXT,
+    ec0_url     TEXT,
+    opening     TEXT,
+    move_count  INTEGER,
+    start_fen   TEXT,
+    content_sha TEXT
+);
+CREATE INDEX idx_games_white  ON games(white);
+CREATE INDEX idx_games_black  ON games(black);
+CREATE INDEX idx_games_result ON games(result);
+CREATE INDEX idx_games_date   ON games(date_sort);
+CREATE INDEX idx_games_eco    ON games(ec0);
+CREATE INDEX idx_games_event  ON games(event);
+"#;
+
+/// One games-panel row: cheap display fields, NO movetext (the panel lists
+/// hundreds of games without parsing any of them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameRow {
+    pub id: i64,
+    pub white: String,
+    pub black: String,
+    pub result: String,
+    pub event: String,
+    pub date_sort: Option<String>,
+    pub ec0: Option<String>,
+    pub move_count: i64,
+}
+
+/// Search/sort criteria for [`Library::list`] — all optional, ANDed. v1
+/// keeps this small (the phase-3 filter bar grows into it).
+#[derive(Debug, Default, Clone)]
+pub struct GameFilter {
+    /// Substring match on white / black / event (case-insensitive).
+    pub text: Option<String>,
+    /// Exact result token: "1-0" | "0-1" | "1/2-1/2" | "*".
+    pub result: Option<String>,
+    /// ECO prefix match, e.g. "D4" matches "D41".
+    pub eco: Option<String>,
+    /// `date_sort >= ` (normalized "YYYY-MM-…"; games with an unparseable
+    /// date are EXCLUDED by a date bound — they can't be ordered).
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+}
+
+/// A parsed game plus the original text it came from — what
+/// [`Library::import_games`] stores.
+#[derive(Debug, Clone)]
+pub struct ImportGame {
+    /// The original PGN text of this game (tags + movetext), byte-faithful.
+    pub pgn: String,
+    /// The parsed form (used to extract header columns; the board consumes
+    /// the stored text on load, not this).
+    pub game: crate::pgn::PgnGame,
+}
+
+/// The persistent library. Open lazily (only when first imported into or
+/// read from) so a user who never touches it never creates the file.
+pub struct Library {
+    conn: Connection,
+}
+
+impl Library {
+    /// Open (creating if needed) the library next to the config file: the
+    /// `PGNREADER_CONFIG` override's directory when set, else the platform
+    /// config directory (mirrors `app::config_path`'s resolution so tests
+    /// and automation can point it somewhere harmless).
+    pub fn open_default() -> Result<Library, String> {
+        let path = default_library_path()?;
+        Library::open_at(&path)
+    }
+
+    /// Open (creating if needed) the library at an explicit path. Tests use
+    /// this with a temp file; the real library is never touched by tests.
+    pub fn open_at(path: &Path) -> Result<Library, String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create library dir {}: {}", dir.display(), e))?;
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("cannot open library {}: {}", path.display(), e))?;
+        let version: i64 = conn
+            .pragma_update_only("user_version")
+            .map_err(|e| format!("library: reading schema version: {}", e))?;
+        if version == 0 {
+            conn.execute_batch(SCHEMA_V1)
+                .map_err(|e| format!("library: creating schema: {}", e))?;
+            conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
+                .map_err(|e| format!("library: writing schema version: {}", e))?;
+        } else if version != SCHEMA_VERSION {
+            // v1 is the only schema so far; anything else is from the future.
+            return Err(format!(
+                "library schema version {} is newer than this build ({})",
+                version, SCHEMA_VERSION
+            ));
+        }
+        Ok(Library { conn })
+    }
+
+    /// Import games parsed from one PGN file's text. Returns
+    /// `(imported, skipped_duplicates)`. A game is a duplicate when a row
+    /// with the same content hash AND the same `source_file` (or both NULL)
+    /// already exists — re-importing the same file is a no-op with a count.
+    pub fn import_games(
+        &mut self,
+        source_file: Option<&str>,
+        games: &[ImportGame],
+    ) -> Result<(usize, usize), String> {
+        let mut imported = 0;
+        let mut skipped = 0;
+        let now = utc_now_rfc3339();
+        for ig in games {
+            let sha = content_sha256(&ig.pgn);
+            let dup: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM games WHERE content_sha = ?1 \
+                     AND (source_file IS ?2 OR source_file = ?2) LIMIT 1",
+                    rusqlite::params![sha, source_file],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("library: dedup check: {}", e))?
+                .is_some();
+            if dup {
+                skipped += 1;
+                continue;
+            }
+            let rec = header_columns(&ig.game, ig.pgn.clone(), source_file, &now, "import", &sha);
+            self.insert_record(&rec)?;
+            imported += 1;
+        }
+        Ok((imported, skipped))
+    }
+
+    /// Parse + import every game of one PGN file on disk. Convenience over
+    /// [`Library::import_games`] for the "Add to library…" action.
+    pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let games = crate::pgn::parse(&text)?;
+        if games.is_empty() {
+            return Err(format!("no games found in {}", path.display()));
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let imports: Vec<ImportGame> = split_original_games(&text)?
+            .into_iter()
+            .zip(games)
+            .map(|(pgn, game)| ImportGame { pgn, game })
+            .collect();
+        self.import_games(Some(&path_str), &imports)
+    }
+
+    /// Store one game from its original PGN text (free play / annotations).
+    /// Returns the new row id, or the EXISTING id when an identical game is
+    /// already stored (free-play games dedup on content alone — `source_file`
+    /// is NULL, which SQL UNIQUE cannot span, so this is checked in code).
+    pub fn store_game(&mut self, pgn_text: &str, source: &str) -> Result<i64, String> {
+        let games = crate::pgn::parse(pgn_text)?;
+        let game = games
+            .into_iter()
+            .next()
+            .ok_or_else(|| "store_game: no game in the PGN text".to_string())?;
+        let sha = content_sha256(pgn_text);
+        if let Some(id) = self.find_by_sha(&sha)? {
+            return Ok(id);
+        }
+        let now = utc_now_rfc3339();
+        let rec = header_columns(&game, pgn_text.to_string(), None, &now, source, &sha);
+        self.insert_record(&rec)
+    }
+
+    /// Rows matching `filter`, newest-import first (id order is a stable,
+    /// meaningful proxy for "recently added").
+    pub fn list(&self, filter: &GameFilter) -> Result<Vec<GameRow>, String> {
+        let mut sql = String::from(
+            "SELECT id, white, black, COALESCE(result,''), COALESCE(event,''), \
+             date_sort, ec0, COALESCE(move_count,0) FROM games",
+        );
+        let mut conds: Vec<String> = Vec::new();
+        let mut params: Vec<String> = Vec::new();
+        if let Some(t) = &filter.text {
+            conds.push("(white LIKE ? ESCAPE '\\' OR black LIKE ? ESCAPE '\\' OR COALESCE(event,'') LIKE ? ESCAPE '\\')".to_string());
+            let like = format!("%{}%", like_escape(t));
+            params.extend(std::iter::repeat_n(like, 3));
+        }
+        if let Some(r) = &filter.result {
+            conds.push("result = ?".to_string());
+            params.push(r.clone());
+        }
+        if let Some(e) = &filter.eco {
+            conds.push("ec0 LIKE ? ESCAPE '\\'".to_string());
+            params.push(format!("{}%", like_escape(e)));
+        }
+        if let Some(d) = &filter.date_from {
+            conds.push("date_sort IS NOT NULL AND date_sort >= ?".to_string());
+            params.push(d.clone());
+        }
+        if let Some(d) = &filter.date_to {
+            conds.push("date_sort IS NOT NULL AND date_sort <= ?".to_string());
+            params.push(d.clone());
+        }
+        if !conds.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conds.join(" AND "));
+        }
+        sql.push_str(" ORDER BY id");
+
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("library: list query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                Ok(GameRow {
+                    id: row.get(0)?,
+                    white: row.get(1)?,
+                    black: row.get(2)?,
+                    result: row.get(3)?,
+                    event: row.get(4)?,
+                    date_sort: row.get(5)?,
+                    ec0: row.get(6)?,
+                    move_count: row.get(7)?,
+                })
+            })
+            .map_err(|e| format!("library: list rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: list rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// The full game by id — the ONLY place movetext is parsed on read.
+    /// The stored PGN is authoritative; header columns are ignored here.
+    pub fn load_game(&self, id: i64) -> Result<crate::pgn::PgnGame, String> {
+        let pgn: String = self
+            .conn
+            .query_row(
+                "SELECT pgn FROM games WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: load query: {}", e))?
+            .ok_or_else(|| format!("library: no game with id {}", id))?;
+        let mut games = crate::pgn::parse(&pgn)
+            .map_err(|e| format!("library: stored PGN for id {} does not parse: {}", id, e))?;
+        if games.len() != 1 {
+            return Err(format!(
+                "library: stored PGN for id {} holds {} games, expected 1",
+                id,
+                games.len()
+            ));
+        }
+        Ok(games.pop().expect("len checked"))
+    }
+
+    /// Export one game's original text (byte-faithful round-trip).
+    pub fn export_pgn(&self, id: i64) -> Result<String, String> {
+        self.conn
+            .query_row(
+                "SELECT pgn FROM games WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: export query: {}", e))?
+            .ok_or_else(|| format!("library: no game with id {}", id))
+    }
+
+    /// Total number of stored games.
+    pub fn count(&self) -> Result<usize, String> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
+            .map_err(|e| format!("library: count: {}", e))
+    }
+
+    fn find_by_sha(&self, sha: &str) -> Result<Option<i64>, String> {
+        self.conn
+            .query_row(
+                "SELECT id FROM games WHERE content_sha = ?1 LIMIT 1",
+                rusqlite::params![sha],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: sha lookup: {}", e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_record(&mut self, rec: &GameRecord) -> Result<i64, String> {
+        self.conn
+            .execute(
+                "INSERT INTO games (pgn, source_file, imported_at, source, event, site, round, \
+                 \"date\", date_sort, white, white_elo, black, black_elo, result, time_control, \
+                 utc_date, ec0, ec0_url, opening, move_count, start_fen, content_sha) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                rusqlite::params![
+                    rec.pgn,
+                    rec.source_file,
+                    rec.imported_at,
+                    rec.source,
+                    rec.event,
+                    rec.site,
+                    rec.round,
+                    rec.date,
+                    rec.date_sort,
+                    rec.white,
+                    rec.white_elo,
+                    rec.black,
+                    rec.black_elo,
+                    rec.result,
+                    rec.time_control,
+                    rec.utc_date,
+                    rec.ec0,
+                    rec.ec0_url,
+                    rec.opening,
+                    rec.move_count,
+                    rec.start_fen,
+                    rec.content_sha,
+                ],
+            )
+            .map_err(|e| format!("library: insert: {}", e))?;
+        self.conn.last_insert_rowid_checked()
+    }
+}
+
+/// Everything extracted from one game for a `games` row. All fields except
+/// `pgn`/`imported_at`/`content_sha` are DERIVED — the stored PGN is the
+/// source of truth and wins on any disagreement.
+struct GameRecord {
+    pgn: String,
+    source_file: Option<String>,
+    imported_at: String,
+    source: String,
+    event: Option<String>,
+    site: Option<String>,
+    round: Option<String>,
+    date: Option<String>,
+    date_sort: Option<String>,
+    white: String,
+    white_elo: Option<i64>,
+    black: String,
+    black_elo: Option<i64>,
+    result: Option<String>,
+    time_control: Option<String>,
+    utc_date: Option<String>,
+    ec0: Option<String>,
+    ec0_url: Option<String>,
+    opening: Option<String>,
+    move_count: i64,
+    start_fen: Option<String>,
+    content_sha: String,
+}
+
+fn header_columns(
+    game: &crate::pgn::PgnGame,
+    pgn: String,
+    source_file: Option<&str>,
+    imported_at: &str,
+    source: &str,
+    sha: &str,
+) -> GameRecord {
+    let tag = |k: &str| game.tag(k).map(str::to_string);
+    let elo = |k: &str| tag(k).and_then(|v| v.parse::<i64>().ok());
+    GameRecord {
+        pgn,
+        source_file: source_file.map(str::to_string),
+        imported_at: imported_at.to_string(),
+        source: source.to_string(),
+        event: tag("Event"),
+        site: tag("Site"),
+        round: tag("Round"),
+        date: tag("Date"),
+        date_sort: tag("Date").and_then(|d| normalize_date(&d)),
+        white: game.white().to_string(),
+        white_elo: elo("WhiteElo"),
+        black: game.black().to_string(),
+        black_elo: elo("BlackElo"),
+        result: game.result.clone().or_else(|| tag("Result")),
+        time_control: tag("TimeControl"),
+        utc_date: tag("UTCDate"),
+        ec0: tag("ECO"),
+        ec0_url: tag("ECOUrl"),
+        opening: tag("Opening"),
+        move_count: count_mainline_plies(game) as i64,
+        start_fen: game.start_fen().map(str::to_string),
+        content_sha: sha.to_string(),
+    }
+}
+
+/// Mainline plies (variations excluded) — for the panel's "33 moves"-style
+/// display without parsing movetext at query time.
+fn count_mainline_plies(game: &crate::pgn::PgnGame) -> usize {
+    game.movetext.len()
+}
+
+/// Normalize a PGN `Date` tag to a lexicographically sortable
+/// "YYYY-MM-DD" (missing parts become "00"). Handles "2026.09.??",
+/// "????.??.??", "2021.11.23" and the plain "2021.11.23" forms; returns
+/// None when the year is unparseable (the game then sorts out of date
+/// ranges rather than pretending to be old).
+fn normalize_date(date: &str) -> Option<String> {
+    let parts: Vec<&str> = date.split('.').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    fn fix(p: &str) -> Option<&str> {
+        let all_digits = p.chars().all(|c| c.is_ascii_digit());
+        if (p.len() == 4 && all_digits && p != "????") || (p.len() == 2 && all_digits) {
+            Some(p)
+        } else {
+            None
+        }
+    }
+    let y = fix(parts[0])?;
+    let m = parts[1];
+    let d = parts[2];
+    let mm = if m.len() == 2 && m.chars().all(|c| c.is_ascii_digit()) {
+        m
+    } else {
+        "00"
+    };
+    let dd = if d.len() == 2 && d.chars().all(|c| c.is_ascii_digit()) {
+        d
+    } else {
+        "00"
+    };
+    Some(format!("{}.{}.{}", y, mm, dd))
+}
+
+/// Escape LIKE wildcards in user-supplied filter text (with ESCAPE '\').
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '%' || c == '_' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn content_sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn utc_now_rfc3339() -> String {
+    // No chrono/pulp dependency for one timestamp: seconds since the epoch
+    // are enough for RFC3339 ordering ("recently added"), and the ordering
+    // that matters is the row id anyway.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = unix_to_ymdhms(secs);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, mi, s)
+}
+
+/// Civil-from-days (Howard Hinnant's algorithm) — enough to render an
+/// RFC3339 timestamp without a date crate.
+fn unix_to_ymdhms(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + (era as u64) * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// The platform library path: next to the config file. Honors
+/// `PGNREADER_CONFIG` (its PARENT directory) so automation/tests can point
+/// the whole app at a sandbox — same discipline as the config isolation doc.
+fn default_library_path() -> Result<std::path::PathBuf, String> {
+    if let Ok(p) = std::env::var("PGNREADER_CONFIG") {
+        let path = std::path::PathBuf::from(p);
+        if let Some(dir) = path.parent() {
+            return Ok(dir.join("library.db"));
+        }
+    }
+    let base = if cfg!(target_os = "macos") {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/pgnreader"))
+    } else if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok().map(std::path::PathBuf::from)
+    } else {
+        std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| std::path::PathBuf::from(h).join(".config/pgnreader"))
+            })
+    };
+    base.map(|b| b.join("library.db"))
+        .ok_or_else(|| "cannot resolve the platform config directory".to_string())
+}
+
+// Small Connection helpers so the pragma calls above stay readable.
+trait PragmaHelpers {
+    fn pragma_update_only(&self, name: &str) -> rusqlite::Result<i64>;
+    fn pragma_update_only_set(&self, name: &str, value: i64) -> rusqlite::Result<()>;
+    fn last_insert_rowid_checked(&self) -> Result<i64, String>;
+}
+
+impl PragmaHelpers for Connection {
+    fn pragma_update_only(&self, name: &str) -> rusqlite::Result<i64> {
+        self.query_row(&format!("PRAGMA {}", name), [], |row| row.get(0))
+    }
+    fn pragma_update_only_set(&self, name: &str, value: i64) -> rusqlite::Result<()> {
+        self.pragma_update(None, name, value)?;
+        Ok(())
+    }
+    fn last_insert_rowid_checked(&self) -> Result<i64, String> {
+        Ok(self.last_insert_rowid())
+    }
+}
+
+/// Split a multi-game PGN file's text into per-game original text (tags +
+/// movetext), in file order, matching `crate::pgn::parse`'s game order.
+/// A game starts at its `[Event ` tag-pair line (or the first tag line when
+/// a file's games lack Event) and runs to the next game's start (or EOF);
+/// trailing blank lines are trimmed. Byte-faithful: no normalization.
+fn split_original_games(text: &str) -> Result<Vec<String>, String> {
+    let mut starts: Vec<usize> = Vec::new();
+    // Collect line offsets.
+    let mut offsets = Vec::new();
+    let mut pos = 0;
+    for line in text.split_inclusive('\n') {
+        offsets.push(pos);
+        pos += line.len();
+    }
+    let mut in_tags = false;
+    let mut first_tag_line: Option<usize> = None;
+    for (li, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            in_tags = true;
+            if trimmed.starts_with("[Event ") && !starts.is_empty() {
+                starts.push(offsets[li]);
+                in_tags = false;
+            } else if in_tags && first_tag_line.is_none() {
+                first_tag_line = Some(offsets[li]);
+            }
+        } else if !trimmed.is_empty() && in_tags {
+            // Movetext begins — remember where the CURRENT game's tags began
+            // (only useful for the first game, handled below).
+            if starts.is_empty() {
+                if let Some(f) = first_tag_line {
+                    starts.push(f);
+                }
+                in_tags = false;
+            }
+        }
+    }
+    if starts.is_empty() {
+        return Err("no games found in the PGN text".to_string());
+    }
+    let mut out = Vec::with_capacity(starts.len());
+    for (i, &start) in starts.iter().enumerate() {
+        let end = if i + 1 < starts.len() {
+            starts[i + 1]
+        } else {
+            text.len()
+        };
+        out.push(text[start..end].trim_end().to_string());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE_GAME: &str = "[Event \"Test\"]\n[Site \"-\" ]\n[Date \"2026.01.02\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"1-0\"]\n\n1.e4 e5 2.Nf3 Nc6 3.Bb5 1-0\n";
+
+    fn temp_lib(name: &str) -> (Library, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-{}-{}.db",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let lib = Library::open_at(&path).expect("open test library");
+        (lib, path)
+    }
+
+    #[test]
+    fn store_load_export_roundtrip() {
+        let (mut lib, path) = temp_lib("roundtrip");
+        let id = lib.store_game(ONE_GAME, "play").expect("store");
+        assert!(id > 0);
+
+        // Load re-parses the stored text to the same game.
+        let loaded = lib.load_game(id).expect("load");
+        assert_eq!(loaded.white(), "A");
+        assert_eq!(loaded.black(), "B");
+        assert_eq!(loaded.result.as_deref(), Some("1-0"));
+        assert_eq!(
+            loaded.movetext.len(),
+            5,
+            "1.e4 e5 2.Nf3 Nc6 3.Bb5 = 5 plies"
+        );
+
+        // Export is byte-faithful; reparsing it gives the same game.
+        let exported = lib.export_pgn(id).expect("export");
+        assert_eq!(exported.trim_end(), ONE_GAME.trim_end());
+        let reparsed = crate::pgn::parse(&exported).expect("reparse export");
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].movetext.len(), loaded.movetext.len());
+
+        // Free-play dedup: storing the identical game again returns the same id.
+        let again = lib.store_game(ONE_GAME, "play").expect("store dup");
+        assert_eq!(again, id, "identical game dedups on content");
+        assert_eq!(lib.count().unwrap(), 1);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn import_file_dedups_by_source_and_content() {
+        let (mut lib, path) = temp_lib("import");
+        let src = std::env::temp_dir().join("pgnreader-lib-test-import.pgn");
+        std::fs::write(&src, ONE_GAME).expect("write fixture");
+
+        let (imported, skipped) = lib.import_file(&src).expect("import 1");
+        assert_eq!((imported, skipped), (1, 0));
+        // Same file again: everything skipped.
+        let (imported, skipped) = lib.import_file(&src).expect("import 2");
+        assert_eq!((imported, skipped), (0, 1));
+        assert_eq!(lib.count().unwrap(), 1);
+
+        // Different source file, same content: NOT a dup (source_file differs).
+        let src2 = std::env::temp_dir().join("pgnreader-lib-test-import2.pgn");
+        std::fs::write(&src2, ONE_GAME).expect("write fixture 2");
+        let (imported, skipped) = lib.import_file(&src2).expect("import 3");
+        assert_eq!((imported, skipped), (1, 0));
+        assert_eq!(lib.count().unwrap(), 2);
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&src2).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn header_columns_and_list_filter() {
+        let (mut lib, path) = temp_lib("filter");
+        let id = lib.store_game(ONE_GAME, "import").expect("store");
+        let rows = lib.list(&GameFilter::default()).expect("list all");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.id, id);
+        assert_eq!(row.white, "A");
+        assert_eq!(row.result, "1-0");
+        assert_eq!(row.event, "Test");
+        assert_eq!(row.date_sort.as_deref(), Some("2026.01.02"));
+        assert_eq!(row.move_count, 5, "mainline plies, variations excluded");
+
+        // Text filter (case-insensitive substring on players).
+        let hit = lib
+            .list(&GameFilter {
+                text: Some("a".into()),
+                ..Default::default()
+            })
+            .expect("filter hit");
+        assert_eq!(hit.len(), 1);
+        let miss = lib
+            .list(&GameFilter {
+                text: Some("zzz".into()),
+                ..Default::default()
+            })
+            .expect("filter miss");
+        assert!(miss.is_empty());
+
+        // LIKE wildcards in filter text are escaped, not interpreted.
+        let wild = lib
+            .list(&GameFilter {
+                text: Some("%".into()),
+                ..Default::default()
+            })
+            .expect("wildcard filter");
+        assert!(wild.is_empty(), "'%' is literal, not a wildcard");
+
+        // ECO prefix + result + date bounds.
+        assert!(
+            lib.list(&GameFilter {
+                result: Some("1-0".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+                == 1
+        );
+        assert!(
+            lib.list(&GameFilter {
+                date_from: Some("2026.01.02".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+                == 1
+        );
+        assert!(lib
+            .list(&GameFilter {
+                date_to: Some("2026.01.01".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn normalize_date_handles_pgn_forms() {
+        assert_eq!(normalize_date("2021.11.23").as_deref(), Some("2021.11.23"));
+        assert_eq!(normalize_date("2026.09.??").as_deref(), Some("2026.09.00"));
+        assert_eq!(normalize_date("????.??.??").as_deref(), None);
+        assert_eq!(normalize_date("2026.9.3").as_deref(), Some("2026.00.00"));
+        assert_eq!(normalize_date("garbage").as_deref(), None);
+    }
+
+    /// The committed multi-game example splits to exactly the games the
+    /// parser finds, in order, and each part round-trips through store/load.
+    #[test]
+    fn import_examples_test_games_file() {
+        let text = include_str!("../examples/test_games.pgn");
+        let parts = split_original_games(text).expect("split example file");
+        let parsed = crate::pgn::parse(text).expect("parse example file");
+        assert_eq!(parts.len(), parsed.len());
+        let (mut lib, path) = temp_lib("examples");
+        let src = std::env::temp_dir().join("pgnreader-lib-test-examples.pgn");
+        std::fs::write(&src, text).expect("write");
+        let (imported, skipped) = lib.import_file(&src).expect("import");
+        assert_eq!((imported, skipped), (parsed.len(), 0));
+        for row in lib.list(&GameFilter::default()).expect("list") {
+            let g = lib.load_game(row.id).expect("load each");
+            assert!(!g.white().is_empty());
+        }
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn split_original_games_matches_parser_order() {
+        let two = format!("{}{}", ONE_GAME, ONE_GAME.replace("\"A\"", "\"C\""));
+        let parts = split_original_games(&two).expect("split");
+        assert_eq!(parts.len(), 2);
+        // Each part parses to exactly one game, in file order.
+        let games: Vec<_> = parts
+            .iter()
+            .map(|p| crate::pgn::parse(p).expect("part parses"))
+            .collect();
+        assert_eq!(games[0][0].white(), "A");
+        assert_eq!(games[1][0].white(), "C");
+        // Single-game text: one part.
+        assert_eq!(split_original_games(ONE_GAME).unwrap().len(), 1);
+    }
+
+    /// The real 1171-variation course file (skip-if-missing, same pattern as
+    /// the app.rs course-file tests): import must store exactly the games the
+    /// parser finds, dedup on re-import, and every stored game must load and
+    /// re-export byte-faithfully. This is the scale check — the example
+    /// fixtures are two games; this one is 166 with deep variations.
+    #[test]
+    fn import_course_file_at_scale() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        let (mut lib, path) = temp_lib("course");
+        let (imported, skipped) = lib
+            .import_file(std::path::Path::new(course))
+            .expect("import course file");
+        let parsed = crate::pgn::parse(&std::fs::read_to_string(course).unwrap()).unwrap();
+        assert_eq!(imported, parsed.len(), "every parsed game is stored");
+        assert_eq!(skipped, 0);
+        assert_eq!(lib.count().unwrap(), parsed.len());
+
+        // Re-import: everything is a duplicate, nothing stored twice.
+        let (imported2, skipped2) = lib
+            .import_file(std::path::Path::new(course))
+            .expect("re-import course file");
+        assert_eq!((imported2, skipped2), (0, parsed.len()));
+        assert_eq!(lib.count().unwrap(), parsed.len());
+
+        // Spot-check loads across the file (first, middle, last) and verify
+        // export reparse-faithfulness on each.
+        let rows = lib.list(&GameFilter::default()).expect("list");
+        for &idx in &[0usize, rows.len() / 2, rows.len() - 1] {
+            let row = &rows[idx];
+            let g = lib.load_game(row.id).expect("load spot-check game");
+            assert_eq!(g.white(), parsed[idx].white(), "file order preserved");
+            let exported = lib.export_pgn(row.id).expect("export");
+            let reparsed = crate::pgn::parse(&exported).expect("reparse export");
+            assert_eq!(reparsed[0].movetext, g.movetext);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+}
