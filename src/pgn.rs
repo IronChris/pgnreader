@@ -258,6 +258,9 @@ fn clean_move_token(tok: &str) -> Option<(String, Option<u32>, bool)> {
 #[derive(Default)]
 struct MovetextOut {
     moves: Movetext,
+    /// A standalone black move number (`12...`) seen just before the current
+    /// token — the next SAN token is Black's move of that number.
+    pending_black_number: Option<(u32, bool)>,
     result: Option<String>,
     root_variations: Vec<Movetext>,
     preamble: Option<String>,
@@ -370,10 +373,23 @@ fn parse_movetext(p: &mut Parser, out: &mut MovetextOut) {
                             out.first_number = Some(n);
                             out.first_number_black = black;
                         }
+                        // A STANDALONE black number (`12...`) announces that
+                        // the NEXT token is Black's move: remember it so the
+                        // move carries its number/side (the spaced form
+                        // `1... d4` is as legal as the glued `1...d4`, and
+                        // losing the side mis-files variations on replay).
+                        out.pending_black_number = Some((n, black));
                     }
                     continue;
                 }
                 if let Some((san, number, black)) = clean_move_token(&tok) {
+                    // A glued number wins; otherwise a preceding standalone
+                    // `12...` supplies the number and the black side.
+                    let (number, black) = match (number, out.pending_black_number.take()) {
+                        (Some(n), _) => (Some(n), black),
+                        (None, Some((n, b))) => (Some(n), b),
+                        (None, None) => (None, black),
+                    };
                     if let Some(n) = number {
                         if out.first_number.is_none() {
                             out.first_number = Some(n);

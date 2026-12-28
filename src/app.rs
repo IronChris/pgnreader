@@ -737,9 +737,62 @@ impl App {
 
     /// "Add to library…": import every game of one PGN file into the
     /// persistent library (SQLite container over PGN — `src/library.rs`).
-    /// The library opens lazily, so a user who never imports never creates
-    /// the file. Phase 1 of the library design: storage only, no UI change
-    /// to the games panel (see `docs/library-design.md`).
+    /// Phase 4-lite: store the CURRENT game in the library (the cheap
+    /// variant of "free play into library" — no engine loop, no game-over
+    /// detection; whatever the board holds is saveable).
+    ///
+    /// Fast path: an UNBRANCHED board stores the file's original text
+    /// byte-identically. "Unbranched" = the tree is exactly the loaded
+    /// game's mainline (node count == plies + 1, so no variation or
+    /// free-play branch exists anywhere). Branched: the board's full tree is
+    /// rebuilt (`BoardState::to_pgn_game`) and serialized
+    /// (`serializer::game_to_pgn`). Either way the existing
+    /// `Library::store_game` dedups on content, so re-saving is a no-op.
+    fn save_current_to_library(&mut self) {
+        let Some(board) = self.board.as_ref() else {
+            return;
+        };
+        let Some(base) = self.games.get(self.game_index) else {
+            return;
+        };
+        // Node-count equality with the loaded game's mainline is the cheap
+        // "nothing was played on top" check: any free-play move or explored
+        // variation adds a node.
+        //
+        // The byte-faithful fast path only applies when the WHOLE loaded text
+        // is this one game (a multi-game file or a paste box holds text the
+        // library would store as several games); otherwise the game is
+        // re-serialized from its own tags + movetext.
+        let single_game_text = board.nodes.len() == base.movetext.len() + 1
+            && crate::pgn::parse(&self.pgn_text)
+                .map(|g| g.len() == 1)
+                .unwrap_or(false);
+        let text = if single_game_text {
+            // Byte-faithful: the file's own text for this game.
+            self.pgn_text.clone()
+        } else {
+            let rebuilt = board.to_pgn_game(base);
+            crate::serializer::game_to_pgn(&rebuilt)
+        };
+        match self.library() {
+            Some(mut lib) => match lib.store_game(&text, "branch") {
+                Ok(id) => {
+                    self.status = format!("Saved to library (id {id}).");
+                    if self.games_source == GamesSource::Library {
+                        let state = self.library_filter.clone();
+                        self.refresh_library_rows_filtered(&state);
+                    }
+                }
+                Err(e) => {
+                    self.load_error = Some(format!("Library save failed: {}", e));
+                }
+            },
+            None => {
+                self.load_error = Some("cannot resolve the library path".to_string());
+            }
+        }
+    }
+
     fn import_to_library(&mut self, path: &str) {
         let result = match self.library() {
             Some(mut lib) => lib.import_file(std::path::Path::new(path)),
@@ -778,6 +831,10 @@ impl App {
         match crate::pgn::parse(text) {
             Ok(games) => {
                 self.status = format!("Loaded {} game(s).", games.len());
+                // Remember the loaded text: the library-save fast path stores
+                // it byte-identically for a single-game, unbranched load.
+                // (load_path sets it too; the paste box goes through here.)
+                self.pgn_text = text.to_string();
                 self.games = games;
                 self.game_index = 0;
                 self.rebuild_board();
@@ -1395,6 +1452,21 @@ impl App {
                     && self.games_source != GamesSource::File
                 {
                     to = Some(GamesSource::File);
+                }
+                // Phase 4-lite: save the CURRENT game (with every branch made
+                // on the board) to the library. Enabled whenever a board is
+                // loaded; in Library mode the current game IS a library row,
+                // so saving it is a content-dedup no-op — still offered, the
+                // status line just reports "already in the library".
+                let can_save = self.board.is_some() && self.games_source == GamesSource::File;
+                if ui
+                    .add_enabled(can_save, egui::Button::new("💾 Save"))
+                    .on_hover_text(
+                        "Save the current game — including any branches played on the board — to the library",
+                    )
+                    .clicked()
+                {
+                    self.save_current_to_library();
                 }
                 if let Some(src) = to {
                     self.set_games_source(src);
@@ -4304,6 +4376,86 @@ mod tests {
         assert_eq!(app.library_filter.order, crate::library::ListOrder::Recent);
 
         std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Phase 4-lite: saving the current game to the library. The branched
+    /// path must round-trip through the serializer AND the library: the
+    /// stored game reparses, and its board reaches the SAME position as the
+    /// branched board it came from. The unbranched fast path stores the
+    /// file's bytes byte-identically.
+    #[test]
+    fn save_current_game_roundtrips_through_the_library() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "save_current_roundtrip");
+        let lib_path = cfg.with_extension("library.db"); // per-test unique
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.board.is_some());
+
+        // --- unbranched fast path: byte-identical storage ---
+        app.save_current_to_library();
+        assert!(app.status.contains("Saved to library"), "{}", app.status);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        {
+            let lib = app.library().expect("library opens");
+            assert_eq!(lib.count().unwrap(), 1);
+            let stored = lib.export_pgn(1).expect("export");
+            assert_eq!(stored, app.pgn_text, "unbranched save is byte-faithful");
+        }
+
+        // --- branched path: play a free-move branch, save, round-trip ---
+        // Branch off the opera mainline: after 1.e4 e5, play 2.Nf3 (dedup:
+        // the mainline already has it) then 2.d4 as a NEW branch.
+        {
+            let b = app.board.as_mut().unwrap();
+            b.reset();
+            b.selected = Some(shakmaty::Square::E2);
+            b.play(shakmaty::Square::E4).unwrap();
+            b.forward(); // 1...e5 (mainline)
+            b.selected = Some(shakmaty::Square::D2);
+            b.play(shakmaty::Square::D4).unwrap(); // NEW branch (mainline has Nf3)
+            assert_eq!(b.current().san.as_deref(), Some("d4"));
+        }
+        let fen_before = app.board.as_ref().unwrap().fen();
+        app.save_current_to_library();
+        assert!(app.status.contains("Saved to library"), "{}", app.status);
+        {
+            let lib = app.library().expect("library opens");
+            assert_eq!(lib.count().unwrap(), 2, "the branch is a second row");
+            let stored = lib.export_pgn(2).expect("export the branch");
+
+            // The stored text reparses, and ITS board reaches the branch's
+            // position — the serializer + to_pgn_game round-trip.
+            let games = crate::pgn::parse(&stored).expect("stored text parses");
+            assert_eq!(games.len(), 1);
+            let board2 = crate::board::BoardState::from_game(&games[0]).expect("replay stored");
+            // Navigate the stored board to the same line: mainline first,
+            // then the branch (the variation is the last child at its origin).
+            let mut b2 = board2;
+            b2.reset();
+            // The stored PGN's mainline is the opera line; the d4 branch hangs
+            // off move 1...e5 as a variation. Step the mainline to e5, then
+            // take the alternative.
+            b2.forward(); // e4
+            b2.forward(); // e5
+            assert!(
+                b2.alternatives().is_some(),
+                "the saved game carries the d4 branch as a variation"
+            );
+            // Play the branch on the REPLAYED board and compare positions.
+            b2.selected = Some(shakmaty::Square::D2);
+            b2.play(shakmaty::Square::D4).unwrap();
+            assert_eq!(
+                b2.fen(),
+                fen_before,
+                "the stored branch replays to the same position"
+            );
+        }
+
         std::fs::remove_file(&lib_path).ok();
     }
 

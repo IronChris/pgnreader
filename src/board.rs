@@ -164,6 +164,127 @@ impl BoardState {
         self.path_to(self.mainline_end)
     }
 
+    /// Reconstruct the board's FULL tree (mainline + every branch, including
+    /// free-play branches added after loading) as a `PgnGame`, for saving a
+    /// branched game back to the library (phase 4-lite,
+    /// `docs/library-design.md`).
+    ///
+    /// Tags, preamble and the starting position come from `base` (the loaded
+    /// game — the tree's root IS its start position); the movetext is rebuilt
+    /// from the node tree: each node contributes its SAN and comment, each
+    /// node's extra children become parenthesised variations, and move
+    /// numbers are re-derived from ply. The board is the source of truth for
+    /// the MOVES; `base` only supplies the header.
+    pub fn to_pgn_game(&self, base: &crate::pgn::PgnGame) -> crate::pgn::PgnGame {
+        use crate::pgn::{Movetext, PgnMove};
+        // Emit the subtree under `node` as PGN moves: each direct child is
+        // one move; that child's own children become the alternative
+        // continuation lines of `variations`.
+        /// One variation LINE starting at `node` (the move that branches off
+        /// the parent): `node` itself is the line's first move, its children
+        /// are alternative continuations after it, and a single-child chain
+        /// is flattened into the line (no empty `()` group).
+        ///
+        /// `number` is the PGN move number of `node` — the serializer writes
+        /// a variation's side from the first move's number vs the parent's,
+        /// so a line replacing BLACK's reply must carry the number of the
+        /// White move it replaces (odd/even ply parity is NOT enough: a
+        /// black reply sits on an even ply but belongs to the previous
+        /// white-numbered block).
+        fn emit_line(board: &BoardState, node: usize, number: u32) -> Movetext {
+            let n = &board.nodes[node];
+            let mut line = vec![PgnMove {
+                san: n.san.clone().unwrap_or_default(),
+                comment: n.comment.clone(),
+                number: Some(number),
+                variations: if n.children.len() > 1 {
+                    n.children
+                        .iter()
+                        .map(|&c| emit_line(board, c, number))
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            }];
+            if n.children.len() == 1 {
+                // The chain link continues the line: same white-move number
+                // while it is still Black's reply side, +1 once White moves
+                // again. The number tracks the PLY parity relative to the
+                // line's first move.
+                let next = number + if n.ply % 2 == 0 { 1 } else { 0 };
+                line.extend(emit_line(board, n.children[0], next));
+            }
+            line
+        }
+        // The mainline chain. With loaded root variations the mainline's
+        // first move is the root's LAST child (the `root_main_child` fact);
+        // otherwise it starts at the root's FIRST child (tree order — the
+        // loaded game replayed first). The root's other children are
+        // alternatives: free-play branches at the start position have no PGN
+        // slot except a root-variation group, so they are emitted as one.
+        let root = &self.nodes[0];
+        let main = self
+            .root_main_child
+            .or_else(|| root.children.first().copied());
+        let root_variations: Vec<Movetext> = root
+            .children
+            .iter()
+            .filter(|&&c| Some(c) != main)
+            .map(|&c| emit_line(self, c, 1))
+            .collect();
+        // Walk the chain. At each node the NON-continuation children become
+        // variations OF THAT MOVE — but only when the node truly BRANCHES
+        // (≥2 children); a node with a single child is a chain link and is
+        // flattened into the line (otherwise a leaf branch like a lone d4
+        // would serialize as an empty `()` group after its parent).
+        // Walk the chain. A node's NON-continuation children are alternatives
+        // to the NEXT mainline move (the PGN convention the board's replay
+        // expects: a variation group is filed on the move it replaces and
+        // branches from that move's origin). So the vars collected at node N
+        // attach to the move AFTER N — they are carried forward and hung off
+        // the next emitted move. The line's first-move number is the ply
+        // parity of the branching child: ODD ply = a White move
+        // ((ply+1)/2, written `n.`), EVEN ply = Black's reply (ply/2,
+        // `n...`).
+        let mut mt = Movetext::new();
+        let mut pending_vars: Vec<Movetext> = Vec::new();
+        let mut cur = main;
+        while let Some(c) = cur {
+            let n = &self.nodes[c];
+            let next = self.main_line_child(c);
+            let move_pgn = PgnMove {
+                san: n.san.clone().unwrap_or_default(),
+                comment: n.comment.clone(),
+                number: Some(n.ply.saturating_sub(1) / 2 + 1),
+                variations: std::mem::take(&mut pending_vars),
+            };
+            mt.push(move_pgn);
+            // Collect THIS node's non-continuation children for the next move.
+            pending_vars = n
+                .children
+                .iter()
+                .filter(|&&other| Some(other) != next)
+                .map(|&other| {
+                    let o = &self.nodes[other];
+                    let number = if o.ply % 2 == 1 {
+                        o.ply.div_ceil(2)
+                    } else {
+                        o.ply / 2
+                    };
+                    emit_line(self, other, number)
+                })
+                .collect();
+            cur = next;
+        }
+        crate::pgn::PgnGame {
+            tags: base.tags.clone(),
+            movetext: mt,
+            root_variations,
+            preamble: base.preamble.clone(),
+            result: base.result.clone(),
+        }
+    }
+
     /// Play one line of PGN moves onto the tree starting at `parent`.
     /// Returns the index of the last node created (or `parent` if empty).
     fn extend_line(&mut self, parent: usize, moves: &[PgnMove]) -> Result<usize, String> {

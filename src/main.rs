@@ -7,6 +7,7 @@ mod board;
 mod engine;
 mod library;
 mod pgn;
+mod serializer;
 mod sound;
 mod tree;
 
