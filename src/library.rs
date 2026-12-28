@@ -333,6 +333,72 @@ impl Library {
         self.import_games(Some(&path_str), &imports)
     }
 
+    /// Import a PGN file as a COURSE (spaced repetition): every game goes
+    /// into the library (same dedup as [`Self::import_file`]), and each
+    /// game's MAIN LINE is scheduled as a quiz line — the same identity the
+    /// tutor completion uses (`upsert_line` keys on the SAN sequence's
+    /// hash), so a course line and a manually studied line are the SAME row
+    /// (no double-scheduling). Returns `(imported, skipped, scheduled)`;
+    /// `scheduled` counts the lines upserted (games with an empty mainline
+    /// are skipped). Idempotent: re-importing re-upserts the same lines
+    /// (existing schedules are preserved — `upsert_line` never touches the
+    /// schedule columns).
+    pub fn import_as_course(&mut self, path: &Path) -> Result<(usize, usize, usize), String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let games = crate::pgn::parse(&text)?;
+        if games.is_empty() {
+            return Err(format!("no games found in {}", path.display()));
+        }
+        let path_str = path.to_string_lossy().to_string();
+        let originals = split_original_games(&text)?;
+        // Import first (dedup as usual), remembering each game's row id so
+        // the mainline can be scheduled against it. `import_games` skips
+        // duplicates WITHOUT returning their ids, so resolve each game's id
+        // by content hash afterwards.
+        let imports: Vec<ImportGame> = originals
+            .into_iter()
+            .zip(games)
+            .map(|(pgn, game)| ImportGame { pgn, game })
+            .collect();
+        let (imported, skipped) = self.import_games(Some(&path_str), &imports)?;
+        let mut scheduled = 0usize;
+        for ig in &imports {
+            // The game's row id (existing or freshly inserted).
+            let sha = content_sha256(&ig.pgn);
+            let game_id: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM games WHERE content_sha = ?1 \
+                     AND (source_file IS ?2 OR source_file = ?2) LIMIT 1",
+                    rusqlite::params![sha, path_str],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("library: course id lookup: {}", e))?;
+            let Some(game_id) = game_id else {
+                continue;
+            };
+            // The mainline's SANs (variations excluded), check/mate suffixes
+            // stripped — the SAME normalization the tutor session uses, so
+            // a course line and a studied line hash identically.
+            let board = crate::board::BoardState::from_game(&ig.game)?;
+            let chain = board.mainline_chain();
+            let sans: Vec<String> = chain
+                .iter()
+                .skip(1)
+                .filter_map(|&n| board.nodes[n].san.clone())
+                .map(|s| s.trim_end_matches(['+', '#']).to_string())
+                .collect();
+            if sans.is_empty() {
+                continue;
+            }
+            self.upsert_line(game_id, &sans)?;
+            scheduled += 1;
+        }
+        Ok((imported, skipped, scheduled))
+    }
+
     /// Store one game from its original PGN text (free play / annotations).
     /// Returns the new row id, or the EXISTING id when an identical game is
     /// already stored (free-play games dedup on content alone — `source_file`
@@ -1261,6 +1327,55 @@ mod tests {
             .expect("count 2");
         assert_eq!(count2, 1, "re-run changed nothing");
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Course import: every game's mainline is scheduled as a quiz line
+    /// (same identity the tutor uses — suffix-stripped SANs), games with an
+    /// empty mainline are skipped, and a re-import is idempotent (the same
+    /// lines, schedules preserved).
+    #[test]
+    fn import_as_course_schedules_mainlines_idempotently() {
+        let (mut lib, path) = temp_lib("course-import");
+        // Two games: one with a mainline, one tag-only (empty mainline).
+        let two_games = format!(
+            "{ONE_GAME}\n[Event \"TagOnly\"]\n[White \"C\"]\n[Black \"D\"][Result \"*\"]\n\n*\n"
+        );
+        let src = std::env::temp_dir().join("pgnreader-lib-test-course.pgn");
+        std::fs::write(&src, &two_games).expect("write fixture");
+
+        let (imported, skipped, scheduled) = lib.import_as_course(&src).expect("course import");
+        assert_eq!(
+            (imported, skipped, scheduled),
+            (2, 0, 1),
+            "one mainline scheduled"
+        );
+        assert_eq!(lib.count().unwrap(), 2);
+        // The scheduled line is the opera mainline, suffix-stripped, due now.
+        assert_eq!(lib.due_count().unwrap(), 1);
+        let row = lib.due_lines(1).unwrap().remove(0);
+        assert_eq!(
+            row.line_text, "e4 e5 Nf3 Nc6 Bb5",
+            "the mainline sans: {}",
+            row.line_text
+        );
+        assert_eq!(row.game_id, 1, "scheduled against the game's row");
+
+        // Re-import: games dedup (skipped), the SAME line is re-upserted
+        // (no duplicate row), and a review's schedule survives.
+        lib.review_line(&row.line_hash, true).expect("review");
+        let (imported2, skipped2, scheduled2) = lib.import_as_course(&src).expect("re-import");
+        assert_eq!((imported2, skipped2, scheduled2), (0, 2, 1));
+        assert_eq!(lib.count().unwrap(), 2, "no duplicate games");
+        // One line row still (the re-upsert kept the schedule).
+        let after = lib
+            .line_row(&row.line_hash)
+            .expect("row")
+            .expect("line kept");
+        assert_eq!(after.reps, 1, "the review survived the re-import");
+        assert_eq!(after.game_id, 1);
+
+        std::fs::remove_file(&src).ok();
         std::fs::remove_file(&path).ok();
     }
 

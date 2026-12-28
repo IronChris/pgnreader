@@ -1507,6 +1507,32 @@ impl App {
         }
     }
 
+    /// "📚 Import as course…": import a PGN file as a spaced-repetition
+    /// COURSE — the games go into the library AND every game's mainline is
+    /// scheduled as a quiz line (see `Library::import_as_course`). The
+    /// "📚 Train due" button then reviews them.
+    fn import_as_course(&mut self, path: &str) {
+        let result = match self.library() {
+            Some(mut lib) => lib.import_as_course(std::path::Path::new(path)),
+            None => Err("cannot resolve the library path".to_string()),
+        };
+        match result {
+            Ok((imported, skipped, scheduled)) => {
+                self.status = format!(
+                    "Course: {} game(s) added, {} duplicate(s) skipped, {} line(s) scheduled for review.",
+                    imported, skipped, scheduled
+                );
+                if self.games_source == GamesSource::Library {
+                    let state = self.library_filter.clone();
+                    self.refresh_library_rows_filtered(&state);
+                }
+            }
+            Err(e) => {
+                self.load_error = Some(format!("Course import failed: {}", e));
+            }
+        }
+    }
+
     fn load_path(&mut self, path: &str) {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -2027,6 +2053,24 @@ impl App {
                         .pick_file()
                     {
                         self.import_to_library(&path.to_string_lossy());
+                    }
+                }
+                // Course import (spaced repetition): the games go into the
+                // library AND every game's mainline becomes a quiz line the
+                // "📚 Train due" button reviews.
+                if ui
+                    .button("📚 Import as course…")
+                    .on_hover_text(
+                        "Import a PGN file as a course: every game's main line \n\
+                         becomes a spaced-repetition quiz line",
+                    )
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PGN", &["pgn", "txt"])
+                        .pick_file()
+                    {
+                        self.import_as_course(&path.to_string_lossy());
                     }
                 }
                 // Trainer: review the lines that are DUE for spaced
@@ -8710,6 +8754,69 @@ mod tests {
             let lib = crate::library::Library::open_at(&lib_path).expect("opens");
             assert_eq!(lib.due_count().unwrap(), 1);
         }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Course import end-to-end (app side): "📚 Import as course…" puts the
+    /// games in the library AND schedules every mainline as a quiz line —
+    /// the SAME line identity a tutor completion uses (so studying a course
+    /// line manually and importing it again never double-schedules).
+    #[test]
+    fn import_as_course_schedules_and_trains() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "import_as_course_app");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        // A two-game file: one real game, one tag-only (no mainline).
+        let src =
+            std::env::temp_dir().join(format!("pgnreader-app-course-{}.pgn", std::process::id()));
+        std::fs::write(
+            &src,
+            format!(
+                "{OPERA}\n[Event \"TagOnly\"]\n[White \"C\"][Black \"D\"][Result \"*\"]\n\n*\n"
+            ),
+        )
+        .expect("write fixture");
+
+        app.import_as_course(&src.to_string_lossy());
+        assert!(
+            app.status.contains("1 line(s) scheduled"),
+            "status: {}",
+            app.status
+        );
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.count().unwrap(), 2, "both games stored");
+            assert_eq!(lib.due_count().unwrap(), 1, "the mainline is due");
+            let row = lib.due_lines(1).unwrap().remove(0);
+            assert!(row.line_text.starts_with("e4 e5"), "{}", row.line_text);
+        }
+
+        // "Train due" reviews it: the session starts on the course line and
+        // completing it (reveals = misses) keeps it scheduled (lapsed).
+        app.games.clear();
+        app.start_due_training();
+        assert!(app.tutor.is_some(), "a session started on the course line");
+        let total = app.tutor.as_ref().unwrap().total();
+        for _ in 0..total {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(app.status.contains("Tutor complete"), "{}", app.status);
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.due_count().unwrap(), 1, "still due (lapsed)");
+        }
+        // Re-importing the same file does NOT add a second line for the
+        // same mainline (the identity is the SAN sequence).
+        app.import_as_course(&src.to_string_lossy());
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.count().unwrap(), 2, "no duplicate games");
+            assert_eq!(lib.due_count().unwrap(), 1, "no duplicate lines");
+        }
+        std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
     }
 
