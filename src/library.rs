@@ -107,7 +107,7 @@ pub struct GameRow {
     pub move_count: i64,
     /// The dashed "YYYY-MM-DD" form (`date_sort_iso`, schema v2) — what
     /// [`ListOrder::ByDate`] sorts on and what the panel shows next to a
-    /// row when sorted by date. `None` when the [Date] tag was unparseable.
+    /// row when sorted by date. `None` when the `Date` tag was unparseable.
     pub date_iso: Option<String>,
 }
 
