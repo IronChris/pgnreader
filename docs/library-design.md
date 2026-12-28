@@ -344,3 +344,29 @@ pre-existing rows only.
 Tests: +2 (`list_order_recent_oldest_bydate`,
 `library_sort_by_date_reorders_and_keeps_selection`) — 81/81, both
 configs, all gates green.
+
+## Phase 4-lite — save the current game (commit `246f076`; pushed)
+
+The cheap variant of "free play into library" (signed off by the user): a
+💾 Save button in the games-panel header stores the CURRENT game — with
+every branch played on the board — via `BoardState::to_pgn_game` (full tree
+rebuild) + the new `src/serializer.rs::game_to_pgn` (content-inverse of the
+parser). Unbranched single-game loads take a byte-faithful fast path (the
+file's own text). Stores through `Library::store_game` — content dedup,
+`source="branch"`.
+
+Notable findings on the way (all fixed, all tested):
+- A node's non-continuation children are variations of the NEXT mainline
+  move — PGN files a group on the move it REPLACES and the board branches
+  from that move's origin. The walk carries vars forward; the wrong
+  attachment produces empty `()` groups or wrong-side moves that fail
+  replay.
+- The parser now reads a STANDALONE black number (`1... `) as announcing
+  the next token's number/side (`pending_black_number`), so the spaced form
+  round-trips as well as the glued `1...d4`.
+- The preamble must be brace-delimited on output (an unbraced preamble
+  parses as moves).
+
+Phase 4 FULL (engine-play mode: New Game vs engine, game-over detection,
+store-on-end offer) remains unscoped — needs its own design pass and
+sign-off.
