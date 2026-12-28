@@ -266,3 +266,23 @@ Implementation notes worth keeping:
 - Test: `games_panel_source_switch_lists_and_loads_library_games`.
 - Visual check (button placement/legibility at the user's panel width) was
   PENDING at commit time.
+
+## Phase 3 as landed (`6dbd0e8`)
+
+The Library-mode filter bar is a real SQL query; File mode keeps its
+in-memory filter untouched.
+
+- `games_panel` re-queries (`refresh_library_rows_filtered`) only when the
+  TRIMMED text changes (`library_filter_applied` is the trigger); the text
+  drives `GameFilter.text` — the pre-existing parameterized LIKE on
+  white/black/event with escaped wildcards. `library_rows` now always means
+  the DISPLAYED rows, so `[`/`]` walk the filtered set for free.
+- Selection is durable by ROW ID (`library_selected_id`, highlight derived
+  per frame): it survives filter edits and follows the same GAME. Mode
+  switches keep the selection when the game is still listed.
+- No schema change, no new index, no dependency change; `library.rs`
+  untouched. Result/ECO/date filters remain SQL-ready but unexposed (v1 =
+  text box only). FTS5 stays the v2 answer for >10k games.
+- Test: `library_filter_queries_the_database`. Isolation lesson recorded:
+  test temp DBs derive from the per-test config path, never the pid (a
+  pid-derived path raced two library tests under the parallel suite).
