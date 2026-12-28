@@ -11,6 +11,7 @@ mod pgn;
 mod serializer;
 mod sound;
 mod tree;
+mod tutor;
 
 use eframe::egui;
 

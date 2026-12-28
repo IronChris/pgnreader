@@ -649,6 +649,14 @@ pub struct App {
     play_clock: Option<crate::clock::ClockState>,
     /// The wall-clock instant of the last clock tick (the delta base).
     play_clock_last: Option<std::time::Instant>,
+    /// The active tutor session (guess-the-move on the loaded game's
+    /// MAIN LINE). `None` = tutor off. Design record: handoff.md
+    /// "TUTOR MODE" (v1: main line only; sideline guessing deferred).
+    tutor: Option<crate::tutor::TutorSession>,
+    /// The tutor feedback line for the status bar ("✓ e4" / "✗ expected
+    /// Nf3 — retry or Show"), cleared when the session ends or the next
+    /// guess lands. Headless-test metric: `tutor_feedback`.
+    tutor_feedback: Option<String>,
     /// Headless-test metric: true while the engine is thinking about its
     /// play move (a play request is pending for the current FEN).
     pub play_thinking: bool,
@@ -789,6 +797,8 @@ impl App {
             play_dialog_clock: 0,
             play_clock: None,
             play_clock_last: None,
+            tutor: None,
+            tutor_feedback: None,
             play_thinking: false,
             pgn_text: String::new(),
             load_error: None,
@@ -1107,6 +1117,120 @@ impl App {
         ctx.request_repaint();
     }
 
+    // -- tutor mode (guess-the-move on the main line) -----------------------
+
+    /// Start a tutor session on the LOADED game's main line: the expected
+    /// SAN per ply (from the board's mainline chain) and the cursor at
+    /// the root. Refuses during play mode (play mode owns the board).
+    fn start_tutor(&mut self) {
+        if self.play_mode.is_some() {
+            self.status = "Tutor mode is unavailable during a play game.".to_string();
+            return;
+        }
+        let Some(board) = self.board.as_ref() else {
+            self.status = "Load a game first to use tutor mode.".to_string();
+            return;
+        };
+        // The expected SAN per mainline ply. The chain's first node is the
+        // root (no SAN); the rest carry the moves in PGN mainline order.
+        let chain = board.mainline_chain();
+        let expected: Vec<String> = chain
+            .iter()
+            .skip(1)
+            .filter_map(|&n| board.nodes[n].san.clone())
+            .collect();
+        if expected.is_empty() {
+            self.status = "This game has no main line to tutor.".to_string();
+            return;
+        }
+        // Session identity: a hash of the loaded game's PGN text (switching
+        // games ends the session — no cross-game mixing). `library::
+        // content_sha256` is private, so the hash is computed here with
+        // the same sha2 dep.
+        let game_id = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(self.pgn_text.as_bytes());
+            let digest = h.finalize();
+            format!(
+                "{:08x}",
+                u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+            )
+        };
+        self.tutor = Some(crate::tutor::TutorSession::new(game_id, expected));
+        self.tutor_feedback = None;
+        // The cursor sits at the root (the session starts the line over).
+        if let Some(board) = self.board.as_mut() {
+            board.reset();
+        }
+        self.status = "Tutor mode: play the main line's moves on the board.".to_string();
+    }
+
+    /// End the tutor session (the board keeps its position).
+    fn stop_tutor(&mut self) {
+        self.tutor = None;
+        self.tutor_feedback = None;
+        self.status = "Tutor mode ended.".to_string();
+    }
+
+    /// The tutor gate for a user move (from,to): judge the move's SAN
+    /// against the session's expected SAN. Returns true when the move was
+    /// ACCEPTED (the caller plays it through the normal path); false when
+    /// it was REJECTED (wrong guess — feedback set, board untouched, NO
+    /// branch created) or already settled. Thin wrapper over the free
+    /// [`tutor_judge`] (which takes the session by `&mut` so it can run
+    /// while `board` borrows `App::board`).
+    fn tutor_judge(&mut self, from: Square, to: Square) -> bool {
+        let Some(session) = self.tutor.as_mut() else {
+            return true; // no session: normal free play
+        };
+        let Some(board) = self.board.as_ref() else {
+            return true;
+        };
+        let (accept, feedback) = tutor_judge(board, session, from, to);
+        self.tutor_feedback = feedback;
+        accept
+    }
+
+    /// After an ACCEPTED move during tutor mode: the move was judged
+    /// correct by the gate, so advance the session and sync the board
+    /// cursor to the next ply. (The board path already played the move —
+    /// for a mainline move this REPLAYS the existing mainline node, no
+    /// branch; `tutor_sync_cursor` then parks the cursor exactly on the
+    /// session's node.)
+    fn tutor_after_move(&mut self) {
+        // The gate already settled the ply (Correct) — the session cursor
+        // advanced in `submit`; just move the board there.
+        self.tutor_sync_cursor();
+        if let Some(session) = self.tutor.as_ref() {
+            if session.is_complete() {
+                let (correct, total) = session.score();
+                let pct = (correct * 100).checked_div(total).unwrap_or(0);
+                self.status = format!(
+                    "Tutor complete: {correct}/{total} correct ({pct}%). Play again or toggle off."
+                );
+            }
+        }
+    }
+
+    /// Sync the board cursor to the tutor session's cursor (the session
+    /// is the source of truth for "where am I in the line"). Called after
+    /// a correct guess / reveal / retreat.
+    fn tutor_sync_cursor(&mut self) {
+        let Some(session) = self.tutor.as_ref() else {
+            return;
+        };
+        let Some(board) = self.board.as_mut() else {
+            return;
+        };
+        let chain = board.mainline_chain();
+        // The cursor counts mainline plies; node index = chain[cursor].
+        let target = chain.get(session.cursor_node()).copied();
+        if let Some(node) = target {
+            board.goto_node(node);
+        }
+    }
+
     /// Detect a finished play game and record the result once. Conditions:
     /// checkmate (the side to move is mated), stalemate, insufficient
     /// material (K vs K, K+B/N vs K), the 50-move rule and threefold
@@ -1262,6 +1386,10 @@ impl App {
         self.last_moves_current = None;
         // Node ids are per-board; per-sideline full expansions no longer map.
         self.expanded_sidelines.clear();
+        // A tutor session is keyed to the loaded game — switching games
+        // (or loading a new file) ends it (no cross-game mixing).
+        self.tutor = None;
+        self.tutor_feedback = None;
         if let Some(game) = self.games.get(self.game_index) {
             match BoardState::from_game(game) {
                 Ok(b) => {
@@ -1470,7 +1598,53 @@ impl App {
         let mut want_open = false;
         if ctx.memory(|m| m.focused().is_none()) {
             ctx.input(|i| {
-                if let Some(board) = self.board.as_mut() {
+                // Tutor mode owns the navigation keys: ← retreats the
+                // session (re-guessing an earlier ply, no double-count),
+                // → reveals the current ply (a miss that advances). The
+                // board cursor follows via `tutor_sync_cursor`.
+                let tutor_live = self.tutor.is_some();
+                if tutor_live {
+                    // ← retreats; → reveals. Ctrl+←/→ and `,`/`.` keep the
+                    // normal variation-cycling behavior (they are not
+                    // navigation steps).
+                    let mut retreat = false;
+                    let mut reveal_done = false;
+                    if i.key_pressed(egui::Key::ArrowLeft) && !i.modifiers.ctrl {
+                        if let Some(session) = self.tutor.as_mut() {
+                            retreat = session.retreat();
+                        }
+                    }
+                    if i.key_pressed(egui::Key::ArrowRight) && !i.modifiers.ctrl {
+                        if let Some(session) = self.tutor.as_mut() {
+                            if !session.is_complete() {
+                                session.reveal();
+                                reveal_done = true;
+                            }
+                        }
+                    }
+                    if retreat || reveal_done {
+                        self.tutor_feedback = None;
+                        self.tutor_sync_cursor();
+                    }
+                    if reveal_done {
+                        if let Some(session) = self.tutor.as_ref() {
+                            if session.is_complete() {
+                                let (correct, total) = session.score();
+                                let pct = (correct * 100).checked_div(total).unwrap_or(0);
+                                self.status =
+                                    format!("Tutor complete: {correct}/{total} correct ({pct}%).");
+                            }
+                        }
+                    }
+                    if let Some(board) = self.board.as_mut() {
+                        if i.key_pressed(egui::Key::Comma) {
+                            board.cycle_alternative(-1);
+                        }
+                        if i.key_pressed(egui::Key::Period) {
+                            board.cycle_alternative(1);
+                        }
+                    }
+                } else if let Some(board) = self.board.as_mut() {
                     if i.key_pressed(egui::Key::ArrowLeft) {
                         if i.modifiers.ctrl {
                             // ChessBase-style: cycle to the previous variation.
@@ -1653,6 +1827,33 @@ impl App {
                     .clicked()
                 {
                     self.show_tree_view = !self.show_tree_view;
+                }
+                // Tutor mode (guess-the-move on the main line). Disabled
+                // during play mode (play mode owns the board); the active
+                // session shows its score on the button.
+                let tutor_available = self.board.is_some() && self.play_mode.is_none();
+                let tutor_label = match self.tutor.as_ref() {
+                    Some(session) => {
+                        let (correct, total) = session.score();
+                        format!("🎓 Tutor {correct}/{total}")
+                    }
+                    None => "🎓 Tutor".to_string(),
+                };
+                if ui
+                    .add_enabled(
+                        tutor_available || self.tutor.is_some(),
+                        egui::Button::new(tutor_label),
+                    )
+                    .on_hover_text(
+                        "Guess-the-move training on the loaded game's main line (tutor mode)",
+                    )
+                    .clicked()
+                {
+                    if self.tutor.is_some() {
+                        self.stop_tutor();
+                    } else {
+                        self.start_tutor();
+                    }
                 }
                 if ui
                     .button("Open…")
@@ -2072,6 +2273,24 @@ impl App {
                     if self.play_thinking {
                         ui.separator();
                         ui.colored_label(Color32::GOLD, "engine thinking…");
+                    }
+                    // Tutor feedback ("✓ e4" / "✗ … expected Nf3 — retry or
+                    // Show") + the live score. Status bar, not the side
+                    // panel (the cap/headroom guards stay untouched — the
+                    // clock's discipline).
+                    if let Some(fb) = &self.tutor_feedback {
+                        ui.separator();
+                        let color = if fb.starts_with('✓') {
+                            Color32::DARK_GREEN
+                        } else {
+                            Color32::DARK_RED
+                        };
+                        ui.colored_label(color, fb);
+                    }
+                    if let Some(session) = &self.tutor {
+                        let (correct, total) = session.score();
+                        ui.separator();
+                        ui.label(RichText::new(format!("{correct}/{total}")).strong());
                     }
                     ui.separator();
                     ui.add(egui::Label::new(RichText::new(b.fen()).monospace()).selectable(true));
@@ -3417,13 +3636,21 @@ impl App {
         };
         egui::CentralPanel::default().show(ctx, |ui| {
             let engine_info = self.engine_info_for_current().cloned();
-            let Some(board) = self.board.as_mut() else {
+            // The board is taken OUT of `self` for the panel's duration and
+            // put back after: the board-interaction block below mutates
+            // BOTH `board` and other App fields (piece_drag, the tutor
+            // session, ...), and a reborrow of `self.board` cannot coexist
+            // with those `&mut self` captures inside one closure (NLL
+            // cannot split a single &mut self across a closure boundary).
+            let board_owned = self.board.take();
+            let Some(mut board_owned) = board_owned else {
                 ui.centered_and_justified(|ui| {
                     ui.heading("PGN Reader");
                     ui.label("Open a PGN file (O), drop one here, or paste it in the PGN panel.");
                 });
                 return;
             };
+            let board = &mut board_owned;
             let avail = ui.available_size();
             let board_size = (avail.y - 8.0).min(avail.x - 44.0).clamp(220.0, 1200.0);
 
@@ -3491,16 +3718,35 @@ impl App {
                 // press+release keeps the click-to-move behavior. Gated on
                 // `human_turn` like the press above.
                 if human_turn && paint.release {
+                    // The tutor gate: while a session is live, a move is
+                    // judged BEFORE it touches the board — correct moves go
+                    // through the normal path (and advance the session),
+                    // wrong moves are REJECTED with feedback (no branch is
+                    // created; tutor suspends free play). The judge is a
+                    // FREE function over (board, session) so it can run
+                    // while `board` borrows `self.board`.
+                    let tutor_live = self.tutor.is_some();
+                    let mut tutor_accept: Option<(Square, Square)> = None;
+                    let mut tutor_feedback: Option<String> = None;
+                    let mut tutor_rejected = false;
                     if let Some(drag) = self.piece_drag.take() {
                         if drag.active {
                             if let Some(sq) = paint.released {
                                 if sq != drag.from && board.legal_targets(drag.from).contains(&sq) {
-                                    play_or_offer_promotion(
-                                        board,
-                                        &mut self.pending_promotion,
-                                        drag.from,
-                                        sq,
-                                    );
+                                    if tutor_live {
+                                        if let Some(session) = self.tutor.as_mut() {
+                                            let (accept, fb) =
+                                                tutor_judge(board, session, drag.from, sq);
+                                            tutor_feedback = fb;
+                                            if accept {
+                                                tutor_accept = Some((drag.from, sq));
+                                            } else {
+                                                tutor_rejected = true;
+                                            }
+                                        }
+                                    } else {
+                                        tutor_accept = Some((drag.from, sq));
+                                    }
                                 }
                                 // Invalid/off-board drop: the piece returns;
                                 // keep the selection so a click can finish it.
@@ -3518,13 +3764,42 @@ impl App {
                             board.selected = None;
                         } else if board.selected.is_some() {
                             let from = board.selected.expect("just checked");
-                            play_or_offer_promotion(board, &mut self.pending_promotion, from, sq);
+                            if tutor_live {
+                                if let Some(session) = self.tutor.as_mut() {
+                                    let (accept, fb) = tutor_judge(board, session, from, sq);
+                                    tutor_feedback = fb;
+                                    if accept {
+                                        tutor_accept = Some((from, sq));
+                                    } else {
+                                        tutor_rejected = true;
+                                    }
+                                }
+                            } else {
+                                tutor_accept = Some((from, sq));
+                            }
                         } else if piece_is_mine(board, sq) {
                             board.selected = Some(sq);
                         }
                     }
+                    // Apply the judged move (outside the session borrow).
+                    if let Some((from, to)) = tutor_accept {
+                        play_or_offer_promotion(board, &mut self.pending_promotion, from, to);
+                        if tutor_live {
+                            self.tutor_after_move();
+                        }
+                    } else if tutor_rejected {
+                        // Rejected: clear the selection so the piece
+                        // visibly stays put.
+                        board.selected = None;
+                    }
+                    if tutor_feedback.is_some() {
+                        self.tutor_feedback = tutor_feedback;
+                    }
                 }
             });
+            // Put the board back (it was taken out for the panel's
+            // duration — see the `take()` above).
+            self.board = Some(board_owned);
         });
 
         // Promotion picker: centered window with the four piece glyphs
@@ -3590,12 +3865,61 @@ impl App {
             if cancel {
                 self.pending_promotion = None;
             } else if let Some(role) = chosen {
-                if let Some(b) = self.board.as_mut() {
+                // Tutor gate for promotions: the initial judge checked the
+                // QUEEN promotion's SAN (the auto-pick); re-judge with the
+                // chosen role's SAN so an underpromotion is judged on its
+                // own (e8=N vs e8=Q are distinct SAN).
+                let mut promo_rejected = false;
+                if let Some(session) = self.tutor.as_mut() {
+                    if let Some(b) = self.board.as_ref() {
+                        let san = {
+                            let pos = b.position();
+                            let mut san = None;
+                            for m in pos.legal_moves() {
+                                if m.from() == Some(pending.from)
+                                    && m.to() == pending.to
+                                    && m.promotion() == Some(role)
+                                {
+                                    san = Some(shakmaty::san::San::from_move(pos, m).to_string());
+                                    break;
+                                }
+                            }
+                            san
+                        };
+                        if let Some(san) = san {
+                            match session.submit(&san) {
+                                crate::tutor::Outcome::Correct => {
+                                    self.tutor_feedback = Some(format!("✓ {san}"));
+                                }
+                                crate::tutor::Outcome::Wrong => {
+                                    self.tutor_feedback = Some(format!(
+                                        "✗ {san} — expected {} (retry or Show)",
+                                        session.expected_san().unwrap_or("?")
+                                    ));
+                                    promo_rejected = true;
+                                }
+                                crate::tutor::Outcome::AlreadyDone => {
+                                    promo_rejected = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if promo_rejected {
+                    // Rejected: do NOT play the move; close the picker.
+                    self.pending_promotion = None;
+                    if let Some(b) = self.board.as_mut() {
+                        b.selected = None;
+                    }
+                } else if let Some(b) = self.board.as_mut() {
                     // Never lose the move: fall back to auto-queen if the
                     // role somehow became illegal.
                     if b.play_promotion(pending.from, pending.to, role).is_err() {
                         // Queen is always a legal promotion when any is.
                         let _ = b.play_promotion(pending.from, pending.to, Role::Queen);
+                    }
+                    if self.tutor.is_some() {
+                        self.tutor_after_move();
                     }
                 }
                 self.pending_promotion = None;
@@ -3640,6 +3964,52 @@ struct BoardPaint {
     released: Option<Square>,
     /// Current pointer position while interacting (press/drag) over the board.
     pointer: Option<egui::Pos2>,
+}
+
+/// The tutor gate as a FREE function (the `play_or_offer_promotion`
+/// pattern): judge the move `from`→`to` against the session's expected
+/// SAN. Returns (accept, feedback). A correct move is accepted (the
+/// caller plays it through the normal path); a wrong move is rejected
+/// (feedback set, NO branch created — tutor suspends free play); an
+/// already-settled ply ignores the move. The SAN is derived from the move
+/// via shakmaty (the same legal-move list `play_inner` uses; promotion
+/// picks the queen for the SAN check — the picker path re-judges after
+/// the role is chosen).
+fn tutor_judge(
+    board: &BoardState,
+    session: &mut crate::tutor::TutorSession,
+    from: Square,
+    to: Square,
+) -> (bool, Option<String>) {
+    let san = {
+        let pos = board.position();
+        let mut san = None;
+        for m in pos.legal_moves() {
+            if m.from() == Some(from) && m.to() == to {
+                // `San::from_move(pos, m)` — position first, and it returns
+                // the San directly (Display → String).
+                san = Some(shakmaty::san::San::from_move(pos, m).to_string());
+                break;
+            }
+        }
+        san
+    };
+    let Some(san) = san else {
+        // Not a legal move: the normal path reports it; let it through so
+        // the existing error feedback fires.
+        return (true, None);
+    };
+    match session.submit(&san) {
+        crate::tutor::Outcome::Correct => (true, Some(format!("✓ {san}"))),
+        crate::tutor::Outcome::Wrong => (
+            false,
+            Some(format!(
+                "✗ {san} — expected {} (retry or Show)",
+                session.expected_san().unwrap_or("?")
+            )),
+        ),
+        crate::tutor::Outcome::AlreadyDone => (false, None),
+    }
 }
 
 /// Play `from`→`to`, or open the promotion picker when it promotes. The
@@ -7312,6 +7682,146 @@ mod tests {
         app.stop_play_game();
         assert!(app.play_clock.is_none());
         assert!(app.play_clock_last.is_none());
+    }
+
+    /// Tutor mode end-to-end on a real board: start a session on the
+    /// opera game's main line, play the FIRST expected move by dragging
+    /// (accepted — the session advances, the board follows), then a WRONG
+    /// move (rejected — the tree is UNCHANGED, no branch, feedback set),
+    /// then reveal via → (a miss that advances), then ← retreat (re-guess,
+    /// no double-count). Uses the real drag/click harness.
+    #[test]
+    fn tutor_mode_guesses_on_the_main_line() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_mode_guesses");
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        // Start the session.
+        app.start_tutor();
+        let session = app.tutor.as_ref().expect("session started");
+        let first = session.expected_san().unwrap().to_string();
+        assert_eq!(first, "e4", "the opera main line opens 1.e4");
+        let nodes_before = app.board.as_ref().unwrap().nodes.len();
+        // The board cursor is at the root.
+        assert!(app.board.as_ref().unwrap().at_start());
+
+        // Helper: the square center for a board drag.
+        let rect = app.board_rect.expect("board rect");
+        let cell = rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            rect.min + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+
+        // 1. CORRECT: drag e2-e4 (the expected move).
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.tutor.as_ref().unwrap().score(),
+            (1, 1),
+            "the correct move scores"
+        );
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4"),
+            "the board followed"
+        );
+        assert_eq!(
+            app.tutor_feedback.as_deref(),
+            Some("✓ e4"),
+            "feedback: {:?}",
+            app.tutor_feedback
+        );
+
+        // 2. WRONG: drag d2-d4 (legal but not the expected e5... the
+        //    expected is now Black's e5; a White d4 is illegal here — use
+        //    a LEGAL wrong move instead: the position after 1.e4 has only
+        //    Black to move, so a wrong WHITE move is impossible. Instead
+        //    test the wrong path on the NEXT ply: first reveal Black's e5
+        //    is expected; play a wrong Black move is also impossible for
+        //    the human (it is Black's turn). SO: test the wrong path by
+        //    retreating and guessing wrong on ply 0 with a DIFFERENT legal
+        //    first move — but 1.e4 is the only... the opera game's root
+        //    has other legal first moves (free play). Retreat to the root
+        //    and play a legal-but-wrong first move (e.g. d4) — the tutor
+        //    must REJECT it (no branch) even though it is legal.
+        press_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.tutor.as_ref().unwrap().score(),
+            (0, 0),
+            "retreat un-settled the ply"
+        );
+        assert!(app.board.as_ref().unwrap().at_start());
+        // A legal but wrong first move: d2-d4.
+        drag_to(&ctx, &mut app, center(3, 1), center(3, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().nodes.len(),
+            nodes_before,
+            "a wrong move creates NO branch (tutor suspends free play)"
+        );
+        assert!(
+            app.tutor_feedback
+                .as_deref()
+                .is_some_and(|f| f.starts_with('✗')),
+            "wrong feedback: {:?}",
+            app.tutor_feedback
+        );
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (0, 0));
+
+        // 3. REVEAL via →: the ply is revealed (a miss) and advances.
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (0, 1));
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4"),
+            "the reveal moved the board to the expected move"
+        );
+
+        // 4. Retreat again: re-guessing does not double-count.
+        press_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (0, 0));
+        // Play the correct move again: 1/1.
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (1, 1));
+    }
+
+    /// The tutor toggle is unavailable during play mode (play mode owns
+    /// the board) and the session ends when the loaded game changes.
+    #[test]
+    fn tutor_mode_lifecycle() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_mode_lifecycle");
+        app.load_text(OPERA);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        // No game loaded → refused (load a two-game file to test switching).
+        app.start_tutor();
+        assert!(app.tutor.is_some());
+        // Switching games ends the session.
+        app.load_text(&format!("{OPERA}\n{OPERA}"));
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.tutor.is_none(), "switching games ends the session");
+        // During play mode: start_tutor refuses.
+        app.start_tutor();
+        assert!(app.tutor.is_some());
+        app.start_play_game(Color::White, false, None);
+        // (the session survives start_play_game — play mode is a separate
+        // path; the REFUSAL is in start_tutor while play_mode is live.)
+        app.stop_tutor();
+        app.start_play_game(Color::White, false, None);
+        app.stop_tutor(); // clear any session
+        app.tutor = None;
+        app.start_play_game(Color::White, false, None);
+        app.start_tutor();
+        assert!(
+            app.tutor.is_none(),
+            "start_tutor refuses during play mode: {}",
+            app.status
+        );
+        app.stop_play_game();
     }
 
     /// A standard play game stays standard (the 960 flag is opt-in).
