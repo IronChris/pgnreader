@@ -588,6 +588,9 @@ pub struct App {
     /// UCI options applied to the running engine (persisted).
     engine_threads: u32,
     engine_hash: u32,
+    /// UCI Hash (MB) for the DEDICATED play engine (0 = use the analysis
+    /// Hash). Small default — see `DEFAULT_PLAY_HASH_MB`. Persisted.
+    play_hash: u32,
     engine_ponder: bool,
     engine_show_wdl: bool,
     /// UCI Skill Level (0..=20): deliberately weaker play. Default 20 =
@@ -754,6 +757,7 @@ impl App {
             engine_lines_shown: 0,
             engine_threads: saved.engine_threads,
             engine_hash: saved.engine_hash,
+            play_hash: saved.play_hash,
             engine_ponder: saved.engine_ponder,
             engine_show_wdl: saved.engine_show_wdl,
             engine_skill: saved.engine_skill,
@@ -861,6 +865,14 @@ impl App {
                             .is_some_and(|b| b.castling_mode == shakmaty::CastlingMode::Chess960);
                         e.set_option("Skill Level", &self.engine_skill.to_string());
                         e.set_option("UCI_Chess960", if chess960 { "true" } else { "false" });
+                        // Small table by default (see DEFAULT_PLAY_HASH_MB);
+                        // 0 means "use the analysis Hash".
+                        let hash = if self.play_hash == 0 {
+                            self.engine_hash
+                        } else {
+                            self.play_hash
+                        };
+                        e.set_option("Hash", &hash.to_string());
                         self.play_engine = Some(e);
                     }
                     Err(err) => {
@@ -1270,6 +1282,7 @@ impl App {
             games_panel_width: self.games_panel_width,
             engine_threads: self.engine_threads,
             engine_hash: self.engine_hash,
+            play_hash: self.play_hash,
             sidelines_expanded: self.sidelines_expanded,
             sideline_depth: self.sideline_depth,
             sideline_focus: self.sideline_focus,
@@ -3162,6 +3175,16 @@ impl App {
                                 .text("Hash (MB)"),
                         )
                         .on_hover_text("UCI Hash (pin table, MB) — Stockfish defaults to 16");
+                        ui.add(
+                            egui::Slider::new(&mut self.play_hash, 0..=4096)
+                                .step_by(32.0)
+                                .text("Play Hash (MB)"),
+                        )
+                        .on_hover_text(
+                            "UCI Hash for the DEDICATED play engine (0 = use the \n\
+                            analysis Hash). Small by default: play answers in\n\
+                            <1 s, so a big table is wasted memory.",
+                        );
                         ui.add(egui::Slider::new(&mut self.engine_skill, 0..=20).text("Skill"))
                             .on_hover_text(
                                 "UCI Skill Level (0–20): deliberately weaker play — \n\
@@ -4001,6 +4024,13 @@ fn default_config_path() -> Option<std::path::PathBuf> {
 /// Default UCI Hash (pin table) in MB — far above Stockfish's 16 MB
 /// default, still modest on any modern machine.
 const DEFAULT_HASH_MB: u32 = 256;
+/// Default UCI Hash for the DEDICATED play engine (MB). Play mode runs a
+/// SECOND Stockfish next to the analysis engine (user-requested: live eval
+/// bar during play); the play engine only needs to answer in <1 s at the
+/// skill-scaled movetime budget, so a small table is plenty — 32 MB keeps
+/// the two-process memory footprint modest (the analysis engine keeps the
+/// big one). Persisted (`play_hash=`); 0 means "use the analysis Hash".
+const DEFAULT_PLAY_HASH_MB: u32 = 32;
 /// Stockfish's default (and maximum) UCI Skill Level — applying it by
 /// default is a no-op until the user asks for weaker play.
 const DEFAULT_SKILL_LEVEL: u32 = 20;
@@ -4021,6 +4051,9 @@ struct Prefs {
     games_panel_width: Option<f32>,
     engine_threads: u32,
     engine_hash: u32,
+    /// UCI Hash (MB) for the DEDICATED play engine (0 = use the analysis
+    /// Hash). Small by default — see `DEFAULT_PLAY_HASH_MB`.
+    play_hash: u32,
     sidelines_expanded: bool,
     sideline_depth: usize,
     sideline_focus: bool,
@@ -4046,6 +4079,7 @@ impl Default for Prefs {
             games_panel_width: None,
             engine_threads: default_threads(),
             engine_hash: DEFAULT_HASH_MB,
+            play_hash: DEFAULT_PLAY_HASH_MB,
             sidelines_expanded: true,
             sideline_depth: DEFAULT_SIDELINE_DEPTH,
             sideline_focus: true,
@@ -4083,6 +4117,8 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.engine_threads = v.trim().parse().unwrap_or(prefs.engine_threads);
                 } else if let Some(v) = line.strip_prefix("engine_hash=") {
                     prefs.engine_hash = v.trim().parse().unwrap_or(prefs.engine_hash);
+                } else if let Some(v) = line.strip_prefix("play_hash=") {
+                    prefs.play_hash = v.trim().parse().unwrap_or(prefs.play_hash);
                 } else if let Some(v) = line.strip_prefix("sidelines_expanded=") {
                     prefs.sidelines_expanded = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("sideline_depth=") {
@@ -4126,6 +4162,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     }
     text += &format!("engine_threads={}\n", prefs.engine_threads);
     text += &format!("engine_hash={}\n", prefs.engine_hash);
+    text += &format!("play_hash={}\n", prefs.play_hash);
     text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
     text += &format!("sideline_depth={}\n", prefs.sideline_depth);
     text += &format!("sideline_focus={}\n", prefs.sideline_focus);
@@ -6288,6 +6325,7 @@ mod tests {
             games_panel_width: Some(321.0),
             engine_threads: 7,
             engine_hash: 512,
+            play_hash: 64,
             sidelines_expanded: false,
             sideline_depth: 6,
             sideline_focus: false,
@@ -6312,6 +6350,10 @@ mod tests {
         assert!(!loaded.engine_ponder && !loaded.engine_show_wdl);
         assert!((1..=16).contains(&loaded.engine_threads));
         assert!(!loaded.show_tree_view, "tree panel defaults to hidden");
+        assert_eq!(
+            loaded.play_hash, DEFAULT_PLAY_HASH_MB,
+            "play hash defaults small"
+        );
     }
 
     /// `[FEN]`-free fixture whose Nf6 sideline contains its own sub-variation
