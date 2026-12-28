@@ -243,12 +243,25 @@ impl BoardState {
         self.nodes[self.current_idx()].children.is_empty()
     }
 
-    /// Follow the first child (mainline preference: PGN mainline is built
-    /// first, so `children[0]` is the mainline move when no branching
-    /// happened yet).
+    /// Step forward along the PGN mainline when the current node is ON the
+    /// mainline; otherwise step into the longest branch (the sideline's own
+    /// mainline). Tree order (`children[0]`) is only a proxy: it is correct
+    /// while no sideline exists yet, but a variation replayed FIRST at some
+    /// node (a root variation, or a free-play branch) makes `children[0]` a
+    /// sideline — `main_line_child` consults the stored facts instead
+    /// (`root_main_child` at the root; elsewhere the longest subtree, which
+    /// ties go to the earliest child = the PGN mainline).
     pub fn forward(&mut self) {
         let cur = self.current_idx();
-        if let Some(&c) = self.nodes[cur].children.first() {
+        let on_mainline = self.path.windows(2).all(|w| {
+            self.nodes[w[1]].parent == Some(w[0]) && self.main_line_child(w[0]) == Some(w[1])
+        });
+        let next = if on_mainline {
+            self.main_line_child(cur)
+        } else {
+            self.nodes[cur].children.first().copied()
+        };
+        if let Some(c) = next {
             self.path.push(c);
             self.selected = None;
         }
@@ -1283,6 +1296,58 @@ mod tests {
         b.play(shakmaty::Square::E8).unwrap();
         assert_eq!(b.current().san.as_deref(), Some("e8=Q+"));
         assert_eq!(b.take_last_cue(), Some(crate::sound::SoundCue::Check));
+    }
+
+    /// `forward()` follows the PGN mainline, not tree order: a variation
+    /// replayed FIRST at a node (root variations, free-play branches) must
+    /// not hijack the arrow-key step, and stepping inside a sideline follows
+    /// that sideline's own longest branch.
+    #[test]
+    fn forward_follows_mainline_not_tree_order() {
+        // Root-variation game (ROOTVAR_PGN below): the `1.e4` root
+        // variation is replayed BEFORE the mainline, so at the root
+        // children[0] is the variation — the old `children.first()` forward
+        // would step into it instead of the mainline's 1.d4.
+        const ROOTVAR_PGN: &str = "[Event \"rootvar\"][Site \"-\"][Date \"2026.01.01\"]\n\
+            [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+            1.d4 (1.e4 e5 2.Nf3 Nc6) d5 2.Nf3 *\n";
+        let games = crate::pgn::parse(ROOTVAR_PGN).unwrap();
+        let mut b = BoardState::from_game(&games[0]).unwrap();
+        assert_eq!(b.nodes[0].children.len(), 2, "variation + mainline");
+        assert_eq!(
+            b.nodes[b.nodes[0].children[0]].san.as_deref(),
+            Some("e4"),
+            "the variation is children[0] (replayed first)"
+        );
+
+        // From the root, forward() steps to the PGN mainline (1.d4), NOT the
+        // variation — even though the variation is the first child.
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("d4"));
+        // And the rest of the mainline steps normally.
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("d5"));
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("Nf3"));
+        b.forward();
+        assert!(b.at_end(), "mainline ends after Nf3");
+
+        // Stepping INSIDE the variation follows the variation's own line:
+        // reroute onto the variation's first node (e4 — the variation IS
+        // the mainline of this subtree), then forward steps along its
+        // continuation (e5, Nf3, Nc6). `goto_node` reroutes to any node;
+        // `goto` takes a path position, not a node index.
+        let var_e4 = b.nodes[0].children[0];
+        assert!(b.goto_node(var_e4), "variation node reachable");
+        assert_eq!(b.current().san.as_deref(), Some("e4"));
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("e5"));
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("Nf3"));
+        b.forward();
+        assert_eq!(b.current().san.as_deref(), Some("Nc6"));
+        b.forward();
+        assert!(b.at_end(), "variation ends after Nc6");
     }
 
     #[test]
