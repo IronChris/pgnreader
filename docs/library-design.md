@@ -239,3 +239,30 @@ incl. a skip-if-missing 166-game course-file scale check), the
 created until first import), and a `--selftest` round-trip for CI. No
 games-panel behavior changed. Deviations from this draft: `sha2` added for
 dedup (not in the original dep list); FTS5 still deferred to v2 as planned.
+Verified on the user's real library 2026-12-28: 166 rows imported from the
+course file, re-import dedups.
+
+## Phase 2 as landed (`1dd6c92`)
+
+The games panel's **File / Library source switch** (right-aligned small
+buttons in the panel header). File stays the DEFAULT (opt-in library, per
+the decision) and the source is SESSION-ONLY — a test asserts it never
+appears in the persisted config.
+
+Implementation notes worth keeping:
+- `App` carries `library_path`, resolved ONCE at startup next to
+  `config_path`. The App therefore never calls `Library::open_default()`
+  per operation, so tests inject their own library path and never touch
+  `PGNREADER_CONFIG` — the same resolve-once discipline as the config
+  isolation work. `library::default_library_path` is `pub(crate)` for that
+  single read; `library.rs` has no behavior change.
+- Selection in Library mode loads the row's stored PGN into `App.games` as
+  a single-element vec, so board / tree / move list / sound needed ZERO
+  changes (the design's promise, kept).
+- `library_selected_row` tracks the row because `game_index` stays 0 there
+  (`games` holds one game); `[` / `]` navigate the active source.
+- The row loop is unified over a `PanelRow` struct so both modes share one
+  rendering path.
+- Test: `games_panel_source_switch_lists_and_loads_library_games`.
+- Visual check (button placement/legibility at the user's panel width) was
+  PENDING at commit time.
