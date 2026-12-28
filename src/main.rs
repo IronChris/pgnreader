@@ -144,7 +144,7 @@ fn selftest() -> eframe::Result<()> {
             (rng >> 24) as u8
         });
         let fen =
-            shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Legal).to_string();
+            shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Always).to_string();
         let game = pgn::parse(&format!(
             "[Event \"selftest 960\"][Variant \"Chess960\"][FEN \"{}\"]\n\n*\n",
             fen

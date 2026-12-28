@@ -998,7 +998,9 @@ impl App {
                 rng ^= rng << 5;
                 (rng >> 24) as u8
             });
-            let fen = shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Legal)
+            // `Always`: the ep square is part of the position (the FEN
+            // standard) — `Legal` would drop it when no capture is legal.
+            let fen = shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Always)
                 .to_string();
             tags.push(("Variant".to_string(), "Chess960".to_string()));
             tags.push(("FEN".to_string(), fen));

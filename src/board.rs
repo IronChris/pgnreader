@@ -434,7 +434,14 @@ impl BoardState {
     }
 
     pub fn fen(&self) -> String {
-        Fen::from_position(self.position(), EnPassantMode::Legal).to_string()
+        // `Always` (the FEN standard), NOT `Legal`: the Legal mode DROPS the
+        // en-passant square whenever no capture is actually legal, so the
+        // engine received a position WITHOUT the ep square and could return
+        // an ep capture that the board then rejected — "Engine move failed:
+        // not a legal move" (user-reported play-mode abort, 2026-12-29).
+        // Every FEN consumer here wants the position as it IS: the engine
+        // (UCI), threefold detection, and the serialized [FEN] tag.
+        Fen::from_position(self.position(), EnPassantMode::Always).to_string()
     }
 
     pub fn turn(&self) -> Color {
@@ -1799,7 +1806,9 @@ mod tests960 {
         // The plain FEN keeps the castling field (positional KQkq-style
         // letters — shakmaty maps q/k to the leftmost/rightmost rook with
         // the king between, which holds for every 960 start).
-        let fen = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
+        // `Always` — the same standard form the board's `fen()` uses (the
+        // ep square is part of the position; `Legal` would drop it).
+        let fen = Fen::from_position(&pos, EnPassantMode::Always).to_string();
         assert_ne!(
             fen.split_whitespace().nth(2),
             Some("-"),
@@ -1857,6 +1866,43 @@ mod tests960 {
             let to = Square::from_ascii(&uci.as_bytes()[2..]).unwrap();
             assert_eq!(cleared.board().role_at(to), Some(Role::Rook));
         }
+    }
+
+    /// REGRESSION (user-reported play-mode abort, 2026-12-29: "Engine move
+    /// failed: not a legal move"): the board's FEN must keep the en-passant
+    /// square even when NO capture is legal (`EnPassantMode::Always`, the
+    /// FEN standard). The old `Legal` mode dropped the square, so the engine
+    /// received a position without it and could return an ep capture the
+    /// board then rejected — aborting the game.
+    #[test]
+    fn fen_keeps_the_ep_square_when_no_capture_is_legal() {
+        // White just played e2-e4 (double step); Black to move. No black
+        // pawn can capture ep, but the square is part of the position.
+        let game = PgnGame {
+            tags: vec![(
+                "FEN".to_string(),
+                "rnbqkbnr/ppp1pppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 2".to_string(),
+            )],
+            movetext: Vec::new(),
+            root_variations: Vec::new(),
+            preamble: None,
+            result: None,
+        };
+        let b = BoardState::from_game(&game).unwrap();
+        assert!(
+            b.fen().ends_with("KQkq e3 0 2"),
+            "the ep square survives: {}",
+            b.fen()
+        );
+        // The engine-facing round trip: the FEN re-parses to the SAME
+        // position (this is what the play channel sends and matches on).
+        let reparsed: shakmaty::Chess = b
+            .fen()
+            .parse::<shakmaty::fen::Fen>()
+            .unwrap()
+            .into_position(shakmaty::CastlingMode::Standard)
+            .unwrap();
+        assert_eq!(reparsed, *b.position(), "the FEN round-trips");
     }
 
     /// Castling-by-proxy resolution (user ask: "to make the castle you need
