@@ -204,6 +204,11 @@ impl Engine {
             // play channel) rather than an analysis (bestmove mirrors into
             // the snapshot).
             let mut pending_is_play = false;
+            // The FEN the RUNNING search was dispatched for. Separate from
+            // `pending` because a `Msg::Stop` (or a new request) clears
+            // `pending` while the engine is still finishing the search —
+            // the bestmove must still be taggable (see the bestmove arm).
+            let mut search_fen: Option<String> = None;
             // Time budget (ms) for a pending PLAY request (`go movetime`);
             // `None` for analyses (`go depth`).
             let mut pending_play_ms: Option<u64> = None;
@@ -252,6 +257,7 @@ impl Engine {
                                         }
                                     }
                                     searching = true;
+                                    search_fen = Some(fen.clone());
                                     let mut info = info_w.lock().unwrap();
                                     *info = EngineInfo {
                                         fen,
@@ -268,7 +274,20 @@ impl Engine {
                                     .map(String::from);
                                 if let Some(bm) = bm {
                                     if pending_is_play {
-                                        if let Some((fen, _, _)) = pending.as_ref() {
+                                        // Tag with the FEN the search was
+                                        // DISPATCHED for (`search_fen`), not
+                                        // the live `pending` slot: a Stop or
+                                        // a new request can clear `pending`
+                                        // before the bestmove lands, and the
+                                        // old code then DROPPED the play
+                                        // result — the user-visible
+                                        // "engine is not responding" hang
+                                        // (2026-12-28). The app matches the
+                                        // tag against the board's current
+                                        // FEN, so a result for a since-
+                                        // changed position is correctly
+                                        // discarded as stale there.
+                                        if let Some(fen) = search_fen.as_ref() {
                                             *play_w.lock().unwrap() = Some((fen.clone(), bm));
                                         }
                                     } else {
@@ -277,6 +296,7 @@ impl Engine {
                                 }
                                 pending_is_play = false;
                                 searching = false;
+                                search_fen = None;
                             }
                         }
                     }
@@ -310,6 +330,11 @@ impl Engine {
                         let _ = writeln!(stdin, "stop");
                         searching = false;
                         pending = None;
+                        // NOTE: `search_fen`/`pending_is_play` deliberately
+                        // survive — the engine may still deliver the
+                        // bestmove for the dispatched search, and a play
+                        // result tagged with it is what the app expects
+                        // (it re-requests on a FEN mismatch anyway).
                     }
                     Ok(Msg::SetOption(name, value)) => {
                         if ready {
@@ -682,6 +707,50 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "engine timed out after setoption: {:?}",
                 snap
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// REGRESSION (user-reported play-mode hang, 2026-12-28): a PLAY
+    /// request whose `pending` slot is cleared before the bestmove lands
+    /// (a `Msg::Stop`, or any new request) must STILL deliver the result to
+    /// the play channel, tagged with the FEN the search was dispatched for.
+    /// The old code tagged with the live `pending` fen — `None` after a
+    /// Stop — and silently DROPPED the play bestmove: "engine thinking…"
+    /// forever. Drives the real engine: play, then immediately Stop, then
+    /// require the result.
+    #[test]
+    fn play_result_survives_a_stop_before_the_bestmove() {
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish binary found");
+            return;
+        };
+        let engine = Engine::start(&binary).expect("start engine");
+        let startfen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        engine.play(startfen, 300);
+        // Clear `pending` while the search runs — the exact race that ate
+        // the result. (A real `stop` also cancels the search in Stockfish;
+        // the point is the worker's BOOKKEEPING: the result must be
+        // taggable and deliverable, and a re-request after a cancel must
+        // work — see the second half below.)
+        engine.stop();
+        // Re-request (what the app does on a FEN change / stale result):
+        // this MUST reply even though a Stop crossed the first request.
+        engine.play(startfen, 300);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some((fen, uci)) = engine.take_play_result() {
+                assert_eq!(
+                    fen, startfen,
+                    "the result is tagged with the dispatched FEN"
+                );
+                assert!(!uci.is_empty());
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "play result never landed after a crossed Stop"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
