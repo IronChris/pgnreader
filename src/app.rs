@@ -458,6 +458,11 @@ pub struct App {
     sideline_expand_roots: Vec<usize>,
     /// Rect of each "[+]"/"[−]" button (parallel to `sideline_expand_roots`).
     sideline_expand_rects: Vec<egui::Rect>,
+    /// Root node of each sideline row whose "🎓" quiz button was rendered
+    /// (headless click tests target these).
+    sideline_quiz_roots: Vec<usize>,
+    /// Rect of each "🎓" button (parallel to `sideline_quiz_roots`).
+    sideline_quiz_rects: Vec<egui::Rect>,
     /// Sideline roots culled by the focus window this frame (headless-test
     /// metric; 0 when focus is off or every branch is near the cursor).
     sideline_hidden: usize,
@@ -732,6 +737,8 @@ impl App {
             sideline_rects: Vec::new(),
             sideline_expand_roots: Vec::new(),
             sideline_expand_rects: Vec::new(),
+            sideline_quiz_roots: Vec::new(),
+            sideline_quiz_rects: Vec::new(),
             sideline_hidden: 0,
             sideline_focus_rect: None,
             sidelines_expanded: saved.sidelines_expanded,
@@ -1191,7 +1198,11 @@ impl App {
                 u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
             )
         };
-        self.tutor = Some(crate::tutor::TutorSession::new(game_id, expected.clone()));
+        let mut session = crate::tutor::TutorSession::new(game_id, expected.clone());
+        // The session walks the MAINLINE chain (the variation sessions set
+        // their own line — see `start_tutor_on_line`).
+        session.set_line_nodes(chain);
+        self.tutor = Some(session);
         self.tutor_feedback = None;
         // Spaced-repetition identity: when the game came from the LIBRARY,
         // capture its row id + the line's hash so a completed session can
@@ -1208,6 +1219,100 @@ impl App {
             board.reset();
         }
         self.status = "Tutor mode: play the main line's moves on the board.".to_string();
+    }
+
+    /// Start a tutor session on an ARBITRARY line of the loaded game: the
+    /// root→branch prefix (the path to `branch`) + `chain` (the variation's
+    /// moves). This is the VARIATION quiz — the session follows the
+    /// variation, not the main line, and its completion schedules the
+    /// variation's SAN sequence under the game's library id (the same
+    /// identity the course import and the main-line tutor use).
+    ///
+    /// `chain[0]` must be a child of `branch` (the caller validates via
+    /// `select_sideline`'s rules); the board is routed onto the line so the
+    /// first guess happens at the variation's first move.
+    fn start_tutor_on_line(&mut self, branch: usize, chain: &[usize]) {
+        if self.play_mode.is_some() {
+            self.status = "Tutor mode is unavailable during a play game.".to_string();
+            return;
+        }
+        let Some(board) = self.board.as_ref() else {
+            self.status = "Load a game first to use tutor mode.".to_string();
+            return;
+        };
+        if chain.is_empty() || !board.path.contains(&branch) {
+            self.status = "That variation is not reachable from here.".to_string();
+            return;
+        }
+        // Validate the chain (the same rules `select_sideline` enforces)
+        // BEFORE building the session.
+        let mut parent = branch;
+        for &n in chain {
+            if !board.nodes[parent].children.contains(&n) {
+                self.status = "That variation is not reachable from here.".to_string();
+                return;
+            }
+            parent = n;
+        }
+        // The line's node indices: the root→branch prefix (the path up to
+        // and including the branch) + the variation's chain.
+        let Some(branch_pos) = board.path.iter().position(|&n| n == branch) else {
+            self.status = "That variation is not reachable from here.".to_string();
+            return;
+        };
+        let mut line_nodes: Vec<usize> = board.path[..=branch_pos].to_vec();
+        line_nodes.extend_from_slice(chain);
+        // The expected SANs: the variation's moves (suffix-stripped, the
+        // same normalization as the main-line session).
+        let expected: Vec<String> = chain
+            .iter()
+            .filter_map(|&n| board.nodes[n].san.clone())
+            .map(|s| s.trim_end_matches(['+', '#']).to_string())
+            .collect();
+        if expected.is_empty() {
+            self.status = "This variation has no moves to tutor.".to_string();
+            return;
+        }
+        // Session identity: the same PGN-text hash as the main-line session
+        // (the game is the unit; the LINE is identified by its SAN hash).
+        let game_id = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(self.pgn_text.as_bytes());
+            let digest = h.finalize();
+            format!(
+                "{:08x}",
+                u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+            )
+        };
+        let mut session = crate::tutor::TutorSession::new(game_id, expected.clone());
+        session.set_line_nodes(line_nodes);
+        self.tutor = Some(session);
+        self.tutor_feedback = None;
+        // Spaced-repetition identity: the variation's line schedules under
+        // the game's library id (Library source only).
+        self.tutor_line = if self.games_source == GamesSource::Library {
+            self.library_selected_id
+                .map(|gid| (gid, line_hash(&expected)))
+        } else {
+            None
+        };
+        // Route the board onto the line's first move so the first guess
+        // happens AT the variation (the cursor sits on the branch).
+        if let Some(board) = self.board.as_mut() {
+            if !board.select_sideline(branch, chain) {
+                self.tutor = None;
+                self.tutor_line = None;
+                self.status = "That variation is not reachable from here.".to_string();
+                return;
+            }
+            // Park the cursor at the line's start (the branch node).
+            board.goto(board.path.len() - chain.len());
+        }
+        self.status = format!(
+            "Tutor mode: play the variation's moves on the board ({} ply).",
+            expected.len()
+        );
     }
 
     /// End the tutor session (the board keeps its position).
@@ -1302,9 +1407,16 @@ impl App {
         let Some(board) = self.board.as_mut() else {
             return;
         };
-        let chain = board.mainline_chain();
-        // The cursor counts mainline plies; node index = chain[cursor].
-        let target = chain.get(session.cursor_node()).copied();
+        // The session's line (mainline chain, or root→branch + variation
+        // chain for a variation session); the mainline chain is the fallback
+        // when no line was set (the pre-variation behavior).
+        let line: Vec<usize> = if session.line_nodes().is_empty() {
+            board.mainline_chain()
+        } else {
+            session.line_nodes().to_vec()
+        };
+        // The cursor counts line plies; node index = line[cursor].
+        let target = line.get(session.cursor_node()).copied();
         if let Some(node) = target {
             board.goto_node(node);
         }
@@ -3315,6 +3427,9 @@ impl App {
         let mut side_toggle: Option<usize> = None; // sideline root to expand/collapse
         let mut expand_roots: Vec<usize> = Vec::new(); // roots with a [+]/[−] button
         let mut expand_rects: Vec<egui::Rect> = Vec::new(); // their button rects
+        let mut side_quiz: Option<usize> = None; // sideline root to quiz (🎓)
+        let mut quiz_roots: Vec<usize> = Vec::new(); // roots with a 🎓 button
+        let mut quiz_rects: Vec<egui::Rect> = Vec::new(); // their button rects
 
         // Variation browser: snapshot the alternatives around the current
         // position (siblings of the current move when the cursor sits inside
@@ -3415,6 +3530,7 @@ impl App {
                             out.push(SidelineRow {
                                 branch: ni,
                                 root: c,
+                                quiz_root: if *d == 0 { Some(c) } else { None },
                                 ancestors: ancestors.clone(),
                                 depth: *d as u32,
                                 number: cn.ply.div_ceil(2),
@@ -3613,6 +3729,11 @@ impl App {
                                 if o.toggle.is_some() {
                                     side_toggle = o.toggle;
                                 }
+                                if o.quiz_rect != egui::Rect::NOTHING {
+                                    side_quiz = o.quiz;
+                                    quiz_roots.push(sidelines[side_cursor].root);
+                                    quiz_rects.push(o.quiz_rect);
+                                }
                                 if o.expand_rect != egui::Rect::NOTHING {
                                     expand_roots.push(sidelines[side_cursor].root);
                                     expand_rects.push(o.expand_rect);
@@ -3634,6 +3755,11 @@ impl App {
                             }
                             if o.toggle.is_some() {
                                 side_toggle = o.toggle;
+                            }
+                            if o.quiz_rect != egui::Rect::NOTHING {
+                                side_quiz = o.quiz;
+                                quiz_roots.push(sidelines[side_cursor].root);
+                                quiz_rects.push(o.quiz_rect);
                             }
                             if o.expand_rect != egui::Rect::NOTHING {
                                 expand_roots.push(sidelines[side_cursor].root);
@@ -3668,6 +3794,8 @@ impl App {
         self.moves_cell_rects = cell_rects;
         self.sideline_expand_roots = expand_roots;
         self.sideline_expand_rects = expand_rects;
+        self.sideline_quiz_roots = quiz_roots;
+        self.sideline_quiz_rects = quiz_rects;
 
         if let Some(child) = var_choice {
             if let Some(board) = self.board.as_mut() {
@@ -3683,6 +3811,27 @@ impl App {
         if let Some(root) = side_toggle {
             if !self.expanded_sidelines.remove(&root) {
                 self.expanded_sidelines.insert(root);
+            }
+        }
+        // Variation quiz ("🎓" on a sideline root): start a tutor session on
+        // that sideline's line (the variation quiz). The board is routed
+        // onto the line inside `start_tutor_on_line`.
+        if let Some(root) = side_quiz {
+            // The sideline's line: the branch node is the one on the current
+            // path whose children include the root; the chain is the
+            // sideline's main-line continuation from the root (uncapped).
+            let quiz = self.board.as_ref().and_then(|b| {
+                let branch = b
+                    .path
+                    .iter()
+                    .rev()
+                    .find(|&&n| b.nodes[n].children.contains(&root))
+                    .copied()?;
+                let (chain, _) = b.sideline_line(root, usize::MAX);
+                Some((branch, chain))
+            });
+            if let Some((branch, chain)) = quiz {
+                self.start_tutor_on_line(branch, &chain);
             }
         }
         if let Some(target) = goto {
@@ -5113,6 +5262,9 @@ struct SidelineRow {
     /// The sideline's root node (the alternative move); keys the per-sideline
     /// full expansion.
     root: usize,
+    /// The sideline root this row belongs to (root rows only): the "🎓" quiz
+    /// button starts a variation session on THIS sideline's line.
+    quiz_root: Option<usize>,
     /// Path from the sideline's root to this row's node (inclusive) — the
     /// chain `select_sideline` replays to jump here.
     ancestors: Vec<usize>,
@@ -5149,6 +5301,11 @@ struct SidelineRowOutcome {
     toggle: Option<usize>,
     /// The "[+]"/"[−]" button's rect (`Rect::NOTHING` when none rendered).
     expand_rect: egui::Rect,
+    /// The sideline root to QUIZ when its "🎓" button was clicked (root
+    /// rows only; `None` otherwise).
+    quiz: Option<usize>,
+    /// The "🎓" button's rect (`Rect::NOTHING` when none rendered).
+    quiz_rect: egui::Rect,
 }
 
 /// Render one inline sideline row.
@@ -5158,6 +5315,8 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
     let mut hovered = None;
     let mut toggle = None;
     let mut expand_rect = egui::Rect::NOTHING;
+    let mut quiz = None;
+    let mut quiz_rect = egui::Rect::NOTHING;
     let root = s.depth == 0;
     ui.horizontal(|ui| {
         if !root {
@@ -5198,6 +5357,19 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
                 }
             });
         }
+        // Variation quiz: a root row offers "🎓" to start a tutor session on
+        // THIS sideline's line (the variation quiz). Separate from the row's
+        // jump click and the [+]/[−] expansion.
+        if root && s.quiz_root.is_some() {
+            let btn = ui.small_button("🎓");
+            quiz_rect = btn.rect;
+            if btn
+                .on_hover_text("Quiz this variation (spaced repetition)")
+                .clicked()
+            {
+                quiz = s.quiz_root;
+            }
+        }
         // Per-sideline on-demand expansion: a truncated sideline offers "[+]"
         // to render its whole subtree past the depth slider; an expanded one
         // offers "[−]" to collapse back. Separate from the row's jump click.
@@ -5223,6 +5395,8 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
         hovered,
         toggle,
         expand_rect,
+        quiz,
+        quiz_rect,
     }
 }
 
@@ -8753,6 +8927,71 @@ mod tests {
         {
             let lib = crate::library::Library::open_at(&lib_path).expect("opens");
             assert_eq!(lib.due_count().unwrap(), 1);
+        }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Variation quiz end-to-end: the "🎓" button on a sideline root starts
+    /// a tutor session on THAT variation's line (not the main line) — the
+    /// session follows the variation's moves, and completing it schedules
+    /// the variation's SAN sequence under the game's library id. The
+    /// main-line and variation lines are DISTINCT schedule rows.
+    #[test]
+    fn variation_quiz_sessions_follow_the_variation() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "variation_quiz");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        // Store the variation game in the library and select it.
+        let game_id = {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(VAR_PGN, "test").expect("stores")
+        };
+        app.set_games_source(GamesSource::Library);
+        app.select_library_game(0);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.sideline_focus = false; // show all sidelines
+        goto_end(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // The Berlin sideline (3...Nf6) has a 🎓 button; click it.
+        assert!(
+            !app.sideline_quiz_roots.is_empty(),
+            "sideline roots offer the quiz button: {:?}",
+            app.sideline_sans
+        );
+        let btn = app.sideline_quiz_rects[0];
+        assert!(btn.is_positive(), "the 🎓 button has a rect");
+        click_at(&ctx, &mut app, btn.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // A session started on the VARIATION's line: the expected SANs are
+        // the variation's moves (Nf6 Ba4 Nd4), NOT the main line's.
+        let session = app.tutor.as_ref().expect("a session started");
+        assert_eq!(
+            session.expected_sans(),
+            vec!["Nf6".to_string(), "Ba4".to_string(), "Nd4".to_string()],
+            "the session quizzes the variation: {:?}",
+            session.expected_sans()
+        );
+        assert_eq!(session.total(), 3);
+        assert!(app.tutor_line.is_some(), "the line is schedulable");
+        assert!(app.status.contains("variation"), "status: {}", app.status);
+
+        // Complete it (reveals = misses): the VARIATION's line is scheduled
+        // under the game's id — distinct from any mainline line.
+        for _ in 0..session.total() {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(app.status.contains("Tutor complete"), "{}", app.status);
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.due_count().unwrap(), 1, "the variation is due");
+            let row = lib.due_lines(1).unwrap().remove(0);
+            assert_eq!(row.game_id, game_id);
+            assert_eq!(row.line_text, "Nf6 Ba4 Nd4", "the variation's line");
         }
         std::fs::remove_file(&lib_path).ok();
     }

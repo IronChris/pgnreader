@@ -60,6 +60,11 @@ pub struct TutorSession {
     /// Whether the current ply had a wrong attempt (drives the "retry"
     /// feedback; reset when the ply is settled or retreated past).
     wrong_attempted: bool,
+    /// The node indices the session's line runs through (root first). Set
+    /// by the App at session start (mainline chain, or root→branch prefix +
+    /// variation chain); empty when unset (the App then falls back to the
+    /// mainline chain — the pre-variation behavior).
+    line_nodes: Vec<usize>,
 }
 
 impl TutorSession {
@@ -72,6 +77,7 @@ impl TutorSession {
             misses: Vec::new(),
             cursor: 0,
             wrong_attempted: false,
+            line_nodes: Vec::new(),
         }
     }
 
@@ -91,6 +97,21 @@ impl TutorSession {
     /// cursor in sync: root = index 0).
     pub fn cursor_node(&self) -> usize {
         self.cursor
+    }
+
+    /// The node indices the session's line runs through (the App builds
+    /// them when the session starts: a MAIN-LINE session gets the mainline
+    /// chain, a VARIATION session the root→branch prefix + the variation's
+    /// chain). `tutor_sync_cursor` parks the board on `nodes[line[cursor]]`
+    /// — for a variation session the cursor must walk THAT line, not the
+    /// mainline (the two diverge after the branch point).
+    pub fn set_line_nodes(&mut self, nodes: Vec<usize>) {
+        self.line_nodes = nodes;
+    }
+
+    /// The session's line node indices (see [`Self::set_line_nodes`]).
+    pub fn line_nodes(&self) -> &[usize] {
+        &self.line_nodes
     }
 
     /// Judge a move against the expected SAN. Correct: the ply is settled
