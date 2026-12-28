@@ -638,6 +638,17 @@ pub struct App {
     /// The "Chess960 (random start)" checkbox state in the New-game dialog
     /// (off by default — a 960 game is the deliberate choice).
     play_dialog_960: bool,
+    /// The play-dialog clock choice: 0 = No clock (default), 1 = 5+0,
+    /// 2 = 10+0. Not persisted (a per-game choice, like `play_dialog_960`).
+    play_dialog_clock: u8,
+    /// The live game clock while a CLOCKED play game runs (`None` = no
+    /// clock — the status bar then shows no readout and the layout guards
+    /// are untouched). Ticked by wall-clock delta in `update_with` (the
+    /// `f5e78ea` lesson: frame-count time is untestable and wrong under
+    /// jank). Design record: handoff.md "PLAY-MODE CLOCK".
+    play_clock: Option<crate::clock::ClockState>,
+    /// The wall-clock instant of the last clock tick (the delta base).
+    play_clock_last: Option<std::time::Instant>,
     /// Headless-test metric: true while the engine is thinking about its
     /// play move (a play request is pending for the current FEN).
     pub play_thinking: bool,
@@ -775,6 +786,9 @@ impl App {
             play_dialog_open: false,
             play_dialog_side: Color::White,
             play_dialog_960: false,
+            play_dialog_clock: 0,
+            play_clock: None,
+            play_clock_last: None,
             play_thinking: false,
             pgn_text: String::new(),
             load_error: None,
@@ -851,9 +865,11 @@ impl App {
 
     /// Start a new game against the engine: a fresh board at the standard
     /// start position (or a RANDOM Chess960 start when `chess960`) with
-    /// synthetic tags, the human playing `human`. Requires the engine to be
-    /// running (the caller enables it first).
-    fn start_play_game(&mut self, human: Color, chess960: bool) {
+    /// synthetic tags, the human playing `human`. `clock` is the optional
+    /// (base seconds, increment) time control — `None` plays without a
+    /// clock. Requires the engine to be running (the caller enables it
+    /// first).
+    fn start_play_game(&mut self, human: Color, chess960: bool, clock: Option<(f64, f64)>) {
         // Dedicated play engine (user-requested): a SECOND Stockfish
         // process so the analysis engine keeps the eval bar live during
         // play. If it cannot start, play falls back to the shared engine
@@ -919,6 +935,15 @@ impl App {
             ),
             ("Result".to_string(), "*".to_string()),
         ];
+        // A clocked game records its time control in the synthetic tags
+        // (`[TimeControl "300+0"]` — Lichess's format), so a saved game
+        // carries it.
+        if let Some((base, inc)) = clock {
+            tags.push((
+                "TimeControl".to_string(),
+                format!("{}+{}", base as u64, inc as u64),
+            ));
+        }
         // A Chess960 game: generate a random 960 start position and tag it
         // the way Lichess tags 960 games ([Variant] + [FEN]) so the saved
         // game replays as 960 and the engine gets UCI_Chess960.
@@ -980,6 +1005,10 @@ impl App {
                 self.play_over = None;
                 self.play_save_offered = false;
                 self.play_request_fen = None;
+                // The clock (if any) starts NOW; the tick base is this
+                // instant (wall-clock deltas in `update_with`).
+                self.play_clock = clock.map(|(base, inc)| crate::clock::ClockState::new(base, inc));
+                self.play_clock_last = self.play_clock.as_ref().map(|_| std::time::Instant::now());
                 // With the DEDICATED play engine, the analysis engine
                 // keeps evaluating — do NOT wipe its snapshot (the start
                 // position is unchanged, so the eval is still valid).
@@ -1007,7 +1036,7 @@ impl App {
     }
 
     /// Leave play mode (the board keeps whatever position it holds). The
-    /// dedicated play engine is dropped with the game.
+    /// dedicated play engine and the clock are dropped with the game.
     fn stop_play_game(&mut self) {
         self.play_mode = None;
         self.play_base = None;
@@ -1016,7 +1045,66 @@ impl App {
         self.play_save_offered = false;
         self.play_engine = None;
         self.play_thinking = false;
+        self.play_clock = None;
+        self.play_clock_last = None;
         self.status = "Play mode ended.".to_string();
+    }
+
+    /// Tick the play clock by the WALL-CLOCK delta since the last tick
+    /// (side to move drains), check flag fall, and request a repaint while
+    /// a clock runs. Called every frame from `update_with` while a play
+    /// game is live.
+    fn poll_play_clock(&mut self, ctx: &egui::Context) {
+        let Some(clock) = self.play_clock.as_mut() else {
+            return;
+        };
+        if self.play_over.is_some() {
+            // The game is over — the clock stops with it.
+            self.play_clock_last = None;
+            return;
+        }
+        let now = std::time::Instant::now();
+        let dt = self
+            .play_clock_last
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
+        self.play_clock_last = Some(now);
+        if dt > 0.0 {
+            // Drain the side to move. (The engine's clock ticks too — a
+            // real game; at the skill-ramp budgets it can never flag.)
+            let turn = self.board.as_ref().map(|b| b.turn());
+            if let Some(turn) = turn {
+                clock.tick(turn, dt);
+            }
+        }
+        // Flag fall: the flagged side loses — UNLESS the opponent has
+        // insufficient mating material (standard rules: K vs K, K+B/N vs K
+        // is a draw; no winning by timeout with bare kings).
+        if let Some(flagged) = [Color::White, Color::Black]
+            .into_iter()
+            .find(|&side| clock.flagged(side))
+        {
+            let winner = flagged.other();
+            let (token, label) = match self.board.as_ref() {
+                Some(board) if insufficient_material(board.position()) => {
+                    ("1/2-1/2", "Draw — flag fall, insufficient material")
+                }
+                _ => (
+                    if winner == Color::White { "1-0" } else { "0-1" },
+                    if winner == Color::White {
+                        "White wins on time"
+                    } else {
+                        "Black wins on time"
+                    },
+                ),
+            };
+            self.play_over = Some((token.to_string(), label.to_string()));
+            self.status = format!("Game over: {} ({})", label, token);
+            self.play_clock = None;
+            self.play_clock_last = None;
+            return;
+        }
+        ctx.request_repaint();
     }
 
     /// Detect a finished play game and record the result once. Conditions:
@@ -1373,6 +1461,9 @@ impl App {
         // (incl. UCI_Chess960) are already applied for this frame.
         if self.play_mode.is_some() {
             self.poll_play_engine(ctx);
+            // The game clock (wall-clock tick + flag fall; a no-op when no
+            // clock is set).
+            self.poll_play_clock(ctx);
         }
 
         // Global keyboard shortcuts (only when no text input has focus).
@@ -1796,6 +1887,15 @@ impl App {
                     ui.checkbox(&mut self.play_dialog_960, "Chess960 (random start)")
                         .on_hover_text("Fischer Random Chess — a random 960 start position");
                     ui.add_space(6.0);
+                    // The clock choice (5+0 / 10+0; "+0" = no increment in
+                    // v1). Not persisted — a per-game choice.
+                    ui.label("Clock:");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.play_dialog_clock, 0, "No clock");
+                        ui.radio_value(&mut self.play_dialog_clock, 1, "5+0");
+                        ui.radio_value(&mut self.play_dialog_clock, 2, "10+0");
+                    });
+                    ui.add_space(6.0);
                     ui.label(format!(
                         "Engine strength: Skill Level {} (~{} ms/move) (Engine panel)",
                         self.engine_skill,
@@ -1849,7 +1949,12 @@ impl App {
                 // Always start: the dedicated play engine (or the shared
                 // fallback) is resolved inside `start_play_game`.
                 let chess960 = self.play_dialog_960;
-                self.start_play_game(side, chess960);
+                let clock = match self.play_dialog_clock {
+                    1 => Some((300.0, 0.0)), // 5+0
+                    2 => Some((600.0, 0.0)), // 10+0
+                    _ => None,
+                };
+                self.start_play_game(side, chess960, clock);
             }
         }
         // Game over.
@@ -1942,6 +2047,28 @@ impl App {
                         Color::Black => "Black",
                     };
                     ui.label(RichText::new(format!("{} to move{}", turn, outcome)).strong());
+                    // The play clock (when set): both sides as m:ss, the
+                    // side to move BOLD. Deliberately in the status bar,
+                    // not the side panel — the panel's cap/headroom guards
+                    // must not grow (handoff.md clock sketch).
+                    if let Some(clock) = self.play_clock.as_ref() {
+                        ui.separator();
+                        let turn_color = b.turn();
+                        for side in [Color::White, Color::Black] {
+                            let text = format!(
+                                "{} {}",
+                                if side == Color::White { "♔" } else { "♚" },
+                                clock.format(side)
+                            );
+                            let mut rt = RichText::new(text).monospace();
+                            if side == turn_color {
+                                rt = rt.strong();
+                            } else {
+                                rt = rt.weak();
+                            }
+                            ui.label(rt);
+                        }
+                    }
                     if self.play_thinking {
                         ui.separator();
                         ui.colored_label(Color32::GOLD, "engine thinking…");
@@ -6978,7 +7105,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_game_starts_fresh");
         app.load_text(OPERA);
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         assert_eq!(app.play_mode, Some(Color::White));
         assert!(app.play_over.is_none());
         let b = app.board.as_ref().unwrap();
@@ -6996,7 +7123,7 @@ mod tests {
         assert_eq!(base.tag("White"), Some("You"));
         assert_eq!(base.tag("Black"), Some("Engine"));
         // Playing as Black flips the board.
-        app.start_play_game(Color::Black, false);
+        app.start_play_game(Color::Black, false, None);
         assert!(
             app.board.as_ref().unwrap().flipped,
             "black view flips the board"
@@ -7024,7 +7151,7 @@ mod tests {
     fn play_game_chess960_starts_on_a_random_960_position() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_game_chess960");
-        app.start_play_game(Color::White, true);
+        app.start_play_game(Color::White, true, None);
         assert_eq!(app.play_mode, Some(Color::White));
         let b = app.board.as_ref().unwrap();
         assert_eq!(
@@ -7051,7 +7178,7 @@ mod tests {
         // 960 space is 960 wide, so two draws colliding is ~1/960).
         let first = b.fen();
         app.stop_play_game();
-        app.start_play_game(Color::White, true);
+        app.start_play_game(Color::White, true, None);
         let second = app.board.as_ref().unwrap().fen();
         assert_ne!(first, second, "two 960 starts should differ");
         // The save-to-library path keeps the game a 960 game: serialize
@@ -7072,12 +7199,127 @@ mod tests {
         let _ = std::fs::remove_file(&lib_path);
     }
 
+    /// A clocked play game: the clock starts at the base time, ticks by
+    /// WALL-CLOCK delta, and flag fall ends the game through the existing
+    /// `play_over` path (the timeout result; a draw when the winner has
+    /// insufficient mating material). The tick is driven by real elapsed
+    /// time (the `f5e78ea` lesson), not frame counts.
+    #[test]
+    fn play_clock_flags_at_zero() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_clock_flags_at_zero");
+        // A 0.2 s clock for White (the human does not move, so White's
+        // clock drains from the start).
+        app.start_play_game(Color::White, false, Some((0.2, 0.0)));
+        let clock = app.play_clock.as_ref().expect("the clock is set");
+        assert_eq!(clock.white, 0.2);
+        assert_eq!(
+            clock.format(Color::White),
+            "0:00",
+            "sub-second floors to 0:00"
+        );
+        // Drive wall-clock frames until the flag falls (bounded).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.play_over.is_none() && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+        }
+        let (token, label) = app
+            .play_over
+            .clone()
+            .expect("the clock flagged and ended the game");
+        // White flagged; Black (the engine) has full material → White
+        // loses on time.
+        assert_eq!(token, "0-1", "the flagged side loses: {label}");
+        assert!(label.contains("on time"), "label: {label}");
+        // The clock is dropped once the game is over.
+        assert!(app.play_clock.is_none(), "the clock stops with the game");
+    }
+
+    /// Flag fall with insufficient mating material for the winner is a
+    /// DRAW (standard rules): K vs K on the board, White flags → 1/2-1/2.
+    #[test]
+    fn play_clock_flag_with_insufficient_material_is_a_draw() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_clock_insufficient_draw");
+        // A bare-kings play game: load it as the play position by starting
+        // a normal game and swapping the board for a K vs K position via a
+        // [FEN] game (the same mechanism the 960 entry point uses).
+        let fen = "8/8/4k3/8/8/8/8/4K3 w - - 0 1";
+        let base = PgnGame {
+            tags: vec![
+                ("Event".to_string(), "Casual game vs engine".to_string()),
+                ("FEN".to_string(), fen.to_string()),
+            ],
+            movetext: Vec::new(),
+            root_variations: Vec::new(),
+            preamble: None,
+            result: None,
+        };
+        // Start a clocked game, then replace the board with the FEN one
+        // (the clock logic only reads the board's turn/material).
+        app.start_play_game(Color::White, false, Some((0.2, 0.0)));
+        app.board = Some(BoardState::from_game(&base).expect("K vs K board"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.play_over.is_none() && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+        }
+        let (token, label) = app
+            .play_over
+            .clone()
+            .expect("the clock flagged and ended the game");
+        assert_eq!(token, "1/2-1/2", "insufficient material → draw: {label}");
+        assert!(label.contains("insufficient material"), "label: {label}");
+    }
+
+    /// The dialog's clock choice maps to the game's clock: 5+0 → 300 s,
+    /// 10+0 → 600 s, No clock → none. The [TimeControl] tag records the
+    /// control in the synthetic PGN (so a saved game carries it).
+    #[test]
+    fn play_clock_dialog_choice_maps_to_the_game() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_clock_dialog_choice");
+        // No clock (the default).
+        app.play_dialog_clock = 0;
+        app.start_play_game(Color::White, false, None);
+        assert!(app.play_clock.is_none());
+        assert_eq!(
+            app.play_base.as_ref().unwrap().tag("TimeControl"),
+            None,
+            "no TimeControl tag without a clock"
+        );
+        // 5+0.
+        app.stop_play_game();
+        app.start_play_game(Color::White, false, Some((300.0, 0.0)));
+        let clock = app.play_clock.as_ref().expect("5+0 sets a clock");
+        assert_eq!(clock.format(Color::White), "5:00");
+        assert_eq!(clock.format(Color::Black), "5:00");
+        assert_eq!(
+            app.play_base.as_ref().unwrap().tag("TimeControl"),
+            Some("300+0")
+        );
+        // 10+0.
+        app.stop_play_game();
+        app.start_play_game(Color::White, false, Some((600.0, 0.0)));
+        assert_eq!(
+            app.play_clock.as_ref().unwrap().format(Color::White),
+            "10:00"
+        );
+        assert_eq!(
+            app.play_base.as_ref().unwrap().tag("TimeControl"),
+            Some("600+0")
+        );
+        // Stop play drops the clock.
+        app.stop_play_game();
+        assert!(app.play_clock.is_none());
+        assert!(app.play_clock_last.is_none());
+    }
+
     /// A standard play game stays standard (the 960 flag is opt-in).
     #[test]
     fn play_game_standard_stays_standard() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_game_standard_stays");
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         let b = app.board.as_ref().unwrap();
         assert_eq!(b.castling_mode, shakmaty::CastlingMode::Standard);
         let base = app.play_base.as_ref().unwrap();
@@ -7099,7 +7341,7 @@ mod tests {
         };
         // NOTE: no shared engine is set up — the DEDICATED play engine
         // (started inside start_play_game) serves the game on its own.
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         // Human plays 1.e4 by dragging.
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         let rect = app.board_rect.expect("board rect");
@@ -7150,7 +7392,7 @@ mod tests {
         };
         app.engine = Some(Engine::start(&binary).expect("engine starts"));
         app.engine_enabled = true;
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         // Human plays 1.e4 by dragging (full frames: poll_engine + analysis).
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         let rect = app.board_rect.expect("board rect");
@@ -7212,7 +7454,7 @@ mod tests {
         let (mut app, _cfg) = test_app(&ctx, "play_game_over_detection");
         // Fool's mate position: 1.f3 e5 2.g4 Qh4# — build it as a play game
         // by starting one and playing the moves via the board API.
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         app.check_play_over();
         assert!(app.play_over.is_none(), "fresh game is not over");
         let moves = ["f2f3", "e7e5", "g2g4", "d8h4"];
@@ -7288,7 +7530,7 @@ mod tests {
     fn play_apply_uci_move() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_apply_uci_move");
-        app.start_play_game(Color::White, false);
+        app.start_play_game(Color::White, false, None);
         let b = app.board.as_mut().unwrap();
         apply_uci_move(b, "e2e4").unwrap();
         assert_eq!(b.current().san.as_deref(), Some("e4"));

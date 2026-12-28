@@ -4,6 +4,7 @@
 
 mod app;
 mod board;
+mod clock;
 mod engine;
 mod library;
 mod pgn;
