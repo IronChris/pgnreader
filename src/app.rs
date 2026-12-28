@@ -660,6 +660,20 @@ pub struct App {
     /// Headless-test metric: true while the engine is thinking about its
     /// play move (a play request is pending for the current FEN).
     pub play_thinking: bool,
+    /// Wall-clock watchdog for a play request: when the engine is "thinking"
+    /// for the current FEN longer than `PLAY_STALL_TIMEOUT` WITHOUT a reply,
+    /// the request is re-sent once; a second consecutive stall ENDS the game
+    /// with an error instead of hanging on "engine thinking…" forever (the
+    /// user-reported "not responding after ~13 moves" class — whatever the
+    /// root cause, the app must never wedge silently). `None` = no request
+    /// pending (the watchdog is idle).
+    play_waiting_since: Option<std::time::Instant>,
+    /// Consecutive re-sends for the CURRENT position (reset on any reply or
+    /// a new position): 0 = first request, 1 = one re-send already made.
+    play_stall_retries: u32,
+    /// The stall-watchdog timeout. A const in production;
+    /// tests inject a short one so the regression test runs fast.
+    play_stall_timeout: std::time::Duration,
 
     pgn_text: String,
     load_error: Option<String>,
@@ -800,6 +814,9 @@ impl App {
             tutor: None,
             tutor_feedback: None,
             play_thinking: false,
+            play_waiting_since: None,
+            play_stall_retries: 0,
+            play_stall_timeout: PLAY_STALL_TIMEOUT,
             pgn_text: String::new(),
             load_error: None,
             status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
@@ -1055,6 +1072,8 @@ impl App {
         self.play_save_offered = false;
         self.play_engine = None;
         self.play_thinking = false;
+        self.play_waiting_since = None;
+        self.play_stall_retries = 0;
         self.play_clock = None;
         self.play_clock_last = None;
         self.status = "Play mode ended.".to_string();
@@ -1279,11 +1298,12 @@ impl App {
     /// frame while a play game is running and it is the ENGINE's turn.
     fn poll_play_engine(&mut self, ctx: &egui::Context) {
         // Prefer the DEDICATED play engine; fall back to the shared one
-        // (only when the dedicated engine could not start).
+        // (only when the dedicated engine could not start). `None` = NO
+        // engine at all: the request lifecycle below still runs (so the
+        // stall watchdog can fire — a game whose engine vanished must END,
+        // not hang), but no request can be sent or answered.
         let engine = self.play_engine.as_ref().or(self.engine.as_ref());
-        let (Some(human), Some(board), Some(engine)) =
-            (self.play_mode, self.board.as_ref(), engine)
-        else {
+        let (Some(human), Some(board)) = (self.play_mode, self.board.as_ref()) else {
             self.play_thinking = false;
             return;
         };
@@ -1297,7 +1317,10 @@ impl App {
             // Human's turn: make sure no stale play request is pending.
             self.play_request_fen = None;
             self.play_thinking = false;
-            let _ = engine.take_play_result();
+            self.play_waiting_since = None;
+            if let Some(engine) = engine {
+                let _ = engine.take_play_result();
+            }
             return;
         }
         // Engine's turn: request a search when the position changed. The
@@ -1305,22 +1328,33 @@ impl App {
         // almost instantly AND play sloppily; higher levels think longer AND
         // play more precisely — the level "feels" stronger as it rises).
         if self.play_request_fen.as_deref() != Some(fen.as_str()) {
-            engine.play(&fen, play_movetime_ms(self.engine_skill));
+            if let Some(engine) = engine {
+                engine.play(&fen, play_movetime_ms(self.engine_skill));
+            }
             self.play_request_fen = Some(fen);
             self.play_thinking = true;
+            // The watchdog starts with the request; a new position also
+            // resets the consecutive-retry counter (the stall budget is
+            // PER POSITION — one re-send per position, then give up).
+            self.play_waiting_since = Some(std::time::Instant::now());
+            self.play_stall_retries = 0;
             ctx.request_repaint();
             return;
         }
         // Waiting for the bestmove; apply it when it lands for THIS fen.
-        if let Some((got_fen, uci)) = engine.take_play_result() {
+        let landed = engine.and_then(|e| e.take_play_result());
+        if let Some((got_fen, uci)) = landed {
             if got_fen != fen {
                 // Stale result (position changed meanwhile) — re-request.
                 self.play_request_fen = None;
                 self.play_thinking = true;
+                self.play_waiting_since = Some(std::time::Instant::now());
                 return;
             }
             self.play_request_fen = None;
             self.play_thinking = false;
+            self.play_waiting_since = None;
+            self.play_stall_retries = 0;
             // Re-borrow the board mutably (the immutable borrow above ended
             // with `fen`).
             if let Some(board) = self.board.as_mut() {
@@ -1332,6 +1366,37 @@ impl App {
             }
             self.check_play_over();
             ctx.request_repaint();
+        } else if let Some(since) = self.play_waiting_since {
+            // STALL WATCHDOG: the engine owes a move for this position.
+            // A `go movetime` search answers in ~its budget; a reply that
+            // never lands means the engine died, the result was dropped,
+            // or the UCI state machine wedged — whatever the cause, the
+            // app must not hang on "engine thinking…" forever (the
+            // user-reported "not responding after ~13 moves" class).
+            // One re-send per position; a second stall ends the game with
+            // an error (the user can then Start a new game).
+            let elapsed = since.elapsed();
+            if elapsed > self.play_stall_timeout {
+                if self.play_stall_retries == 0 {
+                    // Re-send the request (the engine may have missed it).
+                    self.play_stall_retries = 1;
+                    self.play_waiting_since = Some(std::time::Instant::now());
+                    if let Some(engine) = engine {
+                        engine.play(&fen, play_movetime_ms(self.engine_skill));
+                    }
+                    ctx.request_repaint();
+                } else {
+                    self.play_over = Some((
+                        "*".to_string(),
+                        "Engine stopped responding — game abandoned".to_string(),
+                    ));
+                    self.status = "Engine stopped responding — the game was abandoned.".to_string();
+                    self.play_thinking = false;
+                    self.play_waiting_since = None;
+                    self.play_request_fen = None;
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -4079,6 +4144,11 @@ const PLAY_MOVETIME_MIN_MS: u64 = 100;
 /// ms), easing into the full-strength ceiling (level 20 = 800 ms).
 const PLAY_MOVETIME_MID_LEVEL: u32 = 8;
 const PLAY_MOVETIME_MID_MS: u64 = 500;
+/// How long a play request may go unanswered before the stall watchdog
+/// re-sends it (and, after one re-send, ends the game). A `go movetime`
+/// search answers in roughly its budget (<= 800 ms) plus process overhead;
+/// 8 s is ~10x the worst budget — a reply that late is not coming.
+const PLAY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// The play-mode time budget (ms) for a given Skill Level (0..=20):
 /// a quadratic Bézier from (0, [`PLAY_MOVETIME_MIN_MS`]) through the
@@ -8369,6 +8439,143 @@ mod tests {
             );
         }
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// REGRESSION (user-reported: "game going after 13 moves the computer
+    /// not responding"): a FULL play game against a live engine — the human
+    /// side plays quickly through the board API (castling-preferring, so
+    /// both castling modes get exercised) while the engine replies through
+    /// the real frame loop. Every engine reply must land within a generous
+    /// per-move bound; a stall FAILS the test (with the watchdog in place
+    /// the game would end with an error instead of hanging — either way the
+    /// test catches it).
+    #[test]
+    #[ignore = "requires a live engine; run with --ignored when Stockfish is present"]
+    fn play_full_game_live_never_stalls() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_full_game_live");
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish");
+            return;
+        };
+        // The user's setup: analysis running alongside the play game.
+        app.engine = Some(Engine::start(&binary).expect("shared engine"));
+        app.engine_enabled = true;
+        app.engine_depth = 14;
+        app.engine_multipv = 3;
+        app.start_play_game(Color::White, false, None);
+        assert!(app.play_engine.is_some(), "dedicated engine up");
+        let mut ply = 1;
+        let mut last_progress = std::time::Instant::now();
+        while app.play_over.is_none() && ply < 80 {
+            assert!(
+                app.play_mode.is_some(),
+                "play mode ended unexpectedly at ply {ply}"
+            );
+            if app.play_thinking || app.play_request_fen.is_some() {
+                // Waiting for the engine: a `go movetime` reply is due well
+                // within 8 s (the watchdog's own bound) — fail loudly.
+                assert!(
+                    last_progress.elapsed() < std::time::Duration::from_secs(12),
+                    "engine stalled at ply {ply}: {}",
+                    app.board.as_ref().unwrap().fen()
+                );
+            } else if app.board.as_ref().unwrap().turn() == app.play_mode.unwrap() {
+                // Human's turn: play a quick legal move (prefer castling,
+                // then captures — exercises the castle path in both modes).
+                let uci = {
+                    let b = app.board.as_ref().unwrap();
+                    let pos = b.position();
+                    let moves: Vec<shakmaty::Move> = pos.legal_moves().into_iter().collect();
+                    let m = moves
+                        .iter()
+                        .find(|m| m.is_castle())
+                        .or_else(|| {
+                            moves.iter().find(|m| {
+                                pos.board().piece_at(m.to()).is_some() || m.promotion().is_some()
+                            })
+                        })
+                        .or(moves.first())
+                        .expect("legal move");
+                    let mut s = String::new();
+                    shakmaty::uci::UciMove::from_move(*m, b.castling_mode).append_to_string(&mut s);
+                    s
+                };
+                apply_uci_move(app.board.as_mut().unwrap(), &uci).expect("human move");
+                ply += 1;
+                last_progress = std::time::Instant::now();
+                run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+                continue;
+            }
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+            if app.board.as_ref().unwrap().path.len() > ply {
+                ply = app.board.as_ref().unwrap().path.len();
+                last_progress = std::time::Instant::now();
+            }
+        }
+        assert!(
+            app.play_over.is_some(),
+            "the game reached a result (ply {ply})"
+        );
+        let (_, label) = app.play_over.clone().unwrap();
+        assert!(
+            !label.contains("stopped responding"),
+            "the game must not end on a stall: {label}"
+        );
+    }
+
+    /// REGRESSION (user-reported: "game going after 13 moves the computer
+    /// not responding"): a play request the engine NEVER answers must not
+    /// wedge the app on "engine thinking…" forever. The stall watchdog
+    /// re-sends the request once after [`PLAY_STALL_TIMEOUT`], and ends the
+    /// game with an error after a second consecutive stall. Driven WITHOUT
+    /// an engine: the play request is sent into the void (no `play_engine`,
+    /// no shared engine → `poll_play_engine` bails before replying), so the
+    /// watchdog is the only path forward. The timeout is shortened for the
+    /// test via the same constant the app uses — the test waits on WALL
+    /// CLOCK (the `f5e78ea` lesson).
+    #[test]
+    fn play_stall_watchdog_recovers_or_gives_up() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_stall_watchdog");
+        // No engine at all: the play request goes nowhere.
+        // Start a game but WITHOUT a dedicated engine (simulate the
+        // engine-died / result-dropped class): drop it right after start.
+        // The watchdog timeout is shortened so the test runs fast.
+        app.play_stall_timeout = std::time::Duration::from_millis(300);
+        app.start_play_game(Color::Black, false, None); // engine opens
+        app.play_engine = None;
+        app.engine = None; // no shared fallback either
+                           // The human is White; it's the ENGINE's turn (Black) — but with no
+                           // engine the request can never be answered. Wait for the request
+                           // to be sent (play_thinking latches on the engine's turn).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.play_request_fen.is_none() && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        }
+        assert!(
+            app.play_request_fen.is_some(),
+            "the play request was sent: {}",
+            app.status
+        );
+        // Now the watchdog must take over: within two timeouts + margin,
+        // the game must END (never hang).
+        let budget = app.play_stall_timeout * 2 + std::time::Duration::from_secs(4);
+        let deadline = std::time::Instant::now() + budget;
+        while app.play_over.is_none() && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        }
+        let (_, label) = app
+            .play_over
+            .clone()
+            .expect("the watchdog ended the stalled game (no hang)");
+        assert!(
+            label.contains("stopped responding"),
+            "the give-up label: {label}"
+        );
+        // The thinking indicator is off and the clock/tick state is clean.
+        assert!(!app.play_thinking);
+        assert!(app.play_waiting_since.is_none());
     }
 
     /// Stop play mid-game WITH a live clock: the clock is dropped with
