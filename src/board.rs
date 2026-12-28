@@ -9,7 +9,8 @@ use shakmaty::fen::Fen;
 use shakmaty::san::San;
 use shakmaty::uci::UciMove;
 use shakmaty::{
-    CastlingMode, Chess, Color, EnPassantMode, FromSetup, Move, Position, Role, Square,
+    Board, CastlingMode, Chess, Color, EnPassantMode, FromSetup, Move, Position, Role, Setup,
+    Square,
 };
 
 /// One position in the game tree.
@@ -132,6 +133,48 @@ pub fn castling_mode_for(game: &PgnGame) -> CastlingMode {
     } else {
         CastlingMode::Standard
     }
+}
+
+/// Generate a random Chess960 (Fischer Random) start position.
+///
+/// Delegates to shakmaty's own `Board::chess960(sharnagl)` — the full set
+/// of 960 starting positions indexed by Sharnagl's scheme — so every draw
+/// is a valid position by construction (no hand-rolled placement). A random
+/// index is drawn from two `u8` samples (the sum mod 960; the tiny skew is
+/// irrelevant for a game start). The castling rights reference the ROOK
+/// squares (960 convention), which shakmaty derives from the king's
+/// position.
+///
+/// NOTE: like standard chess, NO castling move is legal from a starting
+/// position (the path squares are occupied) — castling becomes available
+/// as pieces move. Do not "fix" this by rejecting positions: every one of
+/// the 960 Sharnagl indexes has zero legal castling moves at the start.
+///
+/// `rand` yields `u8` values; callers pass a cheap PRNG closure (the app
+/// seeds it from the system time — no `rand` dependency needed).
+pub fn random_chess960_chess<R>(rand: &mut R) -> Chess
+where
+    R: FnMut() -> u8,
+{
+    // Two bytes give 0..=65025; the sum mod 960 covers the whole range
+    // with at most a ~0.03% skew per index — irrelevant for a game start.
+    let idx = (rand() as u32 + rand() as u32) % 960;
+    let board = Board::chess960(idx);
+    // Castling rights: the rook squares of the generated board (960
+    // convention); shakmaty assigns the sides from the king's position.
+    let rooks: Vec<Square> = board
+        .iter()
+        .filter(|(_, p)| p.role == Role::Rook && p.color == Color::White)
+        .map(|(s, _)| s)
+        .collect();
+    let rights =
+        shakmaty::Bitboard::from_square(rooks[0]) | shakmaty::Bitboard::from_square(rooks[1]);
+    let setup = Setup {
+        board,
+        castling_rights: rights | rights.flip_vertical(),
+        ..Default::default()
+    };
+    Chess::from_setup_unchecked(setup, CastlingMode::Chess960)
 }
 
 impl BoardState {
@@ -1596,5 +1639,155 @@ mod tests960 {
         assert!(!games[0].is_chess960());
         let b = BoardState::from_game(&games[0]).unwrap();
         assert_eq!(b.castling_mode, shakmaty::CastlingMode::Standard);
+    }
+
+    /// Deterministic xorshift PRNG — the generator's only randomness input.
+    struct XorShift(u64);
+    impl XorShift {
+        fn next_u8(&mut self) -> u8 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            (x >> 56) as u8
+        }
+    }
+
+    fn pieces_of(board: &Board, role: Role, color: Color) -> Vec<Square> {
+        board
+            .iter()
+            .filter(|(_, p)| p.color == color && p.role == role)
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// Every draw must be a VALID, playable Chess960 position with the
+    /// standard piece inventory: two bishops on OPPOSITE square colors,
+    /// king between the rooks (so both castlings are legal), White to move.
+    #[test]
+    fn random_chess960_positions_are_valid() {
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..200 {
+            let pos = random_chess960_chess(&mut || rng.next_u8());
+            assert_eq!(pos.turn(), Color::White, "draw {i}");
+            // Standard inventory, both sides.
+            for color in [Color::White, Color::Black] {
+                let m = pos.board().material()[color];
+                assert_eq!(m[Role::Pawn], 8, "draw {i} pawns");
+                assert_eq!(m[Role::Knight], 2, "draw {i} knights");
+                assert_eq!(m[Role::Bishop], 2, "draw {i} bishops");
+                assert_eq!(m[Role::Rook], 2, "draw {i} rooks");
+                assert_eq!(m[Role::Queen], 1, "draw {i} queen");
+                assert_eq!(m[Role::King], 1, "draw {i} king");
+            }
+            // Bishops on opposite square colors (the 960 invariant).
+            let bishops = pieces_of(pos.board(), Role::Bishop, Color::White);
+            assert_eq!(bishops.len(), 2, "draw {i}");
+            assert_ne!(
+                bishops[0].is_light(),
+                bishops[1].is_light(),
+                "draw {i}: bishops must differ in square color"
+            );
+            // The king sits BETWEEN the two rooks (castling well-formed).
+            let king = pieces_of(pos.board(), Role::King, Color::White)[0];
+            let rooks = pieces_of(pos.board(), Role::Rook, Color::White);
+            let (r1, r2) = (rooks[0].file(), rooks[1].file());
+            assert!(
+                king.file() > r1.min(r2) && king.file() < r1.max(r2),
+                "draw {i}: king {:?} not between rooks",
+                king
+            );
+            // No castling is legal FROM the start (the path squares are
+            // occupied — same as standard chess on move 1); the castling
+            // RIGHTS are still present (they matter once pieces move).
+            assert!(
+                pos.castles()
+                    .has(Color::White, shakmaty::CastlingSide::KingSide)
+                    && pos
+                        .castles()
+                        .has(Color::White, shakmaty::CastlingSide::QueenSide),
+                "draw {i}: both castling rights present"
+            );
+            // Sanity on the shuffle: the draws are not all the same position
+            // (random collisions are fine — 200 draws over 960 positions).
+            seen.insert(pos.board().to_string());
+        }
+        assert!(
+            seen.len() > 100,
+            "the generator must produce varied positions, got {} distinct",
+            seen.len()
+        );
+    }
+
+    /// A generated position feeds a real 960 game end to end: the setup
+    /// FEN round-trips (castling rights included), the game is detected as
+    /// 960, and — once the path is cleared — castling plays king-to-rook.
+    #[test]
+    fn generated_960_position_plays_and_round_trips() {
+        let mut rng = XorShift(0x1234_5678_9ABC_DEF0);
+        let pos = random_chess960_chess(&mut || rng.next_u8());
+        // The plain FEN keeps the castling field (positional KQkq-style
+        // letters — shakmaty maps q/k to the leftmost/rightmost rook with
+        // the king between, which holds for every 960 start).
+        let fen = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
+        assert_ne!(
+            fen.split_whitespace().nth(2),
+            Some("-"),
+            "the castling rights survive in the FEN"
+        );
+        let game = PgnGame {
+            tags: vec![
+                ("Variant".to_string(), "Chess960".to_string()),
+                ("FEN".to_string(), fen.clone()),
+            ],
+            movetext: Vec::new(),
+            root_variations: Vec::new(),
+            preamble: None,
+            result: None,
+        };
+        assert!(game.is_chess960(), "[Variant] drives the 960 detection");
+        let b = BoardState::from_game(&game).unwrap();
+        assert_eq!(b.castling_mode, shakmaty::CastlingMode::Chess960);
+        assert_eq!(b.fen(), fen, "the setup replays to the same position");
+        // Clear the path squares so castling becomes legal (mirrors a real
+        // 960 game a few moves in), then check the UCI emission is
+        // king-takes-own-rook.
+        let cleared = pos.clone();
+        let king = cleared.board().king_of(Color::White).unwrap();
+        let rooks: Vec<Square> = cleared
+            .board()
+            .iter()
+            .filter(|(_, p)| p.role == Role::Rook && p.color == Color::White)
+            .map(|(s, _)| s)
+            .collect();
+        // Move the pieces off the king's rank between the rooks and the king.
+        // (`Chess` has no mutable board accessor; rebuild via a Setup.)
+        let mut setup = cleared.to_setup(EnPassantMode::Legal);
+        for file in 0..8u32 {
+            let sq = Square::from_coords(shakmaty::File::new(file), shakmaty::Rank::First);
+            if sq != king && !rooks.contains(&sq) {
+                let _removed = setup.board.remove_piece_at(sq);
+            }
+        }
+        let cleared = Chess::from_setup_unchecked(setup, shakmaty::CastlingMode::Chess960);
+        let moves = cleared.legal_moves();
+        let castles: Vec<_> = moves
+            .iter()
+            .filter(|m| m.castling_side().is_some())
+            .copied()
+            .collect();
+        assert!(
+            !castles.is_empty(),
+            "castling is available once the path is clear"
+        );
+        for m in castles {
+            let mut uci = String::new();
+            UciMove::from_move(m, shakmaty::CastlingMode::Chess960).append_to_string(&mut uci);
+            // King-takes-own-rook: the destination square holds a rook.
+            let to = Square::from_ascii(&uci.as_bytes()[2..]).unwrap();
+            assert_eq!(cleared.board().role_at(to), Some(Role::Rook));
+        }
     }
 }

@@ -635,6 +635,9 @@ pub struct App {
     play_dialog_open: bool,
     /// The side chosen in the dialog before pressing Start (White default).
     play_dialog_side: Color,
+    /// The "Chess960 (random start)" checkbox state in the New-game dialog
+    /// (off by default — a 960 game is the deliberate choice).
+    play_dialog_960: bool,
     /// Headless-test metric: true while the engine is thinking about its
     /// play move (a play request is pending for the current FEN).
     pub play_thinking: bool,
@@ -771,6 +774,7 @@ impl App {
             play_save_offered: false,
             play_dialog_open: false,
             play_dialog_side: Color::White,
+            play_dialog_960: false,
             play_thinking: false,
             pgn_text: String::new(),
             load_error: None,
@@ -846,9 +850,10 @@ impl App {
     // -- engine-play mode (phase 4 full) -------------------------------------
 
     /// Start a new game against the engine: a fresh board at the standard
-    /// start position with synthetic tags, the human playing `human`.
-    /// Requires the engine to be running (the caller enables it first).
-    fn start_play_game(&mut self, human: Color) {
+    /// start position (or a RANDOM Chess960 start when `chess960`) with
+    /// synthetic tags, the human playing `human`. Requires the engine to be
+    /// running (the caller enables it first).
+    fn start_play_game(&mut self, human: Color, chess960: bool) {
         // Dedicated play engine (user-requested): a SECOND Stockfish
         // process so the analysis engine keeps the eval bar live during
         // play. If it cannot start, play falls back to the shared engine
@@ -859,10 +864,13 @@ impl App {
             match Engine::find_binary() {
                 Some(binary) => match Engine::start(&binary) {
                     Ok(e) => {
-                        let chess960 = self
-                            .board
-                            .as_ref()
-                            .is_some_and(|b| b.castling_mode == shakmaty::CastlingMode::Chess960);
+                        // The 960 flag follows THIS game: a generated 960
+                        // game plays in Chess960 mode, everything else in
+                        // the standard mode.
+                        let chess960 = chess960
+                            || self.board.as_ref().is_some_and(|b| {
+                                b.castling_mode == shakmaty::CastlingMode::Chess960
+                            });
                         e.set_option("Skill Level", &self.engine_skill.to_string());
                         e.set_option("UCI_Chess960", if chess960 { "true" } else { "false" });
                         // Small table by default (see DEFAULT_PLAY_HASH_MB);
@@ -888,7 +896,7 @@ impl App {
                 }
             }
         }
-        let tags = vec![
+        let mut tags = vec![
             ("Event".to_string(), "Casual game vs engine".to_string()),
             ("Site".to_string(), "-".to_string()),
             ("Date".to_string(), today_date()),
@@ -911,6 +919,40 @@ impl App {
             ),
             ("Result".to_string(), "*".to_string()),
         ];
+        // A Chess960 game: generate a random 960 start position and tag it
+        // the way Lichess tags 960 games ([Variant] + [FEN]) so the saved
+        // game replays as 960 and the engine gets UCI_Chess960.
+        let mut board_override: Option<Result<BoardState, String>> = None;
+        if chess960 {
+            // Seed the PRNG from the system time (nanoseconds) — the app has
+            // no `rand` dependency and this only needs variety between games.
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(42);
+            let mut rng: u32 = if seed == 0 { 1 } else { seed };
+            let start = crate::board::random_chess960_chess(&mut || {
+                // A cheap xorshift32 step so consecutive draws differ.
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                (rng >> 24) as u8
+            });
+            let fen = shakmaty::fen::Fen::from_position(&start, shakmaty::EnPassantMode::Legal)
+                .to_string();
+            tags.push(("Variant".to_string(), "Chess960".to_string()));
+            tags.push(("FEN".to_string(), fen));
+            // Build the board from the tagged game so the castling mode,
+            // tags and start position all come from ONE source of truth.
+            let base = PgnGame {
+                tags: tags.clone(),
+                movetext: Vec::new(),
+                root_variations: Vec::new(),
+                preamble: None,
+                result: None,
+            };
+            board_override = Some(BoardState::from_game(&base));
+        }
         let base = PgnGame {
             tags,
             movetext: Vec::new(),
@@ -918,7 +960,11 @@ impl App {
             preamble: None,
             result: None,
         };
-        match BoardState::from_game(&base) {
+        let built = match board_override {
+            Some(r) => r,
+            None => BoardState::from_game(&base),
+        };
+        match built {
             Ok(board) => {
                 // The human plays their side; flip the board to match.
                 let mut board = board;
@@ -1747,6 +1793,8 @@ impl App {
                         ui.radio_value(&mut self.play_dialog_side, Color::White, "White");
                         ui.radio_value(&mut self.play_dialog_side, Color::Black, "Black");
                     });
+                    ui.checkbox(&mut self.play_dialog_960, "Chess960 (random start)")
+                        .on_hover_text("Fischer Random Chess — a random 960 start position");
                     ui.add_space(6.0);
                     ui.label(format!(
                         "Engine strength: Skill Level {} (~{} ms/move) (Engine panel)",
@@ -1800,7 +1848,8 @@ impl App {
                 }
                 // Always start: the dedicated play engine (or the shared
                 // fallback) is resolved inside `start_play_game`.
-                self.start_play_game(side);
+                let chess960 = self.play_dialog_960;
+                self.start_play_game(side, chess960);
             }
         }
         // Game over.
@@ -6929,7 +6978,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_game_starts_fresh");
         app.load_text(OPERA);
-        app.start_play_game(Color::White);
+        app.start_play_game(Color::White, false);
         assert_eq!(app.play_mode, Some(Color::White));
         assert!(app.play_over.is_none());
         let b = app.board.as_ref().unwrap();
@@ -6947,7 +6996,7 @@ mod tests {
         assert_eq!(base.tag("White"), Some("You"));
         assert_eq!(base.tag("Black"), Some("Engine"));
         // Playing as Black flips the board.
-        app.start_play_game(Color::Black);
+        app.start_play_game(Color::Black, false);
         assert!(
             app.board.as_ref().unwrap().flipped,
             "black view flips the board"
@@ -6967,6 +7016,75 @@ mod tests {
         );
     }
 
+    /// The New-game dialog's Chess960 option starts a game on a RANDOM 960
+    /// start position: the board plays in Chess960 mode, the base game is
+    /// tagged `[Variant]` + `[FEN]` (so a saved game replays as 960), and
+    /// two starts differ (the draw is random).
+    #[test]
+    fn play_game_chess960_starts_on_a_random_960_position() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_game_chess960");
+        app.start_play_game(Color::White, true);
+        assert_eq!(app.play_mode, Some(Color::White));
+        let b = app.board.as_ref().unwrap();
+        assert_eq!(
+            b.castling_mode,
+            shakmaty::CastlingMode::Chess960,
+            "the board plays in 960 mode"
+        );
+        // The base game carries the 960 tags.
+        let base = app.play_base.as_ref().unwrap();
+        assert_eq!(base.tag("Variant"), Some("Chess960"));
+        assert!(base.start_fen().is_some(), "a [FEN] start position");
+        assert!(
+            base.is_chess960(),
+            "the tagged game is detected as 960 (saves/replays as 960)"
+        );
+        // The start position is NOT the standard one (a random 960 draw).
+        assert!(
+            !b.fen()
+                .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"),
+            "the 960 start differs from the standard start: {}",
+            b.fen()
+        );
+        // A second start differs from the first (randomness sanity — the
+        // 960 space is 960 wide, so two draws colliding is ~1/960).
+        let first = b.fen();
+        app.stop_play_game();
+        app.start_play_game(Color::White, true);
+        let second = app.board.as_ref().unwrap().fen();
+        assert_ne!(first, second, "two 960 starts should differ");
+        // The save-to-library path keeps the game a 960 game: serialize
+        // via to_pgn_game + game_to_pgn, store, and the stored row is
+        // detectably 960 on reload.
+        let lib_path = _cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        let board = app.board.as_ref().unwrap();
+        let base = app.play_base.as_ref().unwrap();
+        let rebuilt = board.to_pgn_game(base);
+        let text = crate::serializer::game_to_pgn(&rebuilt);
+        let mut lib = crate::library::Library::open_at(&lib_path).expect("library opens");
+        let id = lib.store_game(&text, "branch").expect("stores");
+        let stored = lib.load_game(id).expect("loads");
+        assert_eq!(stored.tag("Variant"), Some("Chess960"), "960 tag survives");
+        assert!(stored.is_chess960(), "the stored game is detected as 960");
+        let _ = std::fs::remove_file(&lib_path);
+    }
+
+    /// A standard play game stays standard (the 960 flag is opt-in).
+    #[test]
+    fn play_game_standard_stays_standard() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_game_standard_stays");
+        app.start_play_game(Color::White, false);
+        let b = app.board.as_ref().unwrap();
+        assert_eq!(b.castling_mode, shakmaty::CastlingMode::Standard);
+        let base = app.play_base.as_ref().unwrap();
+        assert_eq!(base.tag("Variant"), None, "no Variant tag");
+        assert!(base.start_fen().is_none(), "no FEN tag");
+    }
+
     /// The engine's reply is applied when its bestmove lands, and the game
     /// advances. Uses a REAL Stockfish when available (skip otherwise) —
     /// the play channel is exercised end to end.
@@ -6981,7 +7099,7 @@ mod tests {
         };
         // NOTE: no shared engine is set up — the DEDICATED play engine
         // (started inside start_play_game) serves the game on its own.
-        app.start_play_game(Color::White);
+        app.start_play_game(Color::White, false);
         // Human plays 1.e4 by dragging.
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         let rect = app.board_rect.expect("board rect");
@@ -7028,7 +7146,7 @@ mod tests {
         };
         app.engine = Some(Engine::start(&binary).expect("engine starts"));
         app.engine_enabled = true;
-        app.start_play_game(Color::White);
+        app.start_play_game(Color::White, false);
         // Human plays 1.e4 by dragging (full frames: poll_engine + analysis).
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         let rect = app.board_rect.expect("board rect");
@@ -7081,7 +7199,7 @@ mod tests {
         let (mut app, _cfg) = test_app(&ctx, "play_game_over_detection");
         // Fool's mate position: 1.f3 e5 2.g4 Qh4# — build it as a play game
         // by starting one and playing the moves via the board API.
-        app.start_play_game(Color::White);
+        app.start_play_game(Color::White, false);
         app.check_play_over();
         assert!(app.play_over.is_none(), "fresh game is not over");
         let moves = ["f2f3", "e7e5", "g2g4", "d8h4"];
@@ -7157,7 +7275,7 @@ mod tests {
     fn play_apply_uci_move() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_apply_uci_move");
-        app.start_play_game(Color::White);
+        app.start_play_game(Color::White, false);
         let b = app.board.as_mut().unwrap();
         apply_uci_move(b, "e2e4").unwrap();
         assert_eq!(b.current().san.as_deref(), Some("e4"));
