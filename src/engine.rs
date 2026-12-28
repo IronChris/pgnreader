@@ -96,6 +96,11 @@ impl EngineInfo {
 
 enum Msg {
     Analyze(String, u32, u32),
+    /// Play-mode request: search `fen` at `depth` for a MOVE to play (not an
+    /// analysis). Delivered through the same state machine as `Analyze`, but
+    /// the resulting bestmove is reported via `take_play_result` instead of
+    /// the analysis snapshot, so the analysis loop never consumes it.
+    Play(String, u32),
     Stop,
     Quit,
     SetOption(String, String),
@@ -110,6 +115,9 @@ enum FromEngine {
 pub struct Engine {
     tx: Option<mpsc::Sender<Msg>>,
     info: Arc<Mutex<EngineInfo>>,
+    /// Latest play-mode bestmove: (fen, uci move). `None` until a `Play`
+    /// request completes; consumed (taken) by the app.
+    play: Arc<Mutex<Option<(String, String)>>>,
     pub binary: String,
 }
 
@@ -158,6 +166,10 @@ impl Engine {
             .ok_or_else(|| std::io::Error::other("engine: no stdout"))?;
 
         let info = Arc::new(Mutex::new(EngineInfo::default()));
+        // Play-mode results: the latest bestmove for a `Msg::Play` request,
+        // tagged with the FEN it was computed for (the app matches it against
+        // the board's current FEN before playing).
+        let play: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Msg>();
         let (line_tx, line_rx) = mpsc::channel::<FromEngine>();
 
@@ -178,11 +190,16 @@ impl Engine {
 
         // Worker thread: owns the UCI state machine.
         let info_w = Arc::clone(&info);
+        let play_w = Arc::clone(&play);
         std::thread::spawn(move || {
             let _ = writeln!(stdin, "uci");
             let mut stdin = stdin;
             let mut ready = false;
             let mut pending: Option<(String, u32, u32)> = None;
+            // True when `pending` is a PLAY request (bestmove goes to the
+            // play channel) rather than an analysis (bestmove mirrors into
+            // the snapshot).
+            let mut pending_is_play = false;
             // setoption requests received before the engine is ready are
             // queued and flushed at readyok (before any pending search).
             let mut pending_opts: Vec<(String, String)> = Vec::new();
@@ -234,8 +251,15 @@ impl Engine {
                                     .filter(|m| *m != "(none)" && *m != "none")
                                     .map(String::from);
                                 if let Some(bm) = bm {
-                                    info_w.lock().unwrap().bestmove = Some(bm);
+                                    if pending_is_play {
+                                        if let Some((fen, _, _)) = pending.as_ref() {
+                                            *play_w.lock().unwrap() = Some((fen.clone(), bm));
+                                        }
+                                    } else {
+                                        info_w.lock().unwrap().bestmove = Some(bm);
+                                    }
                                 }
+                                pending_is_play = false;
                                 searching = false;
                             }
                         }
@@ -253,6 +277,15 @@ impl Engine {
                         let _ = writeln!(stdin, "stop");
                         let _ = writeln!(stdin, "isready");
                         pending = Some((fen, depth, multipv));
+                        pending_is_play = false;
+                    }
+                    Ok(Msg::Play(fen, depth)) => {
+                        // Same flush-and-queue path as an analysis, but the
+                        // bestmove lands in the play channel (see above).
+                        let _ = writeln!(stdin, "stop");
+                        let _ = writeln!(stdin, "isready");
+                        pending = Some((fen, depth, 1));
+                        pending_is_play = true;
                     }
                     Ok(Msg::Stop) => {
                         let _ = writeln!(stdin, "stop");
@@ -282,6 +315,7 @@ impl Engine {
         Ok(Engine {
             tx: Some(cmd_tx),
             info,
+            play,
             binary: binary.to_string(),
         })
     }
@@ -292,6 +326,22 @@ impl Engine {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Analyze(fen.to_string(), depth, multipv.max(1)));
         }
+    }
+
+    /// Ask the engine to PLAY: search `fen` at `depth` and report the
+    /// bestmove through [`Engine::take_play_result`] (not the analysis
+    /// snapshot). Used by engine-play mode so a play search never disturbs
+    /// the analysis view.
+    pub fn play(&self, fen: &str, depth: u32) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Play(fen.to_string(), depth.max(1)));
+        }
+    }
+
+    /// Take the latest play-mode result: `Some((fen, uci_move))` once the
+    /// search completed, `None` otherwise (including after a take).
+    pub fn take_play_result(&self) -> Option<(String, String)> {
+        self.play.lock().unwrap().take()
     }
 
     /// Stop the current search.

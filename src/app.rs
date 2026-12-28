@@ -601,6 +601,33 @@ pub struct App {
     engine_info: EngineInfo,
     engine_status: String,
 
+    /// Engine-play mode (phase 4 full): the human plays against the engine
+    /// on a fresh board. `None` = normal read/analyze mode. `Some(side)` =
+    /// the side the HUMAN plays; the engine answers with the other side.
+    play_mode: Option<Color>,
+    /// The synthetic PGN of the current play game (tags only until moves are
+    /// played; the movetext lives on the board). Kept so the game can be
+    /// saved to the library and serialized like any other game.
+    play_base: Option<PgnGame>,
+    /// The FEN a play request was sent for; while it differs from the board's
+    /// FEN the engine is "thinking" (headless-test metric: `play_thinking`).
+    play_request_fen: Option<String>,
+    /// Game-over state of the play game: the result token + a human label,
+    /// set once when the position ends (mate / stalemate / insufficient
+    /// material / 50-move / threefold). `None` while the game is on.
+    play_over: Option<(String, String)>,
+    /// Whether the game-over dialog's "Save to library" was clicked (the
+    /// dialog offers it once; the click is consumed by the frame loop).
+    play_save_offered: bool,
+    /// The "New game vs engine" side-choice dialog is open (headless-test
+    /// metric: `play_dialog_open`).
+    play_dialog_open: bool,
+    /// The side chosen in the dialog before pressing Start (White default).
+    play_dialog_side: Color,
+    /// Headless-test metric: true while the engine is thinking about its
+    /// play move (a play request is pending for the current FEN).
+    pub play_thinking: bool,
+
     pgn_text: String,
     load_error: Option<String>,
     status: String,
@@ -724,6 +751,14 @@ impl App {
             engine_opts_applied: None,
             engine_info: EngineInfo::default(),
             engine_status: "engine off".to_string(),
+            play_mode: None,
+            play_base: None,
+            play_request_fen: None,
+            play_over: None,
+            play_save_offered: false,
+            play_dialog_open: false,
+            play_dialog_side: Color::White,
+            play_thinking: false,
             pgn_text: String::new(),
             load_error: None,
             status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
@@ -792,6 +827,180 @@ impl App {
             None => {
                 self.load_error = Some("cannot resolve the library path".to_string());
             }
+        }
+    }
+
+    // -- engine-play mode (phase 4 full) -------------------------------------
+
+    /// Start a new game against the engine: a fresh board at the standard
+    /// start position with synthetic tags, the human playing `human`.
+    /// Requires the engine to be running (the caller enables it first).
+    fn start_play_game(&mut self, human: Color) {
+        let tags = vec![
+            ("Event".to_string(), "Casual game vs engine".to_string()),
+            ("Site".to_string(), "-".to_string()),
+            ("Date".to_string(), today_date()),
+            ("Round".to_string(), "-".to_string()),
+            (
+                "White".to_string(),
+                if human == Color::White {
+                    "You".to_string()
+                } else {
+                    "Engine".to_string()
+                },
+            ),
+            (
+                "Black".to_string(),
+                if human == Color::Black {
+                    "You".to_string()
+                } else {
+                    "Engine".to_string()
+                },
+            ),
+            ("Result".to_string(), "*".to_string()),
+        ];
+        let base = PgnGame {
+            tags,
+            movetext: Vec::new(),
+            root_variations: Vec::new(),
+            preamble: None,
+            result: None,
+        };
+        match BoardState::from_game(&base) {
+            Ok(board) => {
+                // The human plays their side; flip the board to match.
+                let mut board = board;
+                if human == Color::Black {
+                    board.flip();
+                }
+                self.games = vec![base.clone()];
+                self.game_index = 0;
+                self.games_source = GamesSource::File;
+                self.board = Some(board);
+                self.play_base = Some(base);
+                self.play_mode = Some(human);
+                self.play_over = None;
+                self.play_save_offered = false;
+                self.play_request_fen = None;
+                self.engine_info = EngineInfo::default();
+                self.last_moves_current = None;
+                self.expanded_sidelines.clear();
+                self.status = format!(
+                    "Playing against the engine — you are {}.",
+                    if human == Color::White {
+                        "White"
+                    } else {
+                        "Black"
+                    }
+                );
+                self.load_error = None;
+            }
+            Err(e) => {
+                self.load_error = Some(format!("Could not start the play game: {}", e));
+            }
+        }
+    }
+
+    /// Leave play mode (the board keeps whatever position it holds).
+    fn stop_play_game(&mut self) {
+        self.play_mode = None;
+        self.play_base = None;
+        self.play_over = None;
+        self.play_request_fen = None;
+        self.play_save_offered = false;
+        self.status = "Play mode ended.".to_string();
+    }
+
+    /// Detect a finished play game and record the result once. Conditions:
+    /// checkmate (the side to move is mated), stalemate, insufficient
+    /// material (K vs K, K+B/N vs K), the 50-move rule and threefold
+    /// repetition (both derivable from the board's node path).
+    fn check_play_over(&mut self) {
+        if self.play_over.is_some() {
+            return;
+        }
+        let Some(board) = self.board.as_ref() else {
+            return;
+        };
+        let pos = board.position();
+        let turn = pos.turn();
+        let result: Option<(&str, &str)> = if pos.is_checkmate() {
+            Some((
+                if turn == Color::White { "0-1" } else { "1-0" },
+                if turn == Color::White {
+                    "Black wins by checkmate"
+                } else {
+                    "White wins by checkmate"
+                },
+            ))
+        } else if pos.is_stalemate() {
+            Some(("1/2-1/2", "Draw by stalemate"))
+        } else if insufficient_material(pos) {
+            Some(("1/2-1/2", "Draw — insufficient material"))
+        } else if pos.halfmoves() >= 100 {
+            Some(("1/2-1/2", "Draw — 50-move rule"))
+        } else if is_threefold_repetition(board) {
+            Some(("1/2-1/2", "Draw — threefold repetition"))
+        } else {
+            None
+        };
+        if let Some((token, label)) = result {
+            self.play_over = Some((token.to_string(), label.to_string()));
+            self.status = format!("Game over: {} ({})", label, token);
+        }
+    }
+
+    /// Poll the engine for a pending play move and apply it. Called every
+    /// frame while a play game is running and it is the ENGINE's turn.
+    fn poll_play_engine(&mut self, ctx: &egui::Context) {
+        let (Some(human), Some(board), Some(engine)) =
+            (self.play_mode, self.board.as_ref(), self.engine.as_ref())
+        else {
+            self.play_thinking = false;
+            return;
+        };
+        if self.play_over.is_some() {
+            self.play_thinking = false;
+            return;
+        }
+        let fen = board.fen();
+        let engine_turn = board.turn() != human;
+        if !engine_turn {
+            // Human's turn: make sure no stale play request is pending.
+            self.play_request_fen = None;
+            self.play_thinking = false;
+            let _ = engine.take_play_result();
+            return;
+        }
+        // Engine's turn: request a search when the position changed.
+        if self.play_request_fen.as_deref() != Some(fen.as_str()) {
+            engine.play(&fen, PLAY_DEPTH);
+            self.play_request_fen = Some(fen);
+            self.play_thinking = true;
+            ctx.request_repaint();
+            return;
+        }
+        // Waiting for the bestmove; apply it when it lands for THIS fen.
+        if let Some((got_fen, uci)) = engine.take_play_result() {
+            if got_fen != fen {
+                // Stale result (position changed meanwhile) — re-request.
+                self.play_request_fen = None;
+                self.play_thinking = true;
+                return;
+            }
+            self.play_request_fen = None;
+            self.play_thinking = false;
+            // Re-borrow the board mutably (the immutable borrow above ended
+            // with `fen`).
+            if let Some(board) = self.board.as_mut() {
+                if let Err(e) = apply_uci_move(board, &uci) {
+                    self.load_error = Some(format!("Engine move failed: {}", e));
+                    self.stop_play_game();
+                    return;
+                }
+            }
+            self.check_play_over();
+            ctx.request_repaint();
         }
     }
 
@@ -1028,6 +1237,12 @@ impl App {
     /// drive it with a bare `egui::Context`.
     pub fn update_with(&mut self, ctx: &egui::Context) {
         self.poll_engine(ctx);
+        // Engine-play mode: apply the engine's reply when it lands, and
+        // watch for a finished game. Runs after poll_engine so the options
+        // (incl. UCI_Chess960) are already applied for this frame.
+        if self.play_mode.is_some() {
+            self.poll_play_engine(ctx);
+        }
 
         // Global keyboard shortcuts (only when no text input has focus).
         let mut want_open = false;
@@ -1189,6 +1404,8 @@ impl App {
             self.tree_hover = None;
         }
         self.central(ctx);
+        // Play-mode dialogs (side choice + game over) float above everything.
+        self.play_dialogs(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -1239,12 +1456,37 @@ impl App {
                         self.import_to_library(&path.to_string_lossy());
                     }
                 }
+                // Engine-play mode (phase 4 full): start a game against the
+                // engine, or leave the current one.
+                if self.play_mode.is_some() {
+                    if ui
+                        .button("⏹ Stop play")
+                        .on_hover_text("Leave the game against the engine")
+                        .clicked()
+                    {
+                        self.stop_play_game();
+                    }
+                } else if ui
+                    .button("🤖 New game vs engine")
+                    .on_hover_text("Play against Stockfish (uses the Skill Level setting)")
+                    .clicked()
+                {
+                    self.play_dialog_open = true;
+                }
 
                 ui.separator();
 
                 // navigation buttons: build the (maybe disabled) button once,
                 // then act on its response.
+                //
+                // Engine-play mode: navigation is frozen to the live position
+                // (the game is linear; stepping through history mid-game would
+                // desync the engine's view), and Undo/Redo are disabled —
+                // an undo while the engine thinks would cancel its search and
+                // desync the game (scope decision: no undo in play mode v1).
+                let playing = self.play_mode.is_some();
                 let (can_start, can_back, can_fwd, can_undo, can_redo) = match self.board.as_ref() {
+                    Some(_) if playing => (false, false, false, false, false),
                     Some(b) => (
                         !b.at_start(),
                         !b.at_start(),
@@ -1402,6 +1644,144 @@ impl App {
         });
     }
 
+    /// Play-mode dialogs: the side-choice window (opened by the toolbar
+    /// button) and the game-over window (result + save-to-library offer).
+    /// Both are centered `egui::Window`s; Escape closes the side-choice one.
+    fn play_dialogs(&mut self, ctx: &egui::Context) {
+        // Side choice.
+        if self.play_dialog_open && self.play_mode.is_none() {
+            let mut start = false;
+            let mut cancel = false;
+            egui::Window::new("New game vs engine")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Play as:");
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.play_dialog_side, Color::White, "White");
+                        ui.radio_value(&mut self.play_dialog_side, Color::Black, "Black");
+                    });
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "Engine strength: Skill Level {} (Engine panel)",
+                        self.engine_skill
+                    ));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Start").clicked() {
+                            start = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if cancel {
+                self.play_dialog_open = false;
+            }
+            if start {
+                self.play_dialog_open = false;
+                let side = self.play_dialog_side;
+                // The engine must be running to play; enable it if needed.
+                if self.engine.is_none() {
+                    match Engine::find_binary() {
+                        Some(binary) => match Engine::start(&binary) {
+                            Ok(e) => {
+                                self.engine = Some(e);
+                                self.engine_enabled = true;
+                                self.engine_opts_applied = None;
+                                self.engine_status = format!("connected: {}", binary);
+                            }
+                            Err(err) => {
+                                self.load_error =
+                                    Some(format!("Could not start the engine: {}", err));
+                            }
+                        },
+                        None => {
+                            self.load_error = Some(
+                                "Stockfish not found (set PGNREADER_ENGINE or install it)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if self.engine.is_some() {
+                    self.start_play_game(side);
+                }
+            }
+        }
+        // Game over.
+        if let Some((token, label)) = self.play_over.clone() {
+            let mut close = false;
+            let mut save = false;
+            egui::Window::new("Game over")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(label).strong().size(18.0));
+                    ui.label(format!("Result: {}", token));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("💾 Save to library").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if save {
+                self.play_save_offered = true;
+                self.save_play_game_to_library();
+            }
+            if close {
+                self.play_over = None;
+                self.stop_play_game();
+            }
+        }
+        // Escape closes the side-choice dialog.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.play_dialog_open {
+            self.play_dialog_open = false;
+        }
+    }
+
+    /// Save the finished play game to the library: serialize the board's
+    /// tree against the synthetic base tags (with the final result) and
+    /// store it through the existing dedup path.
+    fn save_play_game_to_library(&mut self) {
+        let (Some(board), Some(base)) = (self.board.as_ref(), self.play_base.as_ref()) else {
+            return;
+        };
+        let mut base = base.clone();
+        if let Some((token, _)) = self.play_over.as_ref() {
+            base.result = Some(token.clone());
+            if let Some((_k, v)) = base.tags.iter_mut().find(|(k, _)| k == "Result") {
+                *v = token.clone();
+            }
+        }
+        let rebuilt = board.to_pgn_game(&base);
+        let text = crate::serializer::game_to_pgn(&rebuilt);
+        match self.library() {
+            Some(mut lib) => match lib.store_game(&text, "branch") {
+                Ok(id) => {
+                    self.status = format!("Play game saved to library (id {id}).");
+                    if self.games_source == GamesSource::Library {
+                        let state = self.library_filter.clone();
+                        self.refresh_library_rows_filtered(&state);
+                    }
+                }
+                Err(e) => {
+                    self.load_error = Some(format!("Library save failed: {}", e));
+                }
+            },
+            None => {
+                self.load_error = Some("cannot resolve the library path".to_string());
+            }
+        }
+    }
+
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1421,6 +1801,10 @@ impl App {
                         Color::Black => "Black",
                     };
                     ui.label(RichText::new(format!("{} to move{}", turn, outcome)).strong());
+                    if self.play_thinking {
+                        ui.separator();
+                        ui.colored_label(Color32::GOLD, "engine thinking…");
+                    }
                     ui.separator();
                     ui.add(egui::Label::new(RichText::new(b.fen()).monospace()).selectable(true));
                 } else if let Some(err) = &self.load_error {
@@ -2744,6 +3128,14 @@ impl App {
     fn central(&mut self, ctx: &egui::Context) {
         // Compute before `board` mutably borrows `self.board`.
         let style = self.board_style();
+        // Engine-play mode: board input is only honored on the HUMAN's turn
+        // (and never once the game is over). Computed before the borrow.
+        let human_turn = match self.play_mode {
+            None => true,
+            Some(human) => {
+                self.play_over.is_none() && self.board.as_ref().is_some_and(|b| b.turn() == human)
+            }
+        };
         egui::CentralPanel::default().show(ctx, |ui| {
             let engine_info = self.engine_info_for_current().cloned();
             let Some(board) = self.board.as_mut() else {
@@ -2780,19 +3172,23 @@ impl App {
 
                 // Press on one of my pieces starts a potential drag and
                 // selects it (so the legal-move dots show during the drag).
-                if let (Some(sq), Some(p)) = (paint.pressed, paint.pointer) {
-                    if piece_is_mine(board, sq) {
-                        let was_selected = board.selected == Some(sq);
-                        if !was_selected {
-                            board.selected = Some(sq);
+                // Gated on `human_turn`: in play mode the board ignores input
+                // while the engine thinks / after the game is over.
+                if human_turn {
+                    if let (Some(sq), Some(p)) = (paint.pressed, paint.pointer) {
+                        if piece_is_mine(board, sq) {
+                            let was_selected = board.selected == Some(sq);
+                            if !was_selected {
+                                board.selected = Some(sq);
+                            }
+                            self.piece_drag = Some(PieceDrag {
+                                from: sq,
+                                press_pos: p,
+                                pointer: p,
+                                active: false,
+                                was_selected,
+                            });
                         }
-                        self.piece_drag = Some(PieceDrag {
-                            from: sq,
-                            press_pos: p,
-                            pointer: p,
-                            active: false,
-                            was_selected,
-                        });
                     }
                 }
                 // Track the pointer while a drag is held; cancel it if the
@@ -2813,8 +3209,9 @@ impl App {
                     self.piece_drag = None;
                 }
                 // Release: a real drag drops on the release square; a plain
-                // press+release keeps the click-to-move behavior.
-                if paint.release {
+                // press+release keeps the click-to-move behavior. Gated on
+                // `human_turn` like the press above.
+                if human_turn && paint.release {
                     if let Some(drag) = self.piece_drag.take() {
                         if drag.active {
                             if let Some(sq) = paint.released {
@@ -2988,6 +3385,103 @@ fn play_or_offer_promotion(
         *pending = Some(PendingPromotion { from, to, white });
         board.selected = None;
     }
+}
+
+/// Search depth for engine-play moves. Deliberately modest: play mode wants
+/// a quick, strong answer, not a deep analysis (the analysis slider stays
+/// independent). 12 is near-full strength at interactive speed on any modern
+/// machine; the Skill Level pref (applied via UCI) modulates strength.
+const PLAY_DEPTH: u32 = 12;
+
+/// Today's date as a PGN `Date` tag value (`YYYY.??.??`-ish; we know the
+/// real date, so use it). No chrono dep — computed from `std::time`.
+fn today_date() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil-seconds conversion (Howard Hinnant's algorithm), UTC.
+    let days = (secs / 86_400) as i64;
+    let (y, m, d) = days_to_ymd(days);
+    format!("{y:04}.{m:02}.{d:02}")
+}
+
+/// Days since the Unix epoch -> (year, month, day), proleptic Gregorian.
+fn days_to_ymd(days: i64) -> (i64, u32, u32) {
+    // Shift the era so March is the first month (leap day lands at the end).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// True when neither side can possibly mate: bare kings, or a single bishop
+/// or knight plus a king against a bare king. (K+B vs K+B and K+N vs K+N are
+/// technically still "can mate with help", but FIDE declares them draws by
+/// insufficient material only for the bare cases below — the common play
+/// mode reading.)
+fn insufficient_material(pos: &shakmaty::Chess) -> bool {
+    use shakmaty::Role;
+    // Count non-king pieces over the whole board (shakmaty's Board iterates
+    // (Square, Piece) pairs).
+    let mut minors = 0;
+    let mut others = 0;
+    for (_sq, piece) in pos.board().iter() {
+        match piece.role {
+            Role::King => {}
+            Role::Bishop | Role::Knight => minors += 1,
+            _ => others += 1,
+        }
+    }
+    others == 0 && minors <= 1
+}
+
+/// True when the current position has occurred three or more times along the
+/// board's current path (threefold repetition). Compares FENs of every node
+/// on the path — the play game is a single line, so the path IS the game.
+fn is_threefold_repetition(board: &BoardState) -> bool {
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for &ni in board.path.iter() {
+        let fen =
+            shakmaty::fen::Fen::from_position(&board.nodes[ni].pos, shakmaty::EnPassantMode::Legal)
+                .to_string();
+        *counts.entry(fen).or_insert(0) += 1;
+    }
+    counts.values().any(|&c| c >= 3)
+}
+
+/// Apply a UCI move (e.g. "e2e4", "e7e8q") to the board as a user move:
+/// select the origin, then play the destination (promotion auto-queens via
+/// `play`, which is fine for engine moves — the engine's promotion choice is
+/// encoded in the UCI suffix and `play_inner`'s per-role dedup keeps the
+/// branch correct).
+fn apply_uci_move(board: &mut BoardState, uci: &str) -> Result<(), String> {
+    use shakmaty::uci::UciMove;
+    let m: UciMove = uci
+        .parse()
+        .map_err(|e| format!("bad uci `{}`: {}", uci, e))?;
+    let from = m.from();
+    let to = m.to();
+    let (from, to) = match (from, to) {
+        (Some(f), Some(t)) => (f, t),
+        _ => return Err(format!("uci `{}` has no from/to", uci)),
+    };
+    // Promotion: pick the role the UCI suffix names.
+    let role = m.promotion();
+    board.selected = Some(from);
+    if let Some(role) = role {
+        board.play_promotion(from, to, role)?;
+    } else {
+        board.play(to)?;
+    }
+    Ok(())
 }
 
 /// True if `square` holds a piece of the side to move.
@@ -6265,5 +6759,144 @@ mod tests {
             app.side_content_h,
             app.side_view_h
         );
+    }
+    // -- engine-play mode (phase 4 full) ------------------------------------
+
+    /// Play mode starts a fresh board with the human's side, synthetic tags
+    /// and the games panel reset to File mode.
+    #[test]
+    fn play_game_starts_fresh() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_game_starts_fresh");
+        app.load_text(OPERA);
+        app.start_play_game(Color::White);
+        assert_eq!(app.play_mode, Some(Color::White));
+        assert!(app.play_over.is_none());
+        let b = app.board.as_ref().unwrap();
+        assert_eq!(b.path.len(), 1, "fresh board at the start position");
+        assert_eq!(b.current().ply, 0);
+        assert!(b
+            .fen()
+            .starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"));
+        assert_eq!(app.games.len(), 1);
+        assert_eq!(app.game_index, 0);
+        assert_eq!(app.games_source, GamesSource::File);
+        // The base game carries the synthetic tags.
+        let base = app.play_base.as_ref().unwrap();
+        assert_eq!(base.tag("Event"), Some("Casual game vs engine"));
+        assert_eq!(base.tag("White"), Some("You"));
+        assert_eq!(base.tag("Black"), Some("Engine"));
+        // Playing as Black flips the board.
+        app.start_play_game(Color::Black);
+        assert!(
+            app.board.as_ref().unwrap().flipped,
+            "black view flips the board"
+        );
+        let base = app.play_base.as_ref().unwrap();
+        assert_eq!(base.tag("White"), Some("Engine"));
+        assert_eq!(base.tag("Black"), Some("You"));
+    }
+
+    /// The engine's reply is applied when its bestmove lands, and the game
+    /// advances. Uses a REAL Stockfish when available (skip otherwise) —
+    /// the play channel is exercised end to end.
+    #[test]
+    #[ignore = "requires a live engine; run with --ignored when Stockfish is present"]
+    fn play_engine_replies_live() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_engine_replies_live");
+        let Some(binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish");
+            return;
+        };
+        app.engine = Some(Engine::start(&binary).expect("engine starts"));
+        app.engine_enabled = true;
+        app.start_play_game(Color::White);
+        // Human plays 1.e4 by dragging.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let rect = app.board_rect.expect("board rect");
+        let cell = rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            rect.min + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4")
+        );
+        // Wait (up to ~20 s of frames) for the engine's reply.
+        let mut plies = 1;
+        for _ in 0..400 {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
+            plies = app.board.as_ref().unwrap().path.len();
+            if plies >= 2 {
+                break;
+            }
+        }
+        assert!(plies >= 2, "engine replied (path len {})", plies);
+        let san = app.board.as_ref().unwrap().current().san.clone().unwrap();
+        assert!(!san.is_empty());
+    }
+
+    /// Game-over detection: a played-out mate sets `play_over` with the
+    /// right result token; a fresh game does not.
+    #[test]
+    fn play_game_over_detection() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_game_over_detection");
+        // Fool's mate position: 1.f3 e5 2.g4 Qh4# — build it as a play game
+        // by starting one and playing the moves via the board API.
+        app.start_play_game(Color::White);
+        app.check_play_over();
+        assert!(app.play_over.is_none(), "fresh game is not over");
+        let moves = ["f2f3", "e7e5", "g2g4", "d8h4"];
+        for uci in moves {
+            let b = app.board.as_mut().unwrap();
+            apply_uci_move(b, uci).expect("move applies");
+        }
+        app.check_play_over();
+        let (token, label) = app.play_over.as_ref().expect("mate detected");
+        assert_eq!(token, "0-1");
+        assert!(label.contains("checkmate"), "label: {label}");
+    }
+
+    /// Insufficient material and the date helper.
+    #[test]
+    fn play_game_helpers() {
+        // K vs K is insufficient; K+Q vs K is not.
+        let bare: shakmaty::Chess = "8/8/4k3/8/8/8/8/4K3 w - - 0 1"
+            .parse::<shakmaty::fen::Fen>()
+            .unwrap()
+            .into_position(shakmaty::CastlingMode::Standard)
+            .unwrap();
+        assert!(insufficient_material(&bare));
+        let with_queen: shakmaty::Chess = "8/8/4k3/8/8/8/8/3QK3 w - - 0 1"
+            .parse::<shakmaty::fen::Fen>()
+            .unwrap()
+            .into_position(shakmaty::CastlingMode::Standard)
+            .unwrap();
+        assert!(!insufficient_material(&with_queen));
+        // The date helper produces a plausible PGN date.
+        let d = today_date();
+        assert_eq!(d.len(), 10, "date format: {d}");
+        assert!(d.chars().filter(|&c| c == '.').count() == 2);
+        // days_to_ymd spot checks (known epoch days).
+        assert_eq!(days_to_ymd(0), (1970, 1, 1));
+        assert_eq!(days_to_ymd(19782), (2024, 2, 29)); // a leap day
+    }
+
+    /// apply_uci_move plays a normal move; the UCI parser accepts the
+    /// promotion suffix (board-level promotion is covered by board.rs).
+    #[test]
+    fn play_apply_uci_move() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "play_apply_uci_move");
+        app.start_play_game(Color::White);
+        let b = app.board.as_mut().unwrap();
+        apply_uci_move(b, "e2e4").unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("e4"));
+        let m: shakmaty::uci::UciMove = "e7e8q".parse().unwrap();
+        assert_eq!(m.promotion(), Some(shakmaty::Role::Queen));
     }
 }
