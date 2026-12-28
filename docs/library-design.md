@@ -286,3 +286,40 @@ in-memory filter untouched.
 - Test: `library_filter_queries_the_database`. Isolation lesson recorded:
   test temp DBs derive from the per-test config path, never the pid (a
   pid-derived path raced two library tests under the parallel suite).
+
+## Phase 3.5 as landed (`1f19f6d`)
+
+The Library-mode filter bar gains its remaining controls (user decisions:
+ECO as a TEXT box — prefix semantics; controls in an extra row under the
+filter box; Library mode only):
+
+- **Result combo** (Any / 1-0 / 0-1 / ½-½ / Unfinished *) — display labels
+  map to the stored PGN tokens ("½-½" -> "1/2-1/2").
+- **ECO prefix box** and **date from/to** bounds (normalized input: both
+  `YYYY-MM-DD` and the tag's dotted form work).
+- **✕ clear-all** resets every control.
+- `LibraryFilterState` (whole-state comparison against
+  `library_rows_built_from`) is the re-query trigger — every control
+  triggers it, an unchanged frame never hits the DB. Selection stays
+  id-durable (phase 3), so the combos needed no selection code.
+
+Two bugs the new tests caught (both fixed in the same commit):
+1. the `result` column preferred the movetext's terminal token over the
+   `[Result]` tag — the tag is now authoritative (INSERT-time only;
+   existing rows untouched);
+2. date bounds compared dashed user input against the column's dotted form
+   and silently matched nothing — `normalize_date` accepts both separators.
+
+**Schema v2 (additive only, user-reviewed before commit):** a nullable
+`date_sort_iso` column (dashed, indexed, backfilled from `date_sort`) for
+future display/sort use. No existing column or value is altered; the
+migration is PRAGMA-guarded and idempotent, and
+`v1_migration_is_additive_and_idempotent` proves a pre-existing row's PGN
+and dotted `date_sort` survive it byte-identically. The column is currently
+UNUSED by queries — wire a sort-by-date option to it or drop the migration
+if it stays unused.
+
+Tests: +3 (`library_filter_combos_narrow_the_query`,
+`date_bound_query_normalizes_dashed_input`, `v1_migration_is_additive_and_
+idempotent`). The user's real library was backed up to
+`/tmp/pgnreader-library-backup-20261228.db` before the first v2 launch.
