@@ -573,6 +573,14 @@ pub struct App {
     sound_player: Option<crate::sound::Player>,
 
     engine: Option<Engine>,
+    /// A DEDICATED second engine process for play mode (user-requested:
+    /// the eval bar keeps updating during a play game). `None` = no play
+    /// game running (or the dedicated engine could not start — play mode
+    /// then falls back to the shared engine, the pre-`c53320c` behavior).
+    /// Started when a play game starts, dropped when it ends. The analysis
+    /// engine (`engine`) is NEVER used for play searches while this lives,
+    /// so the two never fight over the UCI state machine.
+    play_engine: Option<Engine>,
     engine_enabled: bool,
     engine_depth: u32,
     /// MultiPV: number of candidate lines the engine reports (1 = classic).
@@ -738,6 +746,7 @@ impl App {
             sound_enabled: saved.sound_enabled,
             sound_player: None,
             engine: None,
+            play_engine: None,
             engine_enabled: false,
             engine_depth: 12,
             engine_multipv: 1,
@@ -836,6 +845,37 @@ impl App {
     /// start position with synthetic tags, the human playing `human`.
     /// Requires the engine to be running (the caller enables it first).
     fn start_play_game(&mut self, human: Color) {
+        // Dedicated play engine (user-requested): a SECOND Stockfish
+        // process so the analysis engine keeps the eval bar live during
+        // play. If it cannot start, play falls back to the shared engine
+        // (and the analysis suppression in poll_engine keeps that
+        // workable). The dedicated engine gets the play-relevant options
+        // (Skill Level + Chess960 for this board).
+        if self.play_engine.is_none() {
+            match Engine::find_binary() {
+                Some(binary) => match Engine::start(&binary) {
+                    Ok(e) => {
+                        let chess960 = self
+                            .board
+                            .as_ref()
+                            .is_some_and(|b| b.castling_mode == shakmaty::CastlingMode::Chess960);
+                        e.set_option("Skill Level", &self.engine_skill.to_string());
+                        e.set_option("UCI_Chess960", if chess960 { "true" } else { "false" });
+                        self.play_engine = Some(e);
+                    }
+                    Err(err) => {
+                        self.status = format!(
+                            "Dedicated play engine failed to start ({err}); sharing the analysis engine."
+                        );
+                    }
+                },
+                None => {
+                    self.status =
+                        "Stockfish not found for the play engine; sharing the analysis engine."
+                            .to_string();
+                }
+            }
+        }
         let tags = vec![
             ("Event".to_string(), "Casual game vs engine".to_string()),
             ("Site".to_string(), "-".to_string()),
@@ -882,7 +922,14 @@ impl App {
                 self.play_over = None;
                 self.play_save_offered = false;
                 self.play_request_fen = None;
-                self.engine_info = EngineInfo::default();
+                // With the DEDICATED play engine, the analysis engine
+                // keeps evaluating — do NOT wipe its snapshot (the start
+                // position is unchanged, so the eval is still valid).
+                // Only the shared-engine fallback resets it (analysis is
+                // suppressed there anyway).
+                if self.play_engine.is_none() {
+                    self.engine_info = EngineInfo::default();
+                }
                 self.last_moves_current = None;
                 self.expanded_sidelines.clear();
                 self.status = format!(
@@ -901,13 +948,16 @@ impl App {
         }
     }
 
-    /// Leave play mode (the board keeps whatever position it holds).
+    /// Leave play mode (the board keeps whatever position it holds). The
+    /// dedicated play engine is dropped with the game.
     fn stop_play_game(&mut self) {
         self.play_mode = None;
         self.play_base = None;
         self.play_over = None;
         self.play_request_fen = None;
         self.play_save_offered = false;
+        self.play_engine = None;
+        self.play_thinking = false;
         self.status = "Play mode ended.".to_string();
     }
 
@@ -953,8 +1003,11 @@ impl App {
     /// Poll the engine for a pending play move and apply it. Called every
     /// frame while a play game is running and it is the ENGINE's turn.
     fn poll_play_engine(&mut self, ctx: &egui::Context) {
+        // Prefer the DEDICATED play engine; fall back to the shared one
+        // (only when the dedicated engine could not start).
+        let engine = self.play_engine.as_ref().or(self.engine.as_ref());
         let (Some(human), Some(board), Some(engine)) =
-            (self.play_mode, self.board.as_ref(), self.engine.as_ref())
+            (self.play_mode, self.board.as_ref(), engine)
         else {
             self.play_thinking = false;
             return;
@@ -1146,16 +1199,19 @@ impl App {
             }
         }
 
-        // Analysis requests are suppressed WHILE A PLAY GAME IS LIVE: the
-        // play channel and the analysis channel share one UCI state machine,
-        // and every Analyze sends `stop` + `isready` first. With analysis on
-        // during play, a per-frame analyze could interrupt (and, on the
-        // engine side, pre-empt) the play search — the engine then never
-        // delivers the play bestmove and play mode hangs on "thinking".
-        // The eval bar/arrow simply stay stale during play; they resume the
-        // moment play mode ends. (User-reported: "the engine is not
+        // Analysis requests are suppressed WHILE A PLAY GAME IS LIVE *on
+        // the shared engine*: the play channel and the analysis channel
+        // share one UCI state machine, and every Analyze sends `stop` +
+        // `isready` first — an analyze during play could pre-empt the play
+        // search, the play bestmove would never land, and play mode would
+        // hang on "thinking" (user-reported). With the DEDICATED play
+        // engine running (the normal case), the analysis engine is free:
+        // analysis keeps running and the eval bar stays live during play.
+        // The suppression therefore only applies in the fallback case
+        // (no dedicated engine). (User-reported: "the engine is not
         // responding" in play mode.)
-        if self.play_mode.is_none() {
+        let play_on_shared_engine = self.play_mode.is_some() && self.play_engine.is_none();
+        if !play_on_shared_engine {
             if let (Some(board), Some(engine)) = (self.board.as_ref(), self.engine.as_ref()) {
                 let fen = board.fen();
                 // Re-analyze when the position or the MultiPV count changes.
@@ -1700,7 +1756,13 @@ impl App {
             if start {
                 self.play_dialog_open = false;
                 let side = self.play_dialog_side;
-                // The engine must be running to play; enable it if needed.
+                // The DEDICATED play engine is started inside
+                // `start_play_game`; the SHARED engine is only needed for
+                // the eval bar / analysis, so a failure to start it must
+                // NOT block the game. Start it when possible (it also
+                // serves as the play fallback), then always start the
+                // game — `start_play_game` falls back to the shared
+                // engine only if the dedicated one is unavailable.
                 if self.engine.is_none() {
                     match Engine::find_binary() {
                         Some(binary) => match Engine::start(&binary) {
@@ -1723,9 +1785,9 @@ impl App {
                         }
                     }
                 }
-                if self.engine.is_some() {
-                    self.start_play_game(side);
-                }
+                // Always start: the dedicated play engine (or the shared
+                // fallback) is resolved inside `start_play_game`.
+                self.start_play_game(side);
             }
         }
         // Game over.
@@ -6851,6 +6913,16 @@ mod tests {
         let base = app.play_base.as_ref().unwrap();
         assert_eq!(base.tag("White"), Some("Engine"));
         assert_eq!(base.tag("Black"), Some("You"));
+        // The dedicated play engine is started with the game (when a
+        // Stockfish binary exists) and dropped when the game ends.
+        if Engine::find_binary().is_some() {
+            assert!(app.play_engine.is_some(), "dedicated play engine started");
+        }
+        app.stop_play_game();
+        assert!(
+            app.play_engine.is_none(),
+            "dedicated engine dropped on stop"
+        );
     }
 
     /// The engine's reply is applied when its bestmove lands, and the game
@@ -6861,12 +6933,12 @@ mod tests {
     fn play_engine_replies_live() {
         let ctx = egui::Context::default();
         let (mut app, _cfg) = test_app(&ctx, "play_engine_replies_live");
-        let Some(binary) = Engine::find_binary() else {
+        let Some(_binary) = Engine::find_binary() else {
             eprintln!("SKIP: no stockfish");
             return;
         };
-        app.engine = Some(Engine::start(&binary).expect("engine starts"));
-        app.engine_enabled = true;
+        // NOTE: no shared engine is set up — the DEDICATED play engine
+        // (started inside start_play_game) serves the game on its own.
         app.start_play_game(Color::White);
         // Human plays 1.e4 by dragging.
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
@@ -6941,6 +7013,21 @@ mod tests {
             plies >= 2,
             "engine replied despite the analysis loop (path len {})",
             plies
+        );
+        // The USER-VISIBLE ask: with the dedicated play engine running,
+        // the ANALYSIS engine keeps the eval bar live during play — give
+        // the analysis search time to complete and require the snapshot
+        // to update (depth > 0) while the play game is live.
+        for _ in 0..200 {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 30);
+            if app.engine_info.depth > 0 {
+                break;
+            }
+        }
+        assert!(
+            app.engine_info.depth > 0,
+            "eval bar live during play (depth {})",
+            app.engine_info.depth
         );
     }
 
