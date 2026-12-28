@@ -1134,10 +1134,15 @@ impl App {
         // The expected SAN per mainline ply. The chain's first node is the
         // root (no SAN); the rest carry the moves in PGN mainline order.
         let chain = board.mainline_chain();
+        // The check/mate suffix is STRIPPED from the expected SANs: the
+        // judge compares shakmaty's RAW SAN (no `+`/`#`), so keeping the
+        // suffix here would make every checking mainline move unguessable
+        // (found by the tutor-promotion test, 2026-12-28 night session).
         let expected: Vec<String> = chain
             .iter()
             .skip(1)
             .filter_map(|&n| board.nodes[n].san.clone())
+            .map(|s| s.trim_end_matches(['+', '#']).to_string())
             .collect();
         if expected.is_empty() {
             self.status = "This game has no main line to tutor.".to_string();
@@ -1157,7 +1162,7 @@ impl App {
                 u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
             )
         };
-        self.tutor = Some(crate::tutor::TutorSession::new(game_id, expected));
+        self.tutor = Some(crate::tutor::TutorSession::new(game_id, expected.clone()));
         self.tutor_feedback = None;
         // The cursor sits at the root (the session starts the line over).
         if let Some(board) = self.board.as_mut() {
@@ -3880,7 +3885,11 @@ impl App {
                                     && m.to() == pending.to
                                     && m.promotion() == Some(role)
                                 {
-                                    san = Some(shakmaty::san::San::from_move(pos, m).to_string());
+                                    // Suffix-stripped like the main gate —
+                                    // the expected SAN never carries `+`/`#`
+                                    // (see the free `tutor_judge`).
+                                    let s = shakmaty::san::San::from_move(pos, m).to_string();
+                                    san = Some(s.trim_end_matches(['+', '#']).to_string());
                                     break;
                                 }
                             }
@@ -3986,9 +3995,24 @@ fn tutor_judge(
         let mut san = None;
         for m in pos.legal_moves() {
             if m.from() == Some(from) && m.to() == to {
+                // PROMOTIONS are NOT judged here: the move opens the
+                // picker, and the picker's re-judge judges the CHOSEN role
+                // (e8=Q and e8=N are distinct SAN — judging the auto-queen
+                // here would settle the ply before the user chose, found
+                // by the tutor-promotion test, 2026-12-28 night session).
+                // Let the move through; the picker decides.
+                if m.promotion().is_some() {
+                    return (true, None);
+                }
                 // `San::from_move(pos, m)` — position first, and it returns
-                // the San directly (Display → String).
-                san = Some(shakmaty::san::San::from_move(pos, m).to_string());
+                // the San directly (Display → String). The check/mate
+                // suffix is STRIPPED: the session's expected SANs come from
+                // the board's played-move SANs (which carry `+`/`#`), while
+                // shakmaty's raw SAN never does — comparing them raw would
+                // make every checking mainline move unguessable (found by
+                // the tutor-promotion test, 2026-12-28 night session).
+                let s = shakmaty::san::San::from_move(pos, m).to_string();
+                san = Some(s.trim_end_matches(['+', '#']).to_string());
                 break;
             }
         }
@@ -6107,6 +6131,19 @@ mod tests {
         [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
         [FEN \"7k/4P3/8/8/8/8/8/4K3 w - - 0 1\"]\n\n*\n";
 
+    /// Promotion fixture for the tutor tests: White plays 1.e8=Q+ on move
+    /// 1, so the session's expected move at the cursor is a PROMOTION SAN
+    /// — and a CHECKING one, which is the point: the tutor gate strips
+    /// `+`/`#` from the judged SAN before comparing (the expected SANs
+    /// come from the board's played-move SANs WITH the suffix, while
+    /// shakmaty's raw SAN never carries it — the mismatch made every
+    /// checking mainline move unguessable; found by this test, fixed the
+    /// same night session). The black king on h8 sits on the promoted
+    /// queen's diagonal, so the SAN carries the check.
+    const PROMO_TUTOR_PGN: &str = "[Event \"promo tutor\"][Site \"-\"][Date \"2026.01.01\"]\n\
+        [Round \"-\"][White \"A\"][Black \"B\"][Result \"*\"]\n\
+        [FEN \"7k/4P3/8/8/8/8/8/4K3 w - - 0 1\"]\n\n1. e8=Q *\n";
+
     /// Synthetic PGN with a Berlin-style sideline: after 3.Bb5 the game
     /// continues 3...a6 (main) with (3...Nf6 ...) as the sideline. Used by
     /// the variation-browser tests below (always runs — no external fixture).
@@ -8046,5 +8083,325 @@ mod tests {
         assert_eq!(b.current().san.as_deref(), Some("e4"));
         let m: shakmaty::uci::UciMove = "e7e8q".parse().unwrap();
         assert_eq!(m.promotion(), Some(shakmaty::Role::Queen));
+    }
+
+    // -- T2 coverage additions (night session 2026-12-28): untested paths
+    // of the clock / tutor / 960-entry / play features. New tests only —
+    // the existing tests are untouched.
+
+    /// Tutor + promotion guessing: the picker's re-judge path. The
+    /// initial gate judges the QUEEN promotion's SAN (the auto-pick); a
+    /// chosen role is re-judged on its own SAN. Here the main line IS
+    /// e8=Q, so the picker must accept the queen and REJECT the knight
+    /// (e8=N is legal but not the expected move — no branch, no advance).
+    #[test]
+    fn tutor_promotion_guessing_re_judges_the_chosen_role() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_promotion_guessing");
+        app.load_text(PROMO_TUTOR_PGN);
+        // One frame BEFORE start_tutor: `start_tutor` calls `board.reset()`
+        // (the cursor to the root) but does not repaint, and the picker
+        // only opens on a release frame where the cursor sits at the root.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.start_tutor();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        let session = app.tutor.as_ref().expect("session started");
+        assert_eq!(
+            session.expected_san().unwrap(),
+            "e8=Q",
+            "the main line opens with the promotion"
+        );
+        let nodes_before = app.board.as_ref().unwrap().nodes.len();
+        let board_rect = app.board_rect.expect("board rect");
+        let cell = board_rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            board_rect.min
+                + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        let (e7, e8) = (center(4, 6), center(4, 7));
+        // Sanity: the pawn is really on e7 in the rendered position.
+        let pawn_on_e7 = app
+            .board
+            .as_ref()
+            .unwrap()
+            .position()
+            .board()
+            .piece_at(shakmaty::Square::E7)
+            .is_some_and(|p| p.role == shakmaty::Role::Pawn && p.color == shakmaty::Color::White);
+        assert!(pawn_on_e7, "the white pawn is on e7");
+
+        // WRONG role first: e7-e8 opens the picker, and choosing the
+        // KNIGHT must be rejected by the re-judge (e8=N != e8=Q).
+        click_at(&ctx, &mut app, e7);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert_eq!(
+            app.board.as_ref().unwrap().selected,
+            Some(shakmaty::Square::E7),
+            "the e7 click must select the pawn (status: {})",
+            app.status
+        );
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        click_at(&ctx, &mut app, e8);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.promo_pending, "the picker opens on the promotion");
+        let knight_btn = app.promo_rects[2].center(); // Q/R/N/B order
+        click_at(&ctx, &mut app, knight_btn);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(!app.promo_pending, "the picker closes either way");
+        assert_eq!(
+            app.board.as_ref().unwrap().nodes.len(),
+            nodes_before,
+            "a wrong promotion creates NO branch"
+        );
+        assert_eq!(
+            app.board.as_ref().unwrap().current().ply,
+            0,
+            "the rejected promotion is not played"
+        );
+        assert_eq!(
+            app.tutor_feedback.as_deref(),
+            Some("✗ e8=N — expected e8=Q (retry or Show)"),
+            "the re-judge reports the role-specific SAN: {:?}",
+            app.tutor_feedback
+        );
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (0, 0));
+
+        // CORRECT role: reopen and choose the QUEEN — accepted, the
+        // session advances and completes (one-ply line).
+        click_at(&ctx, &mut app, e7);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        click_at(&ctx, &mut app, e8);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.promo_pending);
+        let queen_btn = app.promo_rects[0].center(); // Q/R/N/B order
+        click_at(&ctx, &mut app, queen_btn);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e8=Q+"),
+            "the queen promotion is played"
+        );
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (1, 1));
+        let session = app.tutor.as_ref().unwrap();
+        assert!(session.is_complete(), "the one-ply line is complete");
+        assert!(
+            app.status.contains("Tutor complete: 1/1"),
+            "completion status: {}",
+            app.status
+        );
+    }
+
+    /// The "Tutor complete" status fires at the END of a full main line
+    /// (the existing tests stop at ply 1). Reveal every ply via → and
+    /// assert the session completes with the right score and the status
+    /// reports it.
+    #[test]
+    fn tutor_completes_at_the_end_of_the_line() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_completes_end");
+        app.load_text(VAR_PGN); // 9 mainline plies (3.Bb5 a6 4.Ba4 ...)
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.start_tutor();
+        let total = app.tutor.as_ref().unwrap().total();
+        assert!(total >= 8, "the fixture mainline is long enough: {total}");
+        // Reveal every ply: a miss that advances each time.
+        for _ in 0..total {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        let session = app.tutor.as_ref().expect("the session survives");
+        assert!(session.is_complete(), "the line is complete");
+        assert_eq!(session.score(), (0, total), "all revealed = all misses");
+        assert!(
+            app.status.contains("Tutor complete"),
+            "completion status: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains(&format!("0/{total}")),
+            "status carries the score: {}",
+            app.status
+        );
+        // The board cursor sits on the mainline's last node.
+        let b = app.board.as_ref().unwrap();
+        assert_eq!(
+            b.path.len(),
+            total + 1,
+            "the cursor walked the whole mainline"
+        );
+        // Reveal at the end is a no-op (nothing left to reveal).
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert_eq!(app.tutor.as_ref().unwrap().score(), (0, total));
+    }
+
+    /// Tutor over a LIBRARY-SOURCE game: store a game through the
+    /// library, load it back through the App's library path, and run the
+    /// full guess flow — the session works on a library-loaded board
+    /// exactly as on a File-mode one.
+    #[test]
+    fn tutor_works_on_a_library_source_game() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "tutor_library_game");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("library opens");
+            lib.store_game(OPERA, "test").expect("stores");
+        }
+        app.set_games_source(GamesSource::Library);
+        app.select_library_game(0);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        // `start_tutor` resets the board WITHOUT repainting — run one frame
+        // so the cursor is visibly at the root before any board click.
+        app.start_tutor();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        assert!(
+            app.load_error.is_none(),
+            "the library game loaded: {:?}",
+            app.load_error
+        );
+        assert_eq!(app.games_source, GamesSource::Library);
+        // `select_library_game` does not arm the move-list follow, so the
+        // board rect is only recorded once a REAL frame runs the central
+        // panel — the drag below needs it.
+        assert!(app.board_rect.is_some(), "board rect recorded");
+        // The session starts on the library game's main line ...
+        let session = app.tutor.as_ref().expect("session started");
+        assert_eq!(session.expected_san().unwrap(), "e4");
+        // ... and the first correct guess scores (the opera main line).
+        let board_rect = app.board_rect.expect("board rect");
+        let cell = board_rect.width() / 8.0;
+        let center = |file: u32, rank: u32| -> egui::Pos2 {
+            board_rect.min
+                + egui::vec2((file as f32 + 0.5) * cell, (7.0 - rank as f32 + 0.5) * cell)
+        };
+        drag_to(&ctx, &mut app, center(4, 1), center(4, 3), 6);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(
+            app.tutor.as_ref().unwrap().score(),
+            (1, 1),
+            "the correct guess scores on a library game"
+        );
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The clocked `[TimeControl]` tag survives a LIBRARY round trip:
+    /// a clocked play game (here 960 + clock together, the tag mix the
+    /// entry point builds) is serialized through to_pgn_game/game_to_pgn,
+    /// stored, loaded back — and the tag is still there, byte-identical.
+    #[test]
+    fn clocked_time_control_tag_survives_the_library_round_trip() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "timecontrol_roundtrip");
+        // 960 + a 5+0 clock: the three tag sources in one saved game.
+        app.start_play_game(Color::White, true, Some((300.0, 0.0)));
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        let text = {
+            let board = app.board.as_ref().unwrap();
+            let base = app.play_base.as_ref().unwrap();
+            crate::serializer::game_to_pgn(&board.to_pgn_game(base))
+        };
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let id = lib.store_game(&text, "branch").expect("stores");
+            let stored = lib.load_game(id).expect("loads");
+            assert_eq!(
+                stored.tag("TimeControl"),
+                Some("300+0"),
+                "the clock tag survives store/load"
+            );
+            assert_eq!(
+                stored.tag("Variant"),
+                Some("Chess960"),
+                "the 960 tag survives alongside it"
+            );
+            assert!(stored.is_chess960(), "the stored game is still a 960 game");
+            assert!(stored.start_fen().is_some(), "the [FEN] start survives");
+        }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Two CONSECUTIVE 960 play games through the LIBRARY store path:
+    /// each game's random start is tagged [FEN] + [Variant], both store
+    /// as distinct rows (content dedup by sha256 — different FENs, so no
+    /// dedup), and each loaded back replays on ITS OWN 960 board.
+    #[test]
+    fn two_consecutive_960_games_store_distinctly_through_the_library() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "two_960_library_games");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+        let mut ids = Vec::new();
+        let mut fens = Vec::new();
+        for _ in 0..2 {
+            app.start_play_game(Color::White, true, None);
+            let text = {
+                let board = app.board.as_ref().unwrap();
+                let base = app.play_base.as_ref().unwrap();
+                fens.push(base.start_fen().expect("a [FEN] tag").to_string());
+                crate::serializer::game_to_pgn(&board.to_pgn_game(base))
+            };
+            let id = lib.store_game(&text, "branch").expect("stores");
+            ids.push(id);
+        }
+        app.stop_play_game();
+        assert_ne!(ids[0], ids[1], "distinct games store as distinct rows");
+        assert_ne!(fens[0], fens[1], "the two starts differ (random draws)");
+        // Each stored game loads back as a 960 game on its OWN position.
+        for (i, id) in ids.iter().enumerate() {
+            let stored = lib.load_game(*id).expect("loads");
+            assert_eq!(stored.tag("Variant"), Some("Chess960"));
+            let board = BoardState::from_game(&stored).expect("replays as 960");
+            assert_eq!(board.castling_mode, shakmaty::CastlingMode::Chess960);
+            assert!(
+                board
+                    .fen()
+                    .starts_with(&fens[i][..fens[i].find(' ').unwrap_or(fens[i].len())]),
+                "game {i} replays on its own start: {} vs {}",
+                board.fen(),
+                fens[i]
+            );
+        }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Stop play mid-game WITH a live clock: the clock is dropped with
+    /// the game (no dangling `play_clock_last`), the board keeps its
+    /// position, and a fresh game starts clockless.
+    #[test]
+    fn stop_play_mid_game_with_a_live_clock_drops_it() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "stop_play_live_clock");
+        app.start_play_game(Color::White, false, Some((300.0, 0.0)));
+        // Play one move (the human's e4) so the game is mid-play.
+        let b = app.board.as_mut().unwrap();
+        apply_uci_move(b, "e2e4").unwrap();
+        assert_eq!(b.current().san.as_deref(), Some("e4"));
+        // A few real frames with the clock ticking.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        assert!(app.play_clock.is_some(), "the clock is live");
+        assert!(app.play_clock_last.is_some(), "the tick is armed");
+        // Stop mid-game: everything play-related is dropped, the board
+        // keeps the position it reached.
+        app.stop_play_game();
+        assert!(app.play_mode.is_none());
+        assert!(app.play_clock.is_none(), "the clock is dropped");
+        assert!(app.play_clock_last.is_none(), "the tick state is dropped");
+        assert_eq!(
+            app.board.as_ref().unwrap().current().san.as_deref(),
+            Some("e4"),
+            "the board keeps its position after stop"
+        );
+        // A fresh game (no clock) starts clean.
+        app.start_play_game(Color::White, false, None);
+        assert!(app.play_clock.is_none());
+        assert_eq!(app.play_base.as_ref().unwrap().tag("TimeControl"), None);
+        app.stop_play_game();
     }
 }
