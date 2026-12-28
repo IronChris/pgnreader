@@ -1,8 +1,10 @@
-# Game library design — draft (2026-12-28)
+# Game library design — APPROVED, phase 1 LANDED (2026-12-28)
 
-Status: DESIGN DRAFT — not approved, no code written. Needs explicit
-sign-off on the `rusqlite` dependency (new crate; the repo's ground rules
-forbid new deps without approval) before implementation starts.
+Status: APPROVED and phase 1 IMPLEMENTED in `36cd383`. User decisions
+(2026-12-28): `rusqlite` (bundled) + `sha2` dependencies signed off;
+library stays OPT-IN (not the default panel source); import is MANUAL via
+"Add to library…" only (no auto-import from `Open…`). Phases 2–4 below are
+still the plan, not yet built.
 
 ## Goal and non-goals
 
@@ -221,12 +223,19 @@ plus the new library round-trip test. New prefs (if any) follow the
   round-trip test's re-open step; temp files match the existing
   `test_app` isolation pattern).
 
-## Open questions for the user
+## User decisions (RESOLVED 2026-12-28)
 
-1. `rusqlite` (bundled) dependency — approved? (Required for everything.)
-2. Default panel source: should the library become the DEFAULT games-panel
-   source once populated, or stay opt-in behind the switch? (Draft: opt-in
-   in phase 2; revisit after phase 3.)
-3. Should `Open…` ALSO auto-import (with a toast "N games added"), or stay
-   strictly manual via "Add to library…"? (Draft: manual — auto-import
-   surprises people.)
+1. `rusqlite` (bundled) — **APPROVED** (plus `sha2` for dedup hashes; both
+   noted in Cargo.toml).
+2. Default panel source — **OPT-IN**; the library does not become the
+   default games-panel source. Revisit after phase 3 if desired.
+3. `Open…` auto-import — **NO**; strictly manual via "Add to library…".
+
+## Phase 1 as landed (`36cd383`)
+
+`src/library.rs` (schema v1, import/dedup/store/list/load/export, 7 tests
+incl. a skip-if-missing 166-game course-file scale check), the
+"Add to library…" toolbar action (lazy library open — the file is never
+created until first import), and a `--selftest` round-trip for CI. No
+games-panel behavior changed. Deviations from this draft: `sha2` added for
+dedup (not in the original dep list); FTS5 still deferred to v2 as planned.
