@@ -24,6 +24,26 @@ fn main() -> eframe::Result<()> {
         return selftest();
     }
 
+    // Headless perf harness (the MEGA-scale import measurement): the fast
+    // import + the indexing job over a PGN file into an explicit DB path.
+    //   --perf-import <pgn> <db>
+    // No config is touched (the DB path is the argument) — the isolated
+    // discipline the perf work requires.
+    if let Some(pos) = args.iter().position(|a| a == "--perf-import") {
+        let pgn = args.get(pos + 1).cloned();
+        let db = args.get(pos + 2).cloned();
+        match (pgn, db) {
+            (Some(pgn), Some(db)) => {
+                perf_import(std::path::Path::new(&pgn), std::path::Path::new(&db));
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --perf-import <pgn> <db>");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // The window caption carries the crate version AND the short commit sha
     // of the build (baked in at compile time by build.rs), so it is always
     // clear WHICH build is running — a stale-binary hang report is a real
@@ -53,6 +73,71 @@ fn app_title() -> String {
         env!("CARGO_PKG_VERSION"),
         sha
     )
+}
+
+/// The headless perf harness (`--perf-import <pgn> <db>`).
+///
+/// The FAST import + the indexing job (the same two phases the app's
+/// worker runs) over a PGN file, with timings and a verification that the
+/// built indexes answer. The DB path is the argument — no config is read
+/// or written (the isolated discipline the MEGA-scale perf work requires).
+fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {
+    let _ = std::fs::remove_file(db);
+    println!("== pgnreader perf-import ==");
+    println!("file: {}", pgn.display());
+    let t0 = std::time::Instant::now();
+    let (imported, skipped, latin1) = library::Library::open_at(db)
+        .expect("open library")
+        .import_file(pgn)
+        .expect("import");
+    let import_secs = t0.elapsed().as_secs_f64();
+    println!(
+        "IMPORT: {imported} games, {skipped} skipped, latin1={latin1}, \
+         {import_secs:.1}s => {:.0} games/s",
+        imported as f64 / import_secs
+    );
+
+    // The indexing job — the same two phases `App::index_library_worker`
+    // runs (position replay in windows, then the FTS rebuild).
+    let t1 = std::time::Instant::now();
+    let mut lib = library::Library::open_at(db).expect("reopen");
+    let mut done = 0usize;
+    let mut after = 0i64;
+    loop {
+        let ids = lib.unindexed_ids_after(after, 500).expect("work list");
+        if ids.is_empty() {
+            break;
+        }
+        after = *ids.last().expect("non-empty");
+        for id in &ids {
+            let p = lib.pgn_of(*id).expect("pgn").unwrap_or_default();
+            if !p.is_empty() && !lib.has_positions_for(*id).expect("check") {
+                lib.index_positions_for(*id, &p).expect("index positions");
+            }
+            done += 1;
+        }
+    }
+    let pos_secs = t1.elapsed().as_secs_f64();
+    println!("POSITIONS: {done} games replayed in {pos_secs:.1}s");
+    let t2 = std::time::Instant::now();
+    lib.fts_rebuild_all().expect("fts rebuild");
+    lib.finish_deferred().expect("finish");
+    let fts_secs = t2.elapsed().as_secs_f64();
+    println!("FTS: {fts_secs:.1}s");
+
+    // Verification: the built indexes answer.
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    let hits = lib.find_by_position(start).expect("position query");
+    println!("VERIFY: position search (start FEN) -> {} hits", hits.len());
+    let q = lib
+        .list(&library::GameFilter {
+            text: Some("carlsen".to_string()),
+            ..Default::default()
+        })
+        .expect("fts query");
+    println!("VERIFY: fts query 'carlsen' -> {} hits", q.len());
+    println!("TOTAL: {} games", lib.game_count().expect("count"));
+    let _ = std::fs::remove_file(db);
 }
 
 /// Runs the acceptance checks without opening a window:

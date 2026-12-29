@@ -842,6 +842,26 @@ pub struct App {
     /// When the current import started (the status line's elapsed timer).
     import_started: std::time::Instant,
 
+    // -- The import/indexing split: the "📊 Index library" job --------------
+    /// The indexing job's progress channel receiver: `Some` while a
+    /// background indexing run is active; the frame loop polls it
+    /// (`poll_index_library`). Headless-test metric: `index_running`.
+    index_rx: Option<std::sync::mpsc::Receiver<IndexProgress>>,
+    /// The indexing worker's liveness flag (the import worker's pattern).
+    /// Headless-test metric.
+    index_worker: Option<bool>,
+    /// When the current indexing run started (the status line's timer).
+    index_started: std::time::Instant,
+    /// The "📊 Index library" window is open (headless-test metric:
+    /// `index_open`).
+    index_open: bool,
+    /// The job's last error/status line (shown in the window; cleared on
+    /// the next successful batch). Headless-test metric: `index_status`.
+    index_status: String,
+    /// Games indexed SINCE the job started (the window's live counter; the
+    /// durable truth is the work lists' progress).
+    index_done_this_run: usize,
+
     pgn_text: String,
     load_error: Option<String>,
     status: String,
@@ -1020,6 +1040,12 @@ impl App {
             deep_search_jump_pending: None,
             import_rx: None,
             import_worker: None,
+            index_rx: None,
+            index_worker: None,
+            index_started: std::time::Instant::now(),
+            index_open: false,
+            index_status: String::new(),
+            index_done_this_run: 0,
             import_started: std::time::Instant::now(),
             pgn_text: String::new(),
             load_error: None,
@@ -1932,19 +1958,33 @@ impl App {
                     }
                 }
             });
-            let result = crate::library::Library::open_at(&library_path)
-                .and_then(|mut lib| lib.import_file_streaming(&path_owned, Some(lib_tx)))
-                .map(|(imported, skipped, latin1)| ImportProgress::Done {
-                    imported,
-                    skipped,
-                    latin1,
-                });
+            // THE WORKER-CRASH FIX (the ~198k-game silent death): the work
+            // runs inside `catch_unwind`, so a panic (or any unwinding
+            // failure inside the library) is REPORTED as Failed with the
+            // panic message instead of killing the thread silently — the
+            // channel used to just disconnect and the UI could only say
+            // "the worker stopped without reporting".
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::library::Library::open_at(&library_path)
+                    .and_then(|mut lib| lib.import_file_streaming(&path_owned, Some(lib_tx)))
+                    .map(|(imported, skipped, latin1)| ImportProgress::Done {
+                        imported,
+                        skipped,
+                        latin1,
+                    })
+            }));
             match result {
-                Ok(done) => {
+                Ok(Ok(done)) => {
                     let _ = tx_worker.send(done);
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let _ = tx_worker.send(ImportProgress::Failed(e));
+                }
+                Err(payload) => {
+                    let _ = tx_worker.send(ImportProgress::Failed(format!(
+                        "the import worker panicked: {}",
+                        panic_message(&*payload)
+                    )));
                 }
             }
         });
@@ -1985,6 +2025,35 @@ impl App {
                 self.load_error = Some(format!("Library import failed: {e}"));
             }
         }
+    }
+
+    /// Run the "📊 Index library" job SYNCHRONOUSLY (the tests' path): the
+    /// same worker body, but on the calling thread — deterministic, no
+    /// channel to race. The production path (`start_index_library`) spawns
+    /// the worker; this is its twin (the `import_to_library_sync` pattern).
+    fn index_library_sync(&mut self) {
+        let Some(library_path) = self.library_path.clone() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        // The receiver STAYS ALIVE for the call: the worker treats a dead
+        // receiver as "the user stopped" (the production stop path), and
+        // the channel is unbounded, so the ticks simply accumulate.
+        let (tx, rx) = std::sync::mpsc::channel::<IndexProgress>();
+        match Self::index_library_worker(&library_path, tx) {
+            Ok((positions, fts)) => {
+                self.index_status =
+                    "Indexing complete — position search and header search are live.".to_string();
+                self.status = format!(
+                    "Library indexed: {positions} game(s) position-indexed, {fts} header row(s) FTS-indexed."
+                );
+            }
+            Err(e) => {
+                self.index_status = format!("Indexing failed: {e}");
+                self.load_error = Some(format!("Library indexing failed: {e}"));
+            }
+        }
+        drop(rx);
     }
 
     /// Poll the streaming import's progress channel (the frame loop's hook,
@@ -2048,6 +2117,254 @@ impl App {
                 self.refresh_library_rows_filtered(&state);
             }
         }
+    }
+
+    // -- The import/indexing split: the "📊 Index library" job -------------
+
+    /// Start the indexing job on a background worker (the import worker's
+    /// pattern — own thread, own channel, the frame loop polls it). The job
+    /// builds the DEFERRED derived indexes (the position index + the FTS5
+    /// header index) over the whole library; the import itself stays fast
+    /// (user-signed-off 2026-12-29).
+    fn start_index_library(&mut self) {
+        let Some(library_path) = self.library_path.clone() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        if self.index_worker.is_some() {
+            self.index_status = "An indexing run is already active.".to_string();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<IndexProgress>();
+        std::thread::spawn(move || {
+            // The worker-crash fix from the start: the whole job runs
+            // inside catch_unwind — a panic is REPORTED, never a silent
+            // channel disconnect.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::index_library_worker(&library_path, tx.clone())
+            }));
+            match result {
+                Ok(Ok((positions, fts))) => {
+                    let _ = tx.send(IndexProgress::Done { positions, fts });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(IndexProgress::Failed(e));
+                }
+                Err(payload) => {
+                    let _ = tx.send(IndexProgress::Failed(format!(
+                        "the indexing worker panicked: {}",
+                        panic_message(&*payload)
+                    )));
+                }
+            }
+        });
+        self.index_rx = Some(rx);
+        self.index_worker = Some(true);
+        self.index_started = std::time::Instant::now();
+        self.index_done_this_run = 0;
+        self.index_status = "Indexing the library …".to_string();
+    }
+
+    /// The indexing worker's body (free function — runs on the worker
+    /// thread): walk the library in windows, index each game's positions
+    /// (re-parse + board replay; skipped when already indexed) and its FTS
+    /// entry, commit per window, tick per window, and finish by clearing
+    /// the deferred marker. Progress is DURABLE per window (a restart
+    /// resumes from the work lists — only what is missing gets indexed).
+    fn index_library_worker(
+        library_path: &std::path::Path,
+        tx: std::sync::mpsc::Sender<IndexProgress>,
+    ) -> Result<(usize, usize), String> {
+        let mut lib = crate::library::Library::open_at(library_path)?;
+        let mut done = 0usize;
+        let mut positions = 0usize;
+        let mut fts = 0usize;
+        // Phase 1: the position index (the heavy half — the board replay).
+        // Keyset walk over the game ids; games that already carry position
+        // rows are skipped (resume-after-interruption is free).
+        let mut after = 0i64;
+        loop {
+            let ids = lib.unindexed_ids_after(after, INDEX_BATCH)?;
+            if ids.is_empty() {
+                break;
+            }
+            after = *ids.last().expect("non-empty window");
+            for id in &ids {
+                let pgn = lib.pgn_of(*id)?.unwrap_or_default();
+                if !pgn.is_empty() && !lib.has_positions_for(*id)? {
+                    lib.index_positions_for(*id, &pgn)?;
+                    positions += 1;
+                }
+                done += 1;
+            }
+            if tx.send(IndexProgress::Tick(done)).is_err() {
+                // The window closed — stop quietly (durable progress).
+                return Ok((positions, fts));
+            }
+        }
+        // Phase 2: the FTS5 header index (the cheap half — one batched
+        // rebuild; an external-content FTS5 table cannot report per-row
+        // missing entries, and the rebuild indexes every game idempotently).
+        let total = lib.game_count()?;
+        lib.fts_rebuild_all()?;
+        fts = total;
+        let _ = tx.send(IndexProgress::Tick(done));
+        // The indexes are complete: clear the deferred marker so the FTS
+        // routing and the position search answer from the fresh indexes.
+        lib.finish_deferred()?;
+        Ok((positions, fts))
+    }
+
+    /// Poll the indexing job's progress channel (the frame loop's hook,
+    /// the import's twin): update the status line while running, land the
+    /// result when the worker finishes. Headless-test metric:
+    /// `index_running`.
+    fn poll_index_library(&mut self) {
+        let Some(rx) = self.index_rx.as_ref() else {
+            return;
+        };
+        let mut latest = None;
+        let mut finished = None;
+        loop {
+            match rx.try_recv() {
+                Ok(IndexProgress::Tick(done)) => latest = Some(done),
+                Ok(IndexProgress::Done { positions, fts }) => {
+                    finished = Some((positions, fts));
+                }
+                Ok(IndexProgress::Failed(e)) => {
+                    finished = Some((0, 0));
+                    self.index_status = format!("Indexing failed: {e}");
+                    self.load_error = Some(format!("Library indexing failed: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker died without reporting — surface it (the
+                    // catch_unwind wrapper makes this rare, but a hard
+                    // kill can still do it).
+                    finished = Some((0, 0));
+                    self.index_status =
+                        "Indexing failed: the worker stopped without reporting.".to_string();
+                    self.load_error = Some(
+                        "Library indexing failed: the worker stopped without reporting."
+                            .to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some(done) = latest {
+            self.index_done_this_run = done;
+            let elapsed = self.index_started.elapsed().as_secs_f64();
+            self.status =
+                format!("Indexing library … {done} game(s) indexed ({elapsed:.0}s elapsed)");
+        }
+        if let Some((positions, fts)) = finished {
+            self.index_rx = None;
+            self.index_worker = None;
+            if positions + fts > 0 || self.load_error.is_none() {
+                self.index_status =
+                    "Indexing complete — position search and header search are live.".to_string();
+                self.status = format!(
+                    "Library indexed: {positions} game(s) position-indexed, {fts} header row(s) FTS-indexed."
+                );
+            }
+        }
+    }
+
+    /// The "📊 Index library" window: the job's progress, start/stop,
+    /// close. The import stores games fast and defers the position + FTS
+    /// indexes; this window is where they get built (the farm's pattern —
+    /// progress window, durable progress, close = stop).
+    fn index_library_window(&mut self, ctx: &egui::Context) {
+        if !self.index_open {
+            return;
+        }
+        let mut close = false;
+        let mut start = false;
+        let mut stop = false;
+        let deferred = self
+            .library()
+            .map(|lib| lib.indexes_deferred())
+            .unwrap_or(false);
+        let total = self
+            .library()
+            .and_then(|lib| lib.game_count().ok())
+            .unwrap_or(0);
+        egui::Window::new("Index library")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Build the position index + the header (FTS) search index.");
+                ui.label(
+                    RichText::new(
+                        "The import stores games fast and defers the search indexes; \n\
+                     this job builds them. Position search and word-search need it.",
+                    )
+                    .weak(),
+                );
+                if deferred {
+                    ui.colored_label(egui::Color32::from_rgb(220, 160, 60), "Indexes are deferred — \nsearch results may be incomplete until this runs.");
+                } else {
+                    ui.label(RichText::new("Indexes are up to date.").strong());
+                }
+                if self.index_worker.is_some() {
+                    if total > 0 {
+                        let frac =
+                            (self.index_done_this_run as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!("{} / {total}", self.index_done_this_run)),
+                        );
+                    } else {
+                        ui.label(format!("{} game(s) indexed this run.", self.index_done_this_run));
+                    }
+                }
+                if !self.index_status.is_empty() {
+                    ui.label(RichText::new(&self.index_status).weak());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(if self.index_worker.is_some() { "Restart" } else { "Start" }).clicked() {
+                        start = true;
+                    }
+                    if self.index_worker.is_some() && ui.button("Stop").clicked() {
+                        stop = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Progress is durable — stopping loses nothing; a restart \n\
+                         resumes from what is missing.",
+                    )
+                    .weak(),
+                );
+            });
+        if start {
+            self.stop_index_library();
+            self.start_index_library();
+        }
+        if stop {
+            self.stop_index_library();
+            self.index_status = "Indexing stopped.".to_string();
+        }
+        if close {
+            // Closing the window stops the job (the worker's channel dies
+            // with it; durable progress is kept).
+            self.stop_index_library();
+            self.index_open = false;
+        }
+    }
+
+    /// Stop the indexing job (the window's Stop/Close): drop the channel —
+    /// the worker notices the dead receiver at its next tick and stops;
+    /// the committed windows' progress is durable.
+    fn stop_index_library(&mut self) {
+        self.index_rx = None;
+        self.index_worker = None;
     }
 
     /// "📚 Import as course…": import a PGN file as a spaced-repetition
@@ -2396,6 +2713,12 @@ impl App {
             self.poll_import();
             ctx.request_repaint();
         }
+        // The "📊 Index library" job's progress (the import/indexing
+        // split): poll the worker's channel every frame while it runs.
+        if self.index_rx.is_some() {
+            self.poll_index_library();
+            ctx.request_repaint();
+        }
         // Build 3: the eval farm runs while its window is open (the engine
         // is dedicated — it never fights the analysis or play channels).
         if self.farm_open {
@@ -2673,6 +2996,9 @@ impl App {
         self.farm_window(ctx);
         // The Deep-search window (Build 3: the eval threshold query).
         self.deep_search_window(ctx);
+        // The Index-library window (the import/indexing split: the
+        // deferred position + FTS indexes get built here).
+        self.index_library_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -2753,6 +3079,7 @@ impl App {
                 let mut position_search_clicked = false;
                 let mut farm_clicked = false;
                 let mut deep_search_clicked = false;
+                let mut index_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2834,6 +3161,17 @@ impl App {
                             ui.close_menu();
                         }
                         if ui
+                            .button("📊 Index library…")
+                            .on_hover_text(
+                                "Build the deferred search indexes (position + header search) \n\
+                                 — the import stores games fast and defers them",
+                            )
+                            .clicked()
+                        {
+                            index_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
                             .button("🔬 Analyze library…")
                             .on_hover_text(
                                 "Deep analysis: engine evals for every mainline position \n\
@@ -2904,6 +3242,9 @@ impl App {
                 }
                 if deep_search_clicked {
                     self.deep_search_open = true;
+                }
+                if index_clicked {
+                    self.index_open = true;
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -6313,6 +6654,40 @@ enum ImportProgress {
     Failed(String),
 }
 
+/// Games per indexing window (the "📊 Index library" job's batch size —
+/// the import's `IMPORT_BATCH` discipline: big enough to amortize the
+/// per-game work, small enough that a stop loses one window at most).
+const INDEX_BATCH: usize = 500;
+
+/// One update from the "📊 Index library" job's worker thread (the
+/// import/indexing split, user-signed-off 2026-12-29): a batch-boundary
+/// TICK (games indexed so far) or the final DONE / FAILED. The farm's
+/// pattern — own thread, own channel, the frame loop polls it.
+enum IndexProgress {
+    /// A batch committed: (games indexed so far this run).
+    Tick(usize),
+    /// The indexing finished: (positions rows written, fts rows written).
+    Done { positions: usize, fts: usize },
+    /// The indexing failed: the error message (a worker panic lands here
+    /// too — the catch_unwind wrapper reports it instead of a silent
+    /// channel disconnect).
+    Failed(String),
+}
+
+/// Format a `catch_unwind` panic payload as a message (the worker-crash
+/// fix: a panicking worker used to die SILENTLY — the channel just
+/// disconnected and the UI could only say "the worker stopped without
+/// reporting"). Now the panic itself is reported.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "the worker panicked (non-string payload)".to_string()
+    }
+}
+
 /// Build 3 (the eval farm): the fixed search depth per position. 12 is the
 /// low end of the signed-off 12–14 band — stable enough for a meaningful
 /// eval, fast enough that a 10k-game mainline farm stays within days. The
@@ -7907,7 +8282,15 @@ mod tests {
         // (driven through the filter state the same way the combos test
         // does — no frames, so the page size stays 8). The fixture's names
         // are single tokens, so the word-like query routes to FTS: the
-        // PREFIX query "W0*" matches W01..W09, not W10..W30.
+        // PREFIX query "W0*" matches W01..W09, not W10..W30. (The
+        // import/indexing split: run the index job first — the FTS index
+        // is built on demand, and the prefix token needs it.)
+        app.index_library_sync();
+        assert!(
+            app.load_error.is_none(),
+            "the index job ran: {:?}",
+            app.load_error
+        );
         app.library_filter.text = "W0*".to_string();
         app.library_rows_offset = 0;
         app.refresh_library_rows_filtered(&app.library_filter.clone());
@@ -11435,6 +11818,77 @@ mod tests {
         // Close.
         app.position_search_open = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The import/indexing split (user-signed-off 2026-12-29): the App-side
+    /// wiring of the "📊 Index library" job — a fast import defers the
+    /// indexes (the position search reports no results, the word-query
+    /// routes to LIKE), the synchronous job twin builds them, and the
+    /// guards go live again (the position search answers, the FTS routing
+    /// takes over). The window renders without panicking while the job
+    /// runs. The library-level semantics are covered by
+    /// `library::tests::import_defers_indexes_and_the_job_builds_them`.
+    #[test]
+    fn index_library_job_builds_the_deferred_indexes() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "index_library_job");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Two games with real movetext (the position phase has work to do).
+        let text: String = (1..=2)
+            .map(|i| {
+                format!(
+                    "[Event \"Idx {i}\"]\n[White \"W{i:02}\"]\n[Black \"Z\"][Result \"*\"]\n\n1.e4 e5 2.Nf3 *\n"
+                )
+            })
+            .collect();
+        let src = std::env::temp_dir().join(format!("pgnreader-idx-{}.pgn", std::process::id()));
+        std::fs::write(&src, &text).expect("write fixture");
+        app.import_to_library_sync(&src.to_string_lossy());
+        assert!(app.status.contains("2 game(s) added"), "{}", app.status);
+
+        // The indexes are deferred: the position search reports no results
+        // (the guard), and the window renders against that state.
+        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert!(lib.indexes_deferred(), "the import deferred the indexes");
+            assert!(
+                lib.find_by_position(after_e4).expect("query").is_empty(),
+                "the position search stays off while deferred"
+            );
+        }
+        app.index_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+
+        // The synchronous job twin builds the indexes (the production path
+        // spawns the same worker body on a thread).
+        app.index_library_sync();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        assert!(app.status.contains("Library indexed"), "{}", app.status);
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert!(!lib.indexes_deferred(), "the job cleared the marker");
+            let hits = lib.find_by_position(after_e4).expect("query");
+            assert_eq!(hits.len(), 2, "both games reach the position");
+            // The FTS routing is live: a word-like query answers from the
+            // index (the fixture names are single tokens).
+            let q = lib
+                .list(&crate::library::GameFilter {
+                    text: Some("w01".to_string()),
+                    ..Default::default()
+                })
+                .expect("fts query");
+            assert_eq!(q.len(), 1, "the FTS index answers now");
+        }
+        // The window still renders after the job (the completed state).
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.index_open = false;
+        std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
     }
 

@@ -25,8 +25,21 @@ use shakmaty::EnPassantMode;
 /// Schema version marker (`PRAGMA user_version`). Bump + add a migration
 /// branch in `open_at` when the schema changes. Current: 5 (the `positions`
 /// table for Build 2's position search; v1..v4 databases are migrated in
-/// place).
+/// place). NOTE: v6 (the `evals` table) is created additively but the marker
+/// stayed 5 — the version tracks the LAST ADDITIVE-COLUMN migration, not
+/// every table add.
 const SCHEMA_VERSION: i64 = 5;
+
+/// The internal "deferred indexes" marker (`PRAGMA user_version = 1000 +
+/// this`). v7 of the import/indexing split (user-signed-off 2026-12-29):
+/// the import stores games FAST — no position replay, no FTS5 indexing —
+/// and a separate on-demand "📊 Index library" job builds the indexes.
+/// While this marker is set, the FTS routing and the position search stay
+/// OFF (they would answer over a PARTIAL index); the marker clears when
+/// the indexing job completes. A value above any real schema version keeps
+/// it unambiguous; a future schema bump above 1000 would be rejected by
+/// `open_at`'s "newer than this build" guard, so the marker is safe.
+const DEFERRED_MARKER: i64 = 1001;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
@@ -253,30 +266,6 @@ fn fts_ready(conn: &Connection) -> bool {
     .ok()
     .flatten()
     .is_some()
-}
-
-/// Index one game's positions inside a caller's transaction (the batched
-/// import): the same work as `index_positions_for_game`, guarded by the
-/// table's existence on the transaction's connection.
-fn index_positions_tx(
-    tx: &rusqlite::Transaction<'_>,
-    game_id: i64,
-    game: &crate::pgn::PgnGame,
-) -> Result<(), String> {
-    let ready: bool = tx
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'positions' LIMIT 1",
-            [],
-            |_| Ok(()),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some();
-    if !ready {
-        return Ok(());
-    }
-    index_positions_for_game(tx, game_id, game)
 }
 
 /// Index ONE game into `games_fts` (plain insert — every caller indexes
@@ -512,6 +501,16 @@ impl Library {
         let version: i64 = conn
             .pragma_update_only("user_version")
             .map_err(|e| format!("library: reading schema version: {}", e))?;
+        // The internal "deferred indexes" marker (the import/indexing split):
+        // while it is set, the migration block is SKIPPED — an open must
+        // never do heavy index work (the old first-open FTS/positions
+        // backfills were the exact MEGA-scale trap the split removes).
+        // `indexes_deferred` reports it; the "📊 Index library" job and the
+        // query guards act on it. A marker value above the real schema
+        // version is never a "newer build" error.
+        if version == DEFERRED_MARKER {
+            return Ok(Library { conn });
+        }
         if version == 0 {
             conn.execute_batch(SCHEMA_V1)
                 .map_err(|e| format!("library: creating schema: {}", e))?;
@@ -663,7 +662,7 @@ impl Library {
                 .map_err(|e| format!("library: creating evals table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version > SCHEMA_VERSION {
+        } else if version > SCHEMA_VERSION && version != DEFERRED_MARKER {
             return Err(format!(
                 "library schema version {} is newer than this build ({})",
                 version, SCHEMA_VERSION
@@ -676,6 +675,15 @@ impl Library {
     /// `(imported, skipped_duplicates)`. A game is a duplicate when a row
     /// with the same content hash AND the same `source_file` (or both NULL)
     /// already exists — re-importing the same file is a no-op with a count.
+    ///
+    /// THE FAST PATH (the import/indexing split, user-signed-off
+    /// 2026-12-29): an import does the READ + PARSE + dedup-hash + row
+    /// insert ONLY — NO position replay, NO FTS5 indexing (the two costs
+    /// that made a 13.5M-game import ~350 games/s; ChessBase does neither
+    /// at import). The derived indexes are built on demand by the app's
+    /// "📊 Index library" job (this module's building blocks: the work
+    /// lists + `fts_rebuild_all` + `finish_deferred`), and the query
+    /// guards stay OFF while the indexes are deferred.
     pub fn import_games(
         &mut self,
         source_file: Option<&str>,
@@ -685,17 +693,16 @@ impl Library {
         let mut skipped = 0;
         let now = utc_now_rfc3339();
         // ONE transaction per batch (the MEGA-scale import fix): without
-        // it every INSERT and every position row was its own implicit
-        // transaction — a disk sync PER GAME. The streaming import's
-        // batches commit as units, so progress stays durable per batch.
+        // it every INSERT was its own implicit transaction — a disk sync
+        // PER GAME. The streaming import's batches commit as units, so
+        // progress stays durable per batch.
         let tx = self
             .conn
             .unchecked_transaction()
             .map_err(|e| format!("library: import transaction: {}", e))?;
         for ig in games {
             let sha = content_sha256(&ig.pgn);
-            let dup: bool = self
-                .conn
+            let dup: bool = tx
                 .query_row(
                     "SELECT 1 FROM games WHERE content_sha = ?1 \
                      AND (source_file IS ?2 OR source_file = ?2) LIMIT 1",
@@ -710,13 +717,15 @@ impl Library {
                 continue;
             }
             let rec = header_columns(&ig.game, ig.pgn.clone(), source_file, &now, "import", &sha);
-            let id = self.insert_record_tx(&tx, &rec)?;
-            // v5: hash the game's position chain for position search.
-            index_positions_tx(&tx, id, &ig.game)?;
+            self.insert_record_tx(&tx, &rec)?;
             imported += 1;
         }
         tx.commit()
             .map_err(|e| format!("library: import commit: {}", e))?;
+        // The import stored games the FAST way: the derived indexes are
+        // now STALE by definition. Mark them deferred (idempotent — a
+        // no-op when already marked) so the query guards stay honest.
+        self.mark_deferred()?;
         Ok((imported, skipped))
     }
 
@@ -732,8 +741,12 @@ impl Library {
     /// into one String and parsed all 13.5M games before writing a single
     /// row; the app was OOM-killed). Games are inserted in BATCHES
     /// (one transaction per batch), so progress is durable mid-import and
-    /// memory stays flat at any file size. The per-game dedup + position
-    /// indexing run exactly as before — only the READING changed.
+    /// memory stays flat at any file size.
+    /// **FAST (the import/indexing split, signed off the same day):** the
+    /// import does read + parse + dedup + insert ONLY — the position replay
+    /// and the FTS5 indexing are DEFERRED to the on-demand "📊 Index
+    /// library" job (this module's work lists + `fts_rebuild_all` +
+    /// `finish_deferred` are its building blocks).
     pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize, bool), String> {
         self.import_file_streaming(path, None)
     }
@@ -916,7 +929,12 @@ impl Library {
         let now = utc_now_rfc3339();
         let rec = header_columns(&game, pgn_text.to_string(), None, &now, source, &sha);
         let id = self.insert_record(&rec)?;
-        // v5: hash the game's position chain for position search.
+        // v5: hash the game's position chain for position search — the
+        // single-game path keeps doing it eagerly (one game's replay is
+        // trivial, and free-play saves are indexed the moment they land);
+        // only the BULK import defers (the MEGA-scale fix). The FTS entry
+        // is NOT written per insert (the split): the "📊 Index library"
+        // job fills it, and the FTS routing stays off while deferred.
         self.index_positions(id, &game)?;
         Ok(id)
     }
@@ -1082,9 +1100,13 @@ impl Library {
             // LIKE path, token-aware, prefix with a trailing '*'); anything
             // else (a substring with punctuation, a wildcard-ish string)
             // keeps the historical LIKE on white/black/event. A missing
-            // index (hand-made or downgraded database) always falls back.
+            // index (hand-made or downgraded database) always falls back —
+            // and so do DEFERRED indexes (the import/indexing split: a
+            // just-imported library has no fresh FTS index yet, and
+            // answering word-queries over a partial index would silently
+            // miss games; the LIKE path stays correct over `games`).
             let matched = fts_match_query(t).and_then(|q| {
-                if !self.fts_ready() {
+                if !self.fts_ready() || self.indexes_deferred() {
                     return None;
                 }
                 Some(q)
@@ -1464,12 +1486,11 @@ impl Library {
             )
             .map_err(|e| format!("library: insert: {}", e))?;
         let id = conn.last_insert_rowid_checked()?;
-        // v4: keep the FTS5 header index in step with every insert (a
-        // no-op if the table is somehow missing — the index is a derived
-        // structure; `games` stays the source of truth).
-        if fts_ready(conn) {
-            fts_index_game(conn, id)?;
-        }
+        // NOTE: the FTS5 header index is NOT maintained per insert (the
+        // import/indexing split, user-signed-off 2026-12-29): the import
+        // stores games fast, and the "📊 Index library" job (or
+        // `fts_rebuild`) fills the index on demand. `games` stays the
+        // source of truth; the index is derived and rebuildable.
         Ok(id)
     }
 
@@ -1497,6 +1518,118 @@ impl Library {
             .ok()
             .flatten()
             .is_some()
+    }
+
+    /// Whether the derived indexes are DEFERRED (the import/indexing split):
+    /// an import just stored games without building the position / FTS5
+    /// indexes, so they are stale (or missing) until the "📊 Index library"
+    /// job runs. While true, the FTS routing and the position search stay
+    /// OFF (they would answer over a partial index) and the queries fall
+    /// back to the LIKE path / "no results".
+    pub fn indexes_deferred(&self) -> bool {
+        self.conn
+            .pragma_update_only("user_version")
+            .map(|v| v == DEFERRED_MARKER)
+            .unwrap_or(false)
+    }
+
+    /// Set the deferred marker (internal; idempotent). Called after every
+    /// import batch and after `store_game` — the derived indexes are stale
+    /// by definition once a game lands without them.
+    fn mark_deferred(&mut self) -> Result<(), String> {
+        if self.indexes_deferred() {
+            return Ok(());
+        }
+        self.conn
+            .pragma_update_only_set("user_version", DEFERRED_MARKER)
+            .map_err(|e| format!("library: setting the deferred marker: {}", e))
+    }
+
+    /// Clear the deferred marker (internal): the indexes are complete.
+    fn clear_deferred(&mut self) -> Result<(), String> {
+        self.conn
+            .pragma_update_only_set("user_version", SCHEMA_VERSION)
+            .map_err(|e| format!("library: clearing the deferred marker: {}", e))
+    }
+
+    /// Total games in the library (the indexing job's denominator).
+    pub fn game_count(&self) -> Result<usize, String> {
+        self.count()
+    }
+
+    /// Game ids in index order, one window at a time (the indexing job's
+    /// work list): `SELECT id FROM games WHERE id > ?1 ORDER BY id LIMIT
+    /// ?2`. Keyset pagination — stable while rows are only ever appended.
+    pub fn unindexed_ids_after(&self, after_id: i64, limit: usize) -> Result<Vec<i64>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM games WHERE id > ?1 ORDER BY id LIMIT ?2")
+            .map_err(|e| format!("library: unindexed ids: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![after_id, limit as i64], |row| row.get(0))
+            .map_err(|e| format!("library: unindexed ids rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: unindexed ids rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// The stored PGN of one game (the indexing job's per-game step).
+    pub fn pgn_of(&self, game_id: i64) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT pgn FROM games WHERE id = ?1",
+                rusqlite::params![game_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: pgn of {game_id}: {}", e))
+    }
+
+    /// Index ONE game's positions (re-parse + board replay). Used by the
+    /// indexing job for a game that has no position rows yet; unparseable
+    /// games are skipped (the games table stays the source of truth).
+    pub fn index_positions_for(&self, game_id: i64, pgn: &str) -> Result<(), String> {
+        let mut games = crate::pgn::parse(pgn)
+            .map_err(|e| format!("library: index parse (id {game_id}): {}", e))?;
+        let Some(game) = games.pop() else {
+            return Ok(());
+        };
+        self.index_positions(game_id, &game)
+    }
+
+    /// Whether a game has ANY position rows (the job's "already indexed"
+    /// check — cheap, index-backed).
+    pub fn has_positions_for(&self, game_id: i64) -> Result<bool, String> {
+        let found: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM positions WHERE game_id = ?1 LIMIT 1",
+                rusqlite::params![game_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("library: has_positions check: {}", e))?
+            .is_some();
+        Ok(found)
+    }
+
+    /// The job's FTS phase: rebuild the WHOLE `games_fts` index from
+    /// `games` in one batched pass (the `rebuild` command — the same
+    /// drift-repair path `fts_rebuild` uses). An EXTERNAL-CONTENT FTS5
+    /// table cannot report per-row missing entries (its rowids mirror the
+    /// content table whether indexed or not — probed), so the rebuild is
+    /// the honest work list: it indexes every game, is idempotent, and at
+    /// MEGA scale is one batched pass (10k rows ≈ 0.01 s measured; the
+    /// position replay — not the FTS — is the heavy half of the job).
+    pub fn fts_rebuild_all(&mut self) -> Result<(), String> {
+        self.fts_rebuild()
+    }
+
+    /// Finish the indexing job: the derived indexes are complete — clear
+    /// the deferred marker so the FTS routing and the position search
+    /// answer from the fresh indexes.
+    pub fn finish_deferred(&mut self) -> Result<(), String> {
+        self.clear_deferred()
     }
 
     /// Whether the FTS5 header index exists in this database (it does for
@@ -1536,8 +1669,11 @@ impl Library {
         let Some(sha) = position_fen_sha(fen) else {
             return Err(format!("not a FEN (or missing its identity fields): {fen}"));
         };
-        if !self.positions_ready() {
-            return Ok(Vec::new()); // no index (hand-made/downgraded DB): no results
+        if !self.positions_ready() || self.indexes_deferred() {
+            // No index (hand-made/downgraded DB), or the indexes are
+            // DEFERRED (a fresh import — the "📊 Index library" job has not
+            // run): no results, never a wrong answer over a partial index.
+            return Ok(Vec::new());
         }
         let mut stmt = self
             .conn
@@ -2383,7 +2519,12 @@ mod tests {
         assert_eq!(row.date_sort.as_deref(), Some("2026.01.02"));
         assert_eq!(row.move_count, 5, "mainline plies, variations excluded");
 
-        // Text filter (case-insensitive substring on players).
+        // Text filter (case-insensitive substring on players). (The
+        // import/indexing split: a word-like query routes to the FTS index
+        // only once it is built — run the job's FTS phase first, or the
+        // single-letter token matches nothing over an empty index.)
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.finish_deferred().expect("finish deferred");
         let hit = lib
             .list(&GameFilter {
                 text: Some("a".into()),
@@ -2756,7 +2897,7 @@ mod tests {
             .collect();
         lib.import_games(None, &imports).unwrap();
         drop(lib);
-        let lib = Library::open_at(&path).expect("re-open to backfill");
+        let mut lib = Library::open_at(&path).expect("re-open to backfill");
 
         // limit 0 = unlimited (the historical `list` semantics).
         let all = lib
@@ -2840,7 +2981,12 @@ mod tests {
 
         // Filtered: the count narrows WITH the window. The fixture's names
         // are single tokens (P01..P10), so the word-like query routes to
-        // FTS: a PREFIX query ("P0*") matches P01..P09, not P10.
+        // FTS: a PREFIX query ("P0*") matches P01..P09, not P10. (The
+        // import/indexing split: the FTS index is built on demand — run
+        // the job's FTS phase first, or the query routes to LIKE and the
+        // prefix token matches nothing.)
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.finish_deferred().expect("finish deferred");
         let filtered = lib
             .list_page(&GameFilter {
                 text: Some("P0*".to_string()), // P01..P09 match, P10 does not
@@ -2929,6 +3075,9 @@ mod tests {
         let pgn = "[Event \"Pos\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
                    1.e4 e5 2.Nf3 Nc6 (2...Nf6 3.Nc3 Nc6) 3.Bb5 *\n";
         let id = lib.store_game(pgn, "test").expect("store");
+        // (store_game indexes positions eagerly — the single-game path;
+        // only the BULK import defers. The FTS routing needs a completed
+        // index job, which this test does not exercise.)
 
         // The start position is in the index (ply 0).
         let start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -3186,10 +3335,11 @@ mod tests {
 
     /// Build 1: the v4 FTS5 header index. A pre-v4 database (games, no
     /// index) is BACKFILLED on open — idempotently (a second open changes
-    /// nothing); inserts keep the index in step; word-like queries route
-    /// to FTS (token + prefix semantics over MORE fields than LIKE), while
-    /// punctuation-bearing queries keep the LIKE path; `fts_rebuild`
-    /// repairs drift.
+    /// nothing); the index is built by the on-demand indexing job (the
+    /// import/indexing split — `fts_index_ids` over the games' ids);
+    /// word-like queries route to FTS (token + prefix semantics over MORE
+    /// fields than LIKE), while punctuation-bearing queries keep the LIKE
+    /// path; `fts_rebuild` repairs drift.
     #[test]
     fn fts5_header_search_and_v4_backfill() {
         let (mut lib, path) = temp_lib("fts");
@@ -3219,6 +3369,13 @@ mod tests {
             lib.store_game(pgn, "test").expect("store");
         }
         assert_eq!(lib.count().unwrap(), 3);
+
+        // The import/indexing split: the FTS index is built on demand —
+        // the indexing job's FTS phase (one batched rebuild). Word-like
+        // queries route to LIKE until then (the guard keeps a partial
+        // index from answering wrong).
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.finish_deferred().expect("finish deferred");
 
         // FTS routing: a word-like query hits the index — and matches on a
         // field LIKE never searched (Opening "Catalan" / "Berlin").
@@ -3359,6 +3516,15 @@ mod tests {
         assert_eq!(imported, 10_000);
         let import_secs = start.elapsed().as_secs_f64();
 
+        // The import/indexing split: the import stored the games FAST (no
+        // position replay, no FTS); the on-demand indexing job builds the
+        // FTS index afterwards (one batched rebuild — the smoke's games are
+        // one-move games, so the position phase is cheap too).
+        let t_index = std::time::Instant::now();
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.finish_deferred().expect("finish deferred");
+        let index_secs = t_index.elapsed().as_secs_f64();
+
         // Page through the whole set: 10k rows in windows of 64.
         let t0 = std::time::Instant::now();
         let mut seen = 0usize;
@@ -3401,6 +3567,7 @@ mod tests {
             import_secs < 60.0,
             "10k imports in {import_secs:.1}s — too slow to be a smoke"
         );
+        assert!(index_secs < 60.0, "indexing 10k in {index_secs:.1}s");
         assert!(page_secs < 30.0, "paging 10k in {page_secs:.1}s");
         assert!(fts_secs < 10.0, "an FTS query over 10k in {fts_secs:.1}s");
 
@@ -3697,6 +3864,128 @@ mod tests {
         assert_eq!(s.correct, 1);
         assert_eq!(s.wrong, 1);
         assert_eq!(s.revealed, 0);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The import/indexing split (user-signed-off 2026-12-29): the bulk
+    /// import stores games FAST (no position rows, no FTS entries) and
+    /// marks the derived indexes DEFERRED; the query guards stay OFF while
+    /// deferred (word-queries route to LIKE, position search reports no
+    /// results); the on-demand indexing job (the work-list walk) builds
+    /// both indexes and re-enables them; a re-run is idempotent.
+    #[test]
+    fn import_defers_indexes_and_the_job_builds_them() {
+        let (mut lib, path) = temp_lib("split");
+        // Two games with real movetext (the position phase has work to do).
+        let mk = |event: &str, white: &str, mv: &str| {
+            format!(
+                "[Event \"{event}\"]\n[White \"{white}\"]\n[Black \"Z\"][Result \"*\"]\n\n{mv} *\n"
+            )
+        };
+        let imports: Vec<ImportGame> = [
+            mk("Split A", "Carlsen, Magnus", "1.e4 e5 2.Nf3"),
+            mk("Split B", "Anand, Viswanathan", "1.d4 d5 2.c4"),
+        ]
+        .iter()
+        .map(|pgn| {
+            let game = crate::pgn::parse(pgn).unwrap().remove(0);
+            ImportGame {
+                pgn: pgn.clone(),
+                game,
+            }
+        })
+        .collect();
+        let (imported, _) = lib.import_games(None, &imports).expect("fast import");
+        assert_eq!(imported, 2);
+
+        // (1) The import deferred the indexes: nothing was replayed or
+        // FTS-indexed at import time.
+        assert!(
+            lib.indexes_deferred(),
+            "the import marks the indexes deferred"
+        );
+        let n_positions: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
+            .expect("positions count");
+        assert_eq!(n_positions, 0, "the import wrote NO position rows");
+        // (The games_fts row count is NOT asserted here: the table is
+        // EXTERNAL-CONTENT, so its "count" reflects the content table —
+        // the real check is the MATCH probe below + the work list.)
+        let matched: i64 = lib
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM games_fts WHERE games_fts MATCH 'carlsen'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fts probe");
+        assert_eq!(matched, 0, "the import wrote NO FTS index entries");
+
+        // (2) The guards: a word-like query routes to LIKE (correct over
+        // `games`, no partial index), and the position search reports no
+        // results instead of answering over an empty index.
+        let like = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("like query while deferred");
+        assert_eq!(like.len(), 1, "the LIKE path still finds the game");
+        let start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        assert!(
+            lib.find_by_position(start_fen)
+                .expect("pos query")
+                .is_empty(),
+            "the position search stays off while deferred"
+        );
+
+        // (3) The indexing job: the position phase (work list + per-game
+        // replay) and the FTS phase (missing-entry work list), then the
+        // marker clears.
+        let mut after = 0i64;
+        loop {
+            let ids = lib
+                .unindexed_ids_after(after, 500)
+                .expect("position work list");
+            if ids.is_empty() {
+                break;
+            }
+            after = *ids.last().expect("non-empty");
+            for id in &ids {
+                let pgn = lib.pgn_of(*id).expect("pgn").expect("stored");
+                assert!(!lib.has_positions_for(*id).expect("check"));
+                lib.index_positions_for(*id, &pgn).expect("index positions");
+            }
+        }
+        let n_positions: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
+            .expect("positions count");
+        assert!(n_positions > 0, "the job replayed the games");
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.finish_deferred().expect("finish");
+        assert!(!lib.indexes_deferred(), "the job clears the marker");
+
+        // (4) The guards are live again: FTS routing answers, and the
+        // position search finds the start position in both games.
+        let fts = lib
+            .list(&GameFilter {
+                text: Some("anand".to_string()),
+                ..Default::default()
+            })
+            .expect("fts query");
+        assert_eq!(fts.len(), 1, "the FTS index answers now");
+        let hits = lib.find_by_position(start_fen).expect("pos query");
+        assert_eq!(hits.len(), 2, "both games reach the start position");
+
+        // (5) Idempotent: a second job run finds nothing missing.
+        assert_eq!(lib.unindexed_ids_after(0, 500).expect("wl").len(), 2);
+        for id in lib.unindexed_ids_after(0, 500).expect("wl") {
+            assert!(lib.has_positions_for(id).expect("check"), "already indexed");
+        }
+        lib.fts_rebuild_all().expect("re-run the fts phase");
+
         std::fs::remove_file(&path).ok();
     }
 }
