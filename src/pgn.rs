@@ -471,6 +471,36 @@ fn token_number(tok: &str) -> Option<(u32, bool)> {
     Some((num.parse().ok()?, black))
 }
 
+/// Read a PGN file's text with a LATIN-1 FALLBACK (the encoding-gap fix,
+/// user-signed-off 2026-12-29): real-world collections are full of stray
+/// non-UTF-8 bytes (a 35k-game KingBase part had 10 Latin-1 `í` bytes in
+/// Icelandic place names — the whole file was refused). When the strict
+/// UTF-8 read fails, the bytes are re-read and decoded as Latin-1 (every
+/// byte 0x00-0xFF maps to a character, so it NEVER fails); non-ASCII
+/// names may then show oddly (mojibake), which the caller reports. A
+/// genuine I/O error (missing file, permissions) is still an error — only
+/// the ENCODING failure falls back.
+pub fn read_file_tolerant(path: &std::path::Path) -> Result<(String, bool), String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok((text, false)),
+        Err(e) => {
+            // `InvalidData` is what `read_to_string` returns for a UTF-8
+            // violation; anything else (NotFound, PermissionDenied) stays
+            // an error.
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                let bytes = std::fs::read(path)
+                    .map_err(|e2| format!("cannot read {}: {}", path.display(), e2))?;
+                // Latin-1: byte == code point, total and lossless at the
+                // byte level.
+                let text = bytes.iter().map(|&b| b as char).collect();
+                Ok((text, true))
+            } else {
+                Err(format!("cannot read {}: {}", path.display(), e))
+            }
+        }
+    }
+}
+
 /// Parse a (possibly multi-game) PGN string into games.
 pub fn parse(text: &str) -> Result<Vec<PgnGame>, String> {
     let mut p = Parser::new(text);

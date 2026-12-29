@@ -1889,11 +1889,20 @@ impl App {
             None => Err("cannot resolve the library path".to_string()),
         };
         match result {
-            Ok((imported, skipped)) => {
+            Ok((imported, skipped, latin1)) => {
                 self.status = format!(
                     "Library: {} game(s) added, {} duplicate(s) skipped.",
                     imported, skipped
                 );
+                if latin1 {
+                    // The encoding-gap fix: the file was not valid UTF-8 and
+                    // was decoded as Latin-1 — say so (non-ASCII names may
+                    // show oddly).
+                    self.status.push_str(
+                        "  (file is not UTF-8 — decoded as Latin-1; \
+                         non-ASCII names may show oddly)",
+                    );
+                }
                 // Keep an open Library-mode panel in sync with the import
                 // (re-query with the CURRENT filter state).
                 if self.games_source == GamesSource::Library {
@@ -1917,11 +1926,17 @@ impl App {
             None => Err("cannot resolve the library path".to_string()),
         };
         match result {
-            Ok((imported, skipped, scheduled)) => {
+            Ok((imported, skipped, scheduled, latin1)) => {
                 self.status = format!(
                     "Course: {} game(s) added, {} duplicate(s) skipped, {} line(s) scheduled for review.",
                     imported, skipped, scheduled
                 );
+                if latin1 {
+                    self.status.push_str(
+                        "  (file is not UTF-8 — decoded as Latin-1; \
+                         non-ASCII names may show oddly)",
+                    );
+                }
                 if self.games_source == GamesSource::Library {
                     let state = self.library_filter.clone();
                     self.refresh_library_rows_filtered(&state);
@@ -1970,10 +1985,20 @@ impl App {
     }
 
     fn load_path(&mut self, path: &str) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+        // The tolerant read (Latin-1 fallback — the encoding-gap fix):
+        // real-world PGN collections carry stray non-UTF-8 bytes; the
+        // fallback loads them anyway and the status line says so.
+        match crate::pgn::read_file_tolerant(std::path::Path::new(path)) {
+            Ok((text, latin1)) => {
                 self.pgn_text = text.clone();
                 self.load_text(&text);
+                if latin1 {
+                    self.status = format!(
+                        "{}  (file is not UTF-8 — decoded as Latin-1; \
+                         non-ASCII names may show oddly)",
+                        self.status
+                    );
+                }
             }
             Err(e) => self.load_error = Some(format!("cannot read {}: {}", path, e)),
         }

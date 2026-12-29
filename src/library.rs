@@ -667,9 +667,14 @@ impl Library {
 
     /// Parse + import every game of one PGN file on disk. Convenience over
     /// [`Library::import_games`] for the "Add to library…" action.
-    pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize), String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    /// Returns `(imported, skipped, latin1_fallback)` — the flag tells the
+    /// caller the file was NOT valid UTF-8 and was decoded as Latin-1 (the
+    /// encoding-gap fix; non-ASCII names may show oddly).
+    pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize, bool), String> {
+        // The tolerant read (Latin-1 fallback — the encoding-gap fix):
+        // real-world collections carry stray non-UTF-8 bytes; the fallback
+        // keeps them importable (the caller reports the mojibake risk).
+        let (text, latin1) = crate::pgn::read_file_tolerant(path)?;
         let games = crate::pgn::parse(&text)?;
         if games.is_empty() {
             return Err(format!("no games found in {}", path.display()));
@@ -680,7 +685,8 @@ impl Library {
             .zip(games)
             .map(|(pgn, game)| ImportGame { pgn, game })
             .collect();
-        self.import_games(Some(&path_str), &imports)
+        let (imported, skipped) = self.import_games(Some(&path_str), &imports)?;
+        Ok((imported, skipped, latin1))
     }
 
     /// Import a PGN file as a COURSE (spaced repetition): every game goes
@@ -693,9 +699,9 @@ impl Library {
     /// are skipped). Idempotent: re-importing re-upserts the same lines
     /// (existing schedules are preserved — `upsert_line` never touches the
     /// schedule columns).
-    pub fn import_as_course(&mut self, path: &Path) -> Result<(usize, usize, usize), String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    pub fn import_as_course(&mut self, path: &Path) -> Result<(usize, usize, usize, bool), String> {
+        // The tolerant read (Latin-1 fallback — see `import_file`).
+        let (text, latin1) = crate::pgn::read_file_tolerant(path)?;
         let games = crate::pgn::parse(&text)?;
         if games.is_empty() {
             return Err(format!("no games found in {}", path.display()));
@@ -746,7 +752,7 @@ impl Library {
             self.upsert_line(game_id, &sans)?;
             scheduled += 1;
         }
-        Ok((imported, skipped, scheduled))
+        Ok((imported, skipped, scheduled, latin1))
     }
 
     /// Store one game from its original PGN text (free play / annotations).
@@ -2008,6 +2014,61 @@ mod tests {
         (lib, path)
     }
 
+    /// The encoding-gap fix (user-signed-off 2026-12-29): a PGN file with
+    /// stray NON-UTF-8 bytes (the real-world case: Latin-1 `í` in Icelandic
+    /// place names — a 35k-game KingBase part had 10 of them) IMPORTS and
+    /// PARSES through the Latin-1 fallback, with the flag set; a valid
+    /// UTF-8 file imports with the flag clear; a missing file is still an
+    /// error (only the ENCODING failure falls back).
+    #[test]
+    fn latin1_fallback_imports_non_utf8_pgn() {
+        let (mut lib, path) = temp_lib("latin1");
+        // A game whose White tag carries a Latin-1 `í` (0xED) — invalid
+        // UTF-8 on its own.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"[Event \"T\"]\n[White \"Hoyv");
+        bytes.push(0xED); // í in Latin-1
+        bytes.extend_from_slice(b"ik\"]\n[Black \"Z\"]\n[Result \"*\"]\n\n1.e4 *\n");
+        let src = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-latin1-{}.pgn",
+            std::process::id()
+        ));
+        std::fs::write(&src, &bytes).expect("write fixture");
+
+        // The import SUCCEEDS (the fallback), the flag is set, and the game
+        // parses with the mojibake name intact (byte-preserving).
+        let (imported, skipped, latin1) = lib.import_file(&src).expect("latin1 import");
+        assert_eq!((imported, skipped), (1, 0));
+        assert!(latin1, "the fallback flag is set");
+        let row = lib.list(&GameFilter::default()).expect("list").remove(0);
+        assert!(
+            row.white.contains('\u{ed}'),
+            "the byte survived: {}",
+            row.white
+        );
+
+        // A VALID UTF-8 file: imports with the flag CLEAR (the fallback
+        // never fires on clean input).
+        let src2 = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-latin1-utf8-{}.pgn",
+            std::process::id()
+        ));
+        std::fs::write(&src2, ONE_GAME).expect("write utf8 fixture");
+        let (_i, _s, latin1) = lib.import_file(&src2).expect("utf8 import");
+        assert!(!latin1, "clean UTF-8 does not trigger the fallback");
+
+        // A missing file is still an error (only the encoding falls back).
+        let missing = std::env::temp_dir().join("pgnreader-lib-test-latin1-missing.pgn");
+        assert!(
+            lib.import_file(&missing).is_err(),
+            "a missing file is an error"
+        );
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&src2).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn store_load_export_roundtrip() {
         let (mut lib, path) = temp_lib("roundtrip");
@@ -2045,17 +2106,17 @@ mod tests {
         let src = std::env::temp_dir().join("pgnreader-lib-test-import.pgn");
         std::fs::write(&src, ONE_GAME).expect("write fixture");
 
-        let (imported, skipped) = lib.import_file(&src).expect("import 1");
+        let (imported, skipped, _l) = lib.import_file(&src).expect("import 1");
         assert_eq!((imported, skipped), (1, 0));
         // Same file again: everything skipped.
-        let (imported, skipped) = lib.import_file(&src).expect("import 2");
+        let (imported, skipped, _l) = lib.import_file(&src).expect("import 2");
         assert_eq!((imported, skipped), (0, 1));
         assert_eq!(lib.count().unwrap(), 1);
 
         // Different source file, same content: NOT a dup (source_file differs).
         let src2 = std::env::temp_dir().join("pgnreader-lib-test-import2.pgn");
         std::fs::write(&src2, ONE_GAME).expect("write fixture 2");
-        let (imported, skipped) = lib.import_file(&src2).expect("import 3");
+        let (imported, skipped, _l) = lib.import_file(&src2).expect("import 3");
         assert_eq!((imported, skipped), (1, 0));
         assert_eq!(lib.count().unwrap(), 2);
 
@@ -2304,7 +2365,7 @@ mod tests {
         let src = std::env::temp_dir().join("pgnreader-lib-test-course.pgn");
         std::fs::write(&src, &two_games).expect("write fixture");
 
-        let (imported, skipped, scheduled) = lib.import_as_course(&src).expect("course import");
+        let (imported, skipped, scheduled, _l) = lib.import_as_course(&src).expect("course import");
         assert_eq!(
             (imported, skipped, scheduled),
             (2, 0, 1),
@@ -2324,7 +2385,7 @@ mod tests {
         // Re-import: games dedup (skipped), the SAME line is re-upserted
         // (no duplicate row), and a review's schedule survives.
         lib.review_line(&row.line_hash, true).expect("review");
-        let (imported2, skipped2, scheduled2) = lib.import_as_course(&src).expect("re-import");
+        let (imported2, skipped2, scheduled2, _l) = lib.import_as_course(&src).expect("re-import");
         assert_eq!((imported2, skipped2, scheduled2), (0, 2, 1));
         assert_eq!(lib.count().unwrap(), 2, "no duplicate games");
         // One line row still (the re-upsert kept the schedule).
@@ -3122,7 +3183,7 @@ mod tests {
         let (mut lib, path) = temp_lib("examples");
         let src = std::env::temp_dir().join("pgnreader-lib-test-examples.pgn");
         std::fs::write(&src, text).expect("write");
-        let (imported, skipped) = lib.import_file(&src).expect("import");
+        let (imported, skipped, _l) = lib.import_file(&src).expect("import");
         assert_eq!((imported, skipped), (parsed.len(), 0));
         for row in lib.list(&GameFilter::default()).expect("list") {
             let g = lib.load_game(row.id).expect("load each");
@@ -3161,7 +3222,7 @@ mod tests {
             return;
         }
         let (mut lib, path) = temp_lib("course");
-        let (imported, skipped) = lib
+        let (imported, skipped, _l) = lib
             .import_file(std::path::Path::new(course))
             .expect("import course file");
         let parsed = crate::pgn::parse(&std::fs::read_to_string(course).unwrap()).unwrap();
@@ -3170,7 +3231,7 @@ mod tests {
         assert_eq!(lib.count().unwrap(), parsed.len());
 
         // Re-import: everything is a duplicate, nothing stored twice.
-        let (imported2, skipped2) = lib
+        let (imported2, skipped2, _l) = lib
             .import_file(std::path::Path::new(course))
             .expect("re-import course file");
         assert_eq!((imported2, skipped2), (0, parsed.len()));
@@ -3202,7 +3263,7 @@ mod tests {
             return;
         }
         let (mut lib, path) = temp_lib("course-as-course");
-        let (imported, skipped, scheduled) = lib
+        let (imported, skipped, scheduled, _l) = lib
             .import_as_course(std::path::Path::new(course))
             .expect("course import");
         let parsed = crate::pgn::parse(&std::fs::read_to_string(course).unwrap()).unwrap();
@@ -3220,7 +3281,7 @@ mod tests {
 
         // Re-import: games dedup, the SAME lines are re-upserted (no
         // duplicate rows), schedules preserved.
-        let (imported2, skipped2, scheduled2) = lib
+        let (imported2, skipped2, scheduled2, _l) = lib
             .import_as_course(std::path::Path::new(course))
             .expect("re-import");
         assert_eq!((imported2, skipped2), (0, parsed.len()));
