@@ -5893,10 +5893,15 @@ fn move_button(
     // must never fight a stronger signal). Paint-only: no size, rect or
     // layout change anywhere.
     if !active && cell.comment.is_none() && tutor_line.contains(&cell.node) {
+        // Desaturated warm tone in the app's amber family (the comment
+        // tints are (244,196,92) dark / (176,122,8) light): the tutor
+        // tint sits a few steps toward grey on the same hue, so it
+        // reads as "a different, quieter annotation" rather than a new
+        // color language. Tuned 2026-12-29 (user: match the amber).
         let tutor_color = if ui.visuals().dark_mode {
-            Color32::from_rgb(140, 200, 150) // soft green
+            Color32::from_rgb(196, 172, 132) // muted amber-tan
         } else {
-            Color32::from_rgb(30, 110, 45) // deep green
+            Color32::from_rgb(148, 116, 70) // desaturated warm brown
         };
         text = text.color(tutor_color);
     }
