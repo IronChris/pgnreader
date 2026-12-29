@@ -694,6 +694,13 @@ pub struct App {
     /// Nf3 — retry or Show"), cleared when the session ends or the next
     /// guess lands. Headless-test metric: `tutor_feedback`.
     tutor_feedback: Option<String>,
+    /// Whether `tutor_complete_status` has already fired for the CURRENT
+    /// session. The per-frame completion net (see `update_with`) must
+    /// announce ONCE — the status is transient and the spaced-repetition
+    /// schedule must not be re-written every frame. Reset when a session
+    /// starts or stops; a retreat re-arms it (the session un-completes,
+    /// and re-completing announces again).
+    tutor_complete_announced: bool,
     /// Headless-test metric: true while the engine is thinking about its
     /// play move (a play request is pending for the current FEN).
     pub play_thinking: bool,
@@ -769,6 +776,7 @@ impl App {
             sideline_quiz_roots: Vec::new(),
             sideline_quiz_rects: Vec::new(),
             sideline_hidden: 0,
+            tutor_complete_announced: false,
             sideline_focus_rect: None,
             sidelines_expanded: saved.sidelines_expanded,
             sideline_depth: saved.sideline_depth,
@@ -1241,6 +1249,7 @@ impl App {
         session.set_line_nodes(chain);
         self.tutor = Some(session);
         self.tutor_feedback = None;
+        self.tutor_complete_announced = false;
         // Spaced-repetition identity: when the game came from the LIBRARY,
         // capture its row id + the line's hash so a completed session can
         // be scheduled (schema v3's `lines` table). A File-mode game has
@@ -1326,6 +1335,7 @@ impl App {
         session.set_line_nodes(line_nodes);
         self.tutor = Some(session);
         self.tutor_feedback = None;
+        self.tutor_complete_announced = false;
         // Spaced-repetition identity: the variation's line schedules under
         // the game's library id (Library source only).
         self.tutor_line = if self.games_source == GamesSource::Library {
@@ -1446,6 +1456,7 @@ impl App {
         self.tutor = None;
         self.tutor_line = None;
         self.tutor_feedback = None;
+        self.tutor_complete_announced = false;
         self.status = "Tutor mode ended.".to_string();
     }
 
@@ -1496,6 +1507,13 @@ impl App {
         if !session.is_complete() {
             return;
         }
+        // One-shot per session (the retreat path re-arms): the status is
+        // transient and the spaced-repetition schedule must not be
+        // re-written on every frame of the per-frame completion net.
+        if self.tutor_complete_announced {
+            return;
+        }
+        self.tutor_complete_announced = true;
         let (correct, total) = session.score();
         let pct = (correct * 100).checked_div(total).unwrap_or(0);
         // Spaced repetition: register/review the line when it is
@@ -1810,6 +1828,7 @@ impl App {
         self.tutor = None;
         self.tutor_line = None;
         self.tutor_feedback = None;
+        self.tutor_complete_announced = false;
         if let Some(game) = self.games.get(self.game_index) {
             match BoardState::from_game(game) {
                 Ok(b) => {
@@ -2048,10 +2067,18 @@ impl App {
                         self.tutor_feedback = None;
                         self.tutor_sync_cursor();
                     }
+                    if retreat && self.tutor_complete_announced {
+                        // The session un-completed (a retreated ply is
+                        // guessable again): re-arm the one-shot completion
+                        // announcement so re-completing it announces again.
+                        self.tutor_complete_announced = false;
+                    }
                     if reveal_done {
                         // Completion (incl. the spaced-repetition
                         // scheduling) is handled in one place — the
                         // reveal path used to duplicate the status text.
+                        // (The per-frame net below is the backstop for any
+                        // settle path that misses these hooks.)
                         self.tutor_complete_status();
                     }
                     if let Some(board) = self.board.as_mut() {
@@ -2192,6 +2219,25 @@ impl App {
             self.tutor_nearest_sideline();
         }
 
+        // The completion net (user-signed-off 2026-12-29, "fix tutor
+        // completion visibility"): a live session whose every ply is
+        // settled announces completion EXACTLY ONCE, no matter which path
+        // settled the last ply. The move and reveal paths each call
+        // `tutor_complete_status` already, but a settle that happens
+        // elsewhere (e.g. a promotion resolved through the picker, or any
+        // future path) used to leave the session silently done — the
+        // status never said "Tutor complete" and the gold banner looks
+        // the same mid-session and at the end. `tutor_complete_status`
+        // is one-shot per session (the retreat re-arms), so calling it
+        // every frame is safe and cheap.
+        if self
+            .tutor
+            .as_ref()
+            .is_some_and(|t| t.is_complete() && !self.tutor_complete_announced)
+        {
+            self.tutor_complete_status();
+        }
+
         self.top_bar(ctx);
         self.status_bar(ctx);
         if self.show_game_list {
@@ -2268,8 +2314,11 @@ impl App {
                 let tutor_available = self.board.is_some() && self.play_mode.is_none();
                 let tutor_label = match self.tutor.as_ref() {
                     Some(session) => {
-                        let (correct, total) = session.score();
-                        format!("🎓 Tutor {correct}/{total}")
+                        let (correct, _settled) = session.score();
+                        // The line's length as denominator (see the status
+                        // bar banner): "correct/line length" — the settled
+                        // count made a mid-session score look complete.
+                        format!("🎓 Tutor {correct}/{}", session.total())
                     }
                     None => "🎓 Tutor".to_string(),
                 };
@@ -2790,7 +2839,14 @@ impl App {
                         ui.colored_label(color, fb);
                     }
                     if let Some(session) = &self.tutor {
-                        let (correct, total) = session.score();
+                        let (correct, _settled) = session.score();
+                        // The denominator is the LINE's length, NOT the
+                        // settled count (user-reported 2026-12-29: a
+                        // mid-session "9/9 (9/9)" read as finished while a
+                        // wrong guess was pending on ply 10 — the old
+                        // score() total counts SETTLED plies, so it always
+                        // equalled the progress and hid the remainder).
+                        let total = session.total();
                         ui.separator();
                         // A PERSISTENT session banner (user-approved
                         // 2026-12-29, option 1): the per-guess ✓/✗ feedback
@@ -2798,14 +2854,16 @@ impl App {
                         // "🎓 TUTOR" stays in the status bar for the whole
                         // session, with the live score and the ply progress.
                         // Status bar only: no side-panel/layout impact.
-                        // The ply progress: the cursor counts settled plies
-                        // (0 = at the line's start, total = complete).
+                        // COMPLETION is stated EXPLICITLY (user-signed-off
+                        // 2026-12-29): the end state must be
+                        // unmistakable at a glance.
                         let done = session.cursor_node();
-                        ui.label(
-                            RichText::new(format!("🎓 TUTOR {correct}/{total} ({done}/{total})"))
-                                .color(Color32::GOLD)
-                                .strong(),
-                        );
+                        let text = if session.is_complete() {
+                            format!("🎓 TUTOR COMPLETE — {correct}/{total} correct")
+                        } else {
+                            format!("🎓 TUTOR {correct}/{total} — ply {}/{}", done + 1, total)
+                        };
+                        ui.label(RichText::new(text).color(Color32::GOLD).strong());
                     }
                     ui.separator();
                     ui.add(egui::Label::new(RichText::new(b.fen()).monospace()).selectable(true));
@@ -9719,6 +9777,106 @@ mod tests {
             assert_eq!(row.line_text, "Nf6 d4 exd4 c3", "the sub-variation's line");
         }
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Tutor completion VISIBILITY (user-signed-off 2026-12-29, after the
+    /// deep-line eyes-on check ended at "17/17 settled" with no visible
+    /// end): (1) the completion is announced EXACTLY ONCE per session —
+    /// the per-frame net must not re-fire (it would re-write the
+    /// spaced-repetition schedule every frame); (2) a RETREAT re-arms the
+    /// announcement — un-completing and re-completing the line announces
+    /// again; (3) a session ended while complete clears the flag (a new
+    /// session announces its own completion).
+    #[test]
+    fn tutor_completion_is_announced_once_and_re_armed() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_completion_once");
+        app.load_text(VAR_PGN);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.start_tutor();
+        let total = app.tutor.as_ref().unwrap().total();
+        assert!(
+            !app.tutor_complete_announced,
+            "a fresh session is unannounced"
+        );
+
+        // Reveal every ply: the last reveal completes the session and the
+        // completion fires (status + the one-shot flag).
+        for _ in 0..total {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(app.tutor.as_ref().unwrap().is_complete());
+        assert!(
+            app.tutor_complete_announced,
+            "the completion announced on the last reveal"
+        );
+        assert!(app.status.contains("Tutor complete"), "{}", app.status);
+        let status_after_complete = app.status.clone();
+
+        // Extra frames: the net must NOT re-fire (the status is unchanged,
+        // the flag stays set — no schedule rewrite per frame).
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        assert_eq!(app.status, status_after_complete, "the status is stable");
+        assert!(app.tutor_complete_announced, "still announced (one-shot)");
+
+        // Retreat: the session un-completes and the flag re-arms.
+        press_key(&ctx, &mut app, egui::Key::ArrowLeft, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            !app.tutor.as_ref().unwrap().is_complete(),
+            "the retreated ply is guessable again"
+        );
+        assert!(
+            !app.tutor_complete_announced,
+            "the retreat re-armed the announcement"
+        );
+
+        // Re-complete: announces AGAIN.
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.tutor.as_ref().unwrap().is_complete());
+        assert!(
+            app.tutor_complete_announced,
+            "re-completing announces again"
+        );
+        assert!(app.status.contains("Tutor complete"), "{}", app.status);
+
+        // Ending the session clears the flag (the next session starts clean).
+        app.stop_tutor();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(!app.tutor_complete_announced, "stop clears the flag");
+    }
+
+    /// The score DENOMINATOR is the LINE's length, never the settled count
+    /// (user-reported 2026-12-29: a mid-session banner "9/9 (9/9)" read as
+    /// finished while a wrong guess was pending on ply 10 — `score().1`
+    /// counts SETTLED plies, so it always equalled the progress and hid
+    /// the remainder). The banner and toolbar labels are built from
+    /// `total()`; asserted here via the session's own numbers.
+    #[test]
+    fn tutor_score_denominator_is_the_line_length() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "tutor_score_denominator");
+        app.load_text(VAR_PGN);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.start_tutor();
+        let total = app.tutor.as_ref().unwrap().total();
+        assert!(total >= 8, "the fixture mainline is long enough: {total}");
+        // Settle one ply (a reveal): the settled count is 1 ...
+        press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        let session = app.tutor.as_ref().unwrap();
+        let (_correct, settled) = session.score();
+        assert_eq!(settled, 1);
+        assert!(
+            settled < total,
+            "mid-session the settled count is BELOW the line length — a \n             label built from it would read as complete"
+        );
+        assert_eq!(session.total(), total, "total() is stable mid-session");
+        // ... and the session is NOT complete (the completion flag stays clear).
+        assert!(!session.is_complete());
+        assert!(!app.tutor_complete_announced);
     }
 
     /// The `T` shortcut (user-signed-off follow-up): starts a tutor session
