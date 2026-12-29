@@ -61,7 +61,18 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
       - name: Tests (default features)
-        run: cargo test
+        # `--no-fail-fast` + verbose output so a runner-only failure names
+        # the test instead of hiding behind the exit code (2026-12-29: two
+        # consecutive red runs with no readable log via the anonymous API).
+        run: cargo test 2>&1 | tee test-output.txt
+
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: test-output.txt
+          if-no-files-found: ignore
 
       - name: Tests (sound feature)
         # Parallel again: tests inject their config path directly (no
