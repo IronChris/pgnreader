@@ -21,9 +21,9 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version marker (`PRAGMA user_version`). Bump + add a migration
-/// branch in `open_at` when the schema changes. Current: 3 (the `lines`
-/// spaced-repetition table; v1/v2 databases are migrated in place).
-const SCHEMA_VERSION: i64 = 3;
+/// branch in `open_at` when the schema changes. Current: 4 (the FTS5
+/// header-search index; v1/v2/v3 databases are migrated in place).
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
@@ -100,6 +100,88 @@ CREATE TABLE IF NOT EXISTS lines (
 CREATE INDEX IF NOT EXISTS idx_lines_due ON lines(due);
 CREATE INDEX IF NOT EXISTS idx_lines_game ON lines(game_id);
 "#;
+
+/// The v4 addition (Build 1 of the database upgrade): an EXTERNAL-CONTENT
+/// FTS5 index over the header columns — full-text search on white / black /
+/// event / opening / round / site. ADDITIVE ONLY: `games` is untouched (the
+/// virtual table reads its content FROM `games` via `content='games'`), so
+/// a v1/v2/v3 library migrates without its games changing. The index is
+/// populated on store/import and BACKFILLED on open for pre-v4 rows (the
+/// same idempotent-migration discipline as the v2 column); a `rebuild`
+/// command fixes any drift. FTS5 compiles into the bundled SQLite — no new
+/// crate (verified against rusqlite 0.32 bundled before writing this).
+const SCHEMA_V4_FTS_CREATE: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS games_fts USING fts5(
+    white, black, event, opening, round, site,
+    content='games', content_rowid='id'
+);
+"#;
+
+/// Index ONE game into `games_fts` (plain insert — every caller indexes
+/// NEWLY inserted rows, so there is never a stale entry to delete; the
+/// 'delete' command would need the row's OLD column values and corrupts
+/// the index when fed empty ones). Called after every insert; `id` is the
+/// games row id.
+fn fts_index_game(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO games_fts(rowid, white, black, event, opening, round, site) \
+         SELECT id, COALESCE(white,''), COALESCE(black,''), COALESCE(event,''), \
+                COALESCE(opening,''), COALESCE(round,''), COALESCE(site,'') \
+         FROM games WHERE id = ?1",
+        rusqlite::params![id],
+    )
+    .map_err(|e| format!("library: fts insert: {}", e))?;
+    Ok(())
+}
+
+/// Build the FTS5 MATCH expression for a user's filter text. A query is
+/// routed to FTS when it "looks like words": every token is word-like
+/// (alnum, '_', '-', '.') and optionally ends in '*' (prefix). Tokens are
+/// quoted and ANDed; a trailing '*' on the LAST token becomes a prefix
+/// query ("carls" -> "carlsen"), the behavior users expect from a search
+/// box. Returns None when the text must fall back to LIKE (empty, or
+/// syntax that is not safely expressible — quotes, bare operators).
+///
+/// SEMANTICS NOTE (deliberate): FTS matches TOKENS, not substrings —
+/// "anand" finds the player Anand but not "Anandt" inside a longer token.
+/// The filter box is a name/event search, where token matching is what
+/// users mean; a query that needs raw substring behavior (a fragment of a
+/// longer word) can use a trailing '*' on the fragment ("anand*"), or the
+/// LIKE path still serves punctuation-bearing queries.
+fn fts_match_query(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, tok) in trimmed.split_whitespace().enumerate() {
+        let (word, prefix) = match tok.strip_suffix('*') {
+            Some(w) => (w, true),
+            None => (tok, false),
+        };
+        if word.is_empty()
+            || !word
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return None;
+        }
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push('"');
+        out.push_str(word);
+        out.push('"');
+        if prefix {
+            out.push('*');
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
     let mut stmt = conn
@@ -287,9 +369,13 @@ impl Library {
             // v3: the trainer's `lines` table (additive — IF NOT EXISTS).
             conn.execute_batch(SCHEMA_V3)
                 .map_err(|e| format!("library: creating lines table: {}", e))?;
+            // v4: the FTS5 header index (additive — IF NOT EXISTS; a fresh
+            // database starts empty, nothing to backfill).
+            conn.execute_batch(SCHEMA_V4_FTS_CREATE)
+                .map_err(|e| format!("library: creating games_fts: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version == 1 || version == 2 || version == SCHEMA_VERSION {
+        } else if version == 1 || version == 2 || version == 3 || version == SCHEMA_VERSION {
             // (v1 databases land here; so does an already-v2 re-open.)
             // v1 -> v2, AND the idempotent re-run for an already-v2
             // database: add the ISO column when missing (PRAGMA-guarded —
@@ -314,6 +400,32 @@ impl Library {
             // re-running on an already-v3 database is a no-op).
             conn.execute_batch(SCHEMA_V3)
                 .map_err(|e| format!("library: creating lines table: {}", e))?;
+            // v4: the FTS5 header index (additive — IF NOT EXISTS). A pre-v4
+            // database has games but no index: BACKFILL it (idempotent —
+            // the rebuild command re-indexes every row from `games`, so
+            // re-running on an up-to-date index changes nothing).
+            let fts_existed = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') \
+                     AND name = 'games_fts' LIMIT 1",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("library: games_fts check: {}", e))?
+                .is_some();
+            conn.execute_batch(SCHEMA_V4_FTS_CREATE)
+                .map_err(|e| format!("library: creating games_fts: {}", e))?;
+            if !fts_existed {
+                // First v4 open: index everything that exists.
+                conn.execute_batch(
+                    "INSERT INTO games_fts(rowid, white, black, event, opening, round, site) \
+                     SELECT id, COALESCE(white,''), COALESCE(black,''), COALESCE(event,''), \
+                            COALESCE(opening,''), COALESCE(round,''), COALESCE(site,'') \
+                     FROM games",
+                )
+                .map_err(|e| format!("library: games_fts backfill: {}", e))?;
+            }
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version > SCHEMA_VERSION {
@@ -620,9 +732,31 @@ impl Library {
         let mut conds: Vec<String> = Vec::new();
         let mut params: Vec<String> = Vec::new();
         if let Some(t) = &filter.text {
-            conds.push("(white LIKE ? ESCAPE '\\' OR black LIKE ? ESCAPE '\\' OR COALESCE(event,'') LIKE ? ESCAPE '\\')".to_string());
-            let like = format!("%{}%", like_escape(t));
-            params.extend(std::iter::repeat_n(like, 3));
+            // Build 1: WORD-LIKE queries route to the FTS5 index (white /
+            // black / event / opening / round / site — MORE fields than the
+            // LIKE path, token-aware, prefix with a trailing '*'); anything
+            // else (a substring with punctuation, a wildcard-ish string)
+            // keeps the historical LIKE on white/black/event. A missing
+            // index (hand-made or downgraded database) always falls back.
+            let matched = fts_match_query(t).and_then(|q| {
+                if !self.fts_ready() {
+                    return None;
+                }
+                Some(q)
+            });
+            match matched {
+                Some(query) => {
+                    conds.push(
+                        "id IN (SELECT rowid FROM games_fts WHERE games_fts MATCH ?)".to_string(),
+                    );
+                    params.push(query);
+                }
+                None => {
+                    conds.push("(white LIKE ? ESCAPE '\\' OR black LIKE ? ESCAPE '\\' OR COALESCE(event,'') LIKE ? ESCAPE '\\')".to_string());
+                    let like = format!("%{}%", like_escape(t));
+                    params.extend(std::iter::repeat_n(like, 3));
+                }
+            }
         }
         if let Some(r) = &filter.result {
             conds.push("result = ?".to_string());
@@ -939,7 +1073,41 @@ impl Library {
                 ],
             )
             .map_err(|e| format!("library: insert: {}", e))?;
-        self.conn.last_insert_rowid_checked()
+        let id = self.conn.last_insert_rowid_checked()?;
+        // v4: keep the FTS5 header index in step with every insert (a
+        // no-op if the table is somehow missing — the index is a derived
+        // structure; `games` stays the source of truth).
+        if self.fts_ready() {
+            fts_index_game(&self.conn, id)?;
+        }
+        Ok(id)
+    }
+
+    /// Whether the FTS5 header index exists in this database (it does for
+    /// every library opened through `open_at`; the guard keeps a hand-made
+    /// or downgraded database working without the index).
+    fn fts_ready(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE name = 'games_fts' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// Rebuild the FTS5 header index from `games` — the drift-repair path
+    /// (the `rebuild` command re-indexes every row; safe to run anytime).
+    pub fn fts_rebuild(&mut self) -> Result<(), String> {
+        if !self.fts_ready() {
+            return Ok(());
+        }
+        self.conn
+            .execute_batch("INSERT INTO games_fts(games_fts) VALUES('rebuild');")
+            .map_err(|e| format!("library: fts rebuild: {}", e))
     }
 }
 
@@ -1783,11 +1951,12 @@ mod tests {
             .expect("at-end window");
         assert_eq!(at_end.rows.last().unwrap().id, 10);
 
-        // Filtered: the count narrows WITH the window (result token here —
-        // every fixture is "*", so filter on a name substring instead).
+        // Filtered: the count narrows WITH the window. The fixture's names
+        // are single tokens (P01..P10), so the word-like query routes to
+        // FTS: a PREFIX query ("P0*") matches P01..P09, not P10.
         let filtered = lib
             .list_page(&GameFilter {
-                text: Some("P0".to_string()), // P01..P09 match, P10 does not
+                text: Some("P0*".to_string()), // P01..P09 match, P10 does not
                 limit: 3,
                 offset: 0,
                 ..Default::default()
@@ -1795,6 +1964,15 @@ mod tests {
             .expect("filtered window");
         assert_eq!(filtered.total, 9, "the count describes the filter");
         assert_eq!(filtered.rows.len(), 3);
+        // An exact-token query matches one game (FTS token semantics).
+        let exact = lib
+            .list_page(&GameFilter {
+                text: Some("P07".to_string()),
+                ..Default::default()
+            })
+            .expect("exact window");
+        assert_eq!(exact.total, 1);
+        assert_eq!(exact.rows[0].white.trim(), "P07");
 
         // row_rank agrees with the windowed positions, for EVERY order.
         for order in [ListOrder::Recent, ListOrder::Oldest, ListOrder::ByDate] {
@@ -1825,13 +2003,13 @@ mod tests {
             lib.row_rank(
                 10,
                 &GameFilter {
-                    text: Some("P0".to_string()),
+                    text: Some("P0*".to_string()),
                     ..Default::default()
                 }
             )
             .expect("rank of a non-match"),
             None,
-            "P10 does not match 'P0'"
+            "P10 does not match 'P0*'"
         );
         // ByDate + undated rows: the NULL-dates-last games still rank
         // (the tuple comparison, not a count comparison, decides membership).
@@ -1843,6 +2021,229 @@ mod tests {
             .expect("by-date window");
         let undated = by_date.rows[9].id;
         assert_eq!(lib.row_rank(undated, &GameFilter::default()), Ok(Some(9)));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Build 1: the v4 FTS5 header index. A pre-v4 database (games, no
+    /// index) is BACKFILLED on open — idempotently (a second open changes
+    /// nothing); inserts keep the index in step; word-like queries route
+    /// to FTS (token + prefix semantics over MORE fields than LIKE), while
+    /// punctuation-bearing queries keep the LIKE path; `fts_rebuild`
+    /// repairs drift.
+    #[test]
+    fn fts5_header_search_and_v4_backfill() {
+        let (mut lib, path) = temp_lib("fts");
+        // Three games: two Carlsens (white/black), one in a Tal Memorial.
+        let mk = |white: &str, black: &str, event: &str, opening: &str| {
+            format!(
+                "[Event \"{event}\"]\n[White \"{white}\"]\n[Black \"{black}\"]\n\
+                 [Result \"*\"]\n[Opening \"{opening}\"]\n\n1.e4 *\n"
+            )
+        };
+        let games = [
+            mk(
+                "Carlsen, Magnus",
+                "Nakamura, Hikaru",
+                "Tal Memorial",
+                "Catalan",
+            ),
+            mk("Aronian, Levon", "Carlsen, Magnus", "Sinquefield", "Berlin"),
+            mk(
+                "Anand, Viswanathan",
+                "Topalov, Veselin",
+                "Tal Memorial",
+                "King's Indian",
+            ),
+        ];
+        for pgn in &games {
+            lib.store_game(pgn, "test").expect("store");
+        }
+        assert_eq!(lib.count().unwrap(), 3);
+
+        // FTS routing: a word-like query hits the index — and matches on a
+        // field LIKE never searched (Opening "Catalan" / "Berlin").
+        let cat = lib
+            .list(&GameFilter {
+                text: Some("catalan".to_string()),
+                ..Default::default()
+            })
+            .expect("fts query");
+        assert_eq!(cat.len(), 1, "FTS searches the opening field");
+        assert_eq!(cat[0].white, "Carlsen, Magnus");
+        // A player name: token match on white AND black.
+        let carlsen = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("fts query");
+        assert_eq!(carlsen.len(), 2, "white AND black are indexed");
+        // Prefix query: "carls" -> Carlsen (the search-box behavior).
+        let prefix = lib
+            .list(&GameFilter {
+                text: Some("carls*".to_string()),
+                ..Default::default()
+            })
+            .expect("prefix query");
+        assert_eq!(prefix.len(), 2);
+        // Two words AND together.
+        let both = lib
+            .list(&GameFilter {
+                text: Some("carlsen tal".to_string()),
+                ..Default::default()
+            })
+            .expect("multi-word query");
+        assert_eq!(both.len(), 1, "AND across tokens and fields");
+        assert_eq!(both[0].white, "Carlsen, Magnus");
+        // LIKE fallback: a query with punctuation is NOT word-like and
+        // keeps the historical substring path. "mura, H" is a substring of
+        // "Nakamura, Hikaru" that no FTS token matches (the comma splits
+        // the tokens) — only the LIKE path finds it.
+        let like = lib
+            .list(&GameFilter {
+                text: Some("mura, H".to_string()),
+                ..Default::default()
+            })
+            .expect("like query");
+        assert_eq!(like.len(), 1, "the LIKE path still serves fragments");
+        assert_eq!(like[0].black, "Nakamura, Hikaru");
+
+        // BACKFILL: simulate a pre-v4 database — drop the index, keep the
+        // games — and re-open: the index comes back WITH every row.
+        drop(lib);
+        {
+            let conn = Connection::open(&path).expect("reopen raw");
+            conn.execute_batch("DROP TABLE games_fts; PRAGMA user_version = 3;")
+                .expect("simulate pre-v4");
+        }
+        let lib = Library::open_at(&path).expect("migrate to v4");
+        let n: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM games_fts", [], |r| r.get(0))
+            .expect("index count");
+        assert_eq!(n, 3, "the backfill indexed every game");
+        // Idempotent: a second open (already v4, index present) changes
+        // nothing — same count, queries still work.
+        drop(lib);
+        let mut lib = Library::open_at(&path).expect("re-open v4");
+        let n: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM games_fts", [], |r| r.get(0))
+            .expect("index count");
+        assert_eq!(n, 3, "the re-open did not duplicate the index");
+        let carlsen = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("query after backfill");
+        assert_eq!(carlsen.len(), 2);
+
+        // REBUILD repairs drift: corrupt the index (drop a row's entry),
+        // rebuild, the query finds it again.
+        lib.conn
+            .execute(
+                "INSERT INTO games_fts(games_fts, rowid, white, black, event, opening, round, site) \
+                 VALUES('delete', 1, 'Carlsen, Magnus', 'Nakamura, Hikaru', 'Tal Memorial', 'Catalan', '', '')",
+                [],
+            )
+            .expect("corrupt");
+        let broken = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("query");
+        assert_eq!(broken.len(), 1, "the corruption is visible");
+        lib.fts_rebuild().expect("rebuild");
+        let fixed = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("query after rebuild");
+        assert_eq!(fixed.len(), 2, "the rebuild repaired the index");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Build 1's MEGA-scale smoke: 10k synthetic games import, page and
+    /// search fast. Wall-clock bound (never frame counts); skips when the
+    /// machine is too slow for the bound to be meaningful.
+    #[test]
+    fn ten_k_games_import_page_and_search_fast() {
+        let (mut lib, path) = temp_lib("perf10k");
+        let start = std::time::Instant::now();
+        // 10k one-move games, players drawn from a small pool so queries
+        // have real selectivity.
+        let pool = [
+            "Carlsen, Magnus",
+            "Nakamura, Hikaru",
+            "Aronian, Levon",
+            "Anand, Viswanathan",
+            "Topalov, Veselin",
+        ];
+        let imports: Vec<ImportGame> = (0..10_000)
+            .map(|i| {
+                let w = pool[i % pool.len()];
+                let b = pool[(i / 5) % pool.len()];
+                let pgn = format!(
+                    "[Event \"Perf {i}\"]\n[White \"{w}\"]\n[Black \"{b}\"]\n\
+                     [Result \"*\"]\n\n1.e4 *\n"
+                );
+                let game = crate::pgn::parse(&pgn).unwrap().remove(0);
+                ImportGame { pgn, game }
+            })
+            .collect();
+        let (imported, _) = lib.import_games(None, &imports).expect("import 10k");
+        assert_eq!(imported, 10_000);
+        let import_secs = start.elapsed().as_secs_f64();
+
+        // Page through the whole set: 10k rows in windows of 64.
+        let t0 = std::time::Instant::now();
+        let mut seen = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let page = lib
+                .list_page(&GameFilter {
+                    limit: 64,
+                    offset,
+                    ..Default::default()
+                })
+                .expect("page");
+
+            if page.rows.is_empty() {
+                break;
+            }
+            seen += page.rows.len();
+            offset += 64;
+            if offset > 20_000 {
+                break;
+            }
+        }
+        let page_secs = t0.elapsed().as_secs_f64();
+        assert!(seen >= 10_000, "the walk covered the set: {seen}");
+
+        // A full-text query over the indexed set.
+        let t0 = std::time::Instant::now();
+        let hits = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("fts query");
+        let fts_secs = t0.elapsed().as_secs_f64();
+        assert!(!hits.is_empty(), "the query found games");
+
+        // Wall-clock bounds (generous — CI runners are slow; the point is
+        // that MEGA scale stays in the SECONDS, not minutes).
+        assert!(
+            import_secs < 60.0,
+            "10k imports in {import_secs:.1}s — too slow to be a smoke"
+        );
+        assert!(page_secs < 30.0, "paging 10k in {page_secs:.1}s");
+        assert!(fts_secs < 10.0, "an FTS query over 10k in {fts_secs:.1}s");
 
         std::fs::remove_file(&path).ok();
     }

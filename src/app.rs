@@ -6876,8 +6876,10 @@ mod tests {
 
         // A filter change re-queries from the TOP of the new result set
         // (driven through the filter state the same way the combos test
-        // does — no frames, so the page size stays 8).
-        app.library_filter.text = "W0".to_string(); // W01..W09 match, W10.. do not
+        // does — no frames, so the page size stays 8). The fixture's names
+        // are single tokens, so the word-like query routes to FTS: the
+        // PREFIX query "W0*" matches W01..W09, not W10..W30.
+        app.library_filter.text = "W0*".to_string();
         app.library_rows_offset = 0;
         app.refresh_library_rows_filtered(&app.library_filter.clone());
         app.library_rows_built_from = app.library_filter.clone();
