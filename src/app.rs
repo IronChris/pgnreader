@@ -5768,9 +5768,28 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
         // line root→…→this row + its continuation to the leaf. Separate from
         // the row's jump click and the [+]/[−] expansion.
         if let Some(quiz_node) = s.quiz_node {
+            // A bigger hit target than the default small button: the eyes-on
+            // check (2026-12-29) showed the ~22px 🎓 on a dense indented row
+            // is easy to miss — the click landed on the row label instead.
+            // The button DRAWS at its natural small size (the row's layout is
+            // untouched); `intersect` enlarges only the INTERACTION rect
+            // (44x28, centered on the glyph — the touch-target floor). The
+            // row lives inside the capped move-list scroll area, so nothing
+            // here can grow the side panel (the layout guards are untouched).
             let btn = ui.small_button("🎓");
-            quiz_rect = btn.rect;
-            let clicked = btn
+            let drawn = btn.rect;
+            let target = egui::Rect::from_center_size(drawn.center(), egui::vec2(44.0, 28.0));
+            // A STABLE id derived from the row's node (not an auto id — the
+            // auto counter would shift as rows are added/removed between
+            // frames): the enlarged interact rect and the drawn button share
+            // it, so egui merges them into ONE logical widget.
+            let id = egui::Id::new((
+                "sideline_quiz",
+                s.ancestors.last().copied().unwrap_or(usize::MAX),
+            ));
+            let quiz_resp = ui.interact(target, id, egui::Sense::click());
+            quiz_rect = drawn;
+            let clicked = quiz_resp
                 .on_hover_text(if root {
                     "Quiz this variation (spaced repetition)"
                 } else {
