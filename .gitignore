@@ -12,3 +12,4 @@ SESSION_REPORT.md
 
 # Local drafts (issue text awaiting a token to file) — not for the repo
 docs/issue-*-draft.md
+.DS_Store

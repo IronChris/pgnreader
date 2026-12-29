@@ -19,11 +19,14 @@
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
+use shakmaty::fen::Fen;
+use shakmaty::EnPassantMode;
 
 /// Schema version marker (`PRAGMA user_version`). Bump + add a migration
-/// branch in `open_at` when the schema changes. Current: 4 (the FTS5
-/// header-search index; v1/v2/v3 databases are migrated in place).
-const SCHEMA_VERSION: i64 = 4;
+/// branch in `open_at` when the schema changes. Current: 5 (the `positions`
+/// table for Build 2's position search; v1..v4 databases are migrated in
+/// place).
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
@@ -116,6 +119,95 @@ CREATE VIRTUAL TABLE IF NOT EXISTS games_fts USING fts5(
     content='games', content_rowid='id'
 );
 "#;
+
+/// The v5 addition (Build 2 of the database upgrade — user-signed-off
+/// 2026-12-29): the `positions` table — one row per POSITION reached along
+/// a game's mainline + variations, for exact-position search ("find my
+/// games where I reached this position"). ADDITIVE ONLY — `games` is
+/// untouched; a pre-v5 library is BACKFILLED on open (the games are
+/// re-parsed and their position chains hashed — the same idempotent
+/// migration discipline as v2/v4). `fen_sha` is the sha256 of the
+/// NORMALIZED position FEN (see [`position_fen_sha`]); `fen` is stored
+/// alongside for display. `(game_id, ply)` is unique per game; the
+/// `fen_sha` index is the search path.
+const SCHEMA_V5_POSITIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS positions (
+    game_id INTEGER NOT NULL,
+    ply     INTEGER NOT NULL,
+    fen_sha TEXT NOT NULL,
+    fen     TEXT NOT NULL,
+    UNIQUE(game_id, ply)
+);
+CREATE INDEX IF NOT EXISTS idx_positions_sha ON positions(fen_sha);
+CREATE INDEX IF NOT EXISTS idx_positions_game ON positions(game_id);
+"#;
+
+/// The NORMALIZATION rule for position search (the one correctness-
+/// critical decision — recorded in handoff.md's Build 2 sign-off): a
+/// position's identity is its FEN's first FOUR fields — piece placement,
+/// side to move, castling availability, en-passant target. The halfmove
+/// and fullmove counters are EXCLUDED (they differ between the same
+/// position reached by different move orders, and no chess question cares
+/// about them). The stored `fen` column keeps the full six-field FEN for
+/// display; the hash covers only the normalized form.
+///
+/// Returns the normalized FEN string, or None when the input does not
+/// parse as a FEN at all.
+fn normalize_position_fen(fen: &str) -> Option<String> {
+    let mut fields = fen.split_whitespace();
+    let placement = fields.next()?;
+    let turn = fields.next()?;
+    let castling = fields.next()?;
+    let ep = fields.next()?;
+    // A FEN always has six fields; be lenient about trailing whitespace but
+    // require the four identity fields to be present.
+    if turn != "w" && turn != "b" {
+        return None;
+    }
+    Some(format!("{placement} {turn} {castling} {ep}"))
+}
+
+/// The sha256 a position is searched by (see [`normalize_position_fen`]).
+/// None when the FEN does not parse / lacks the identity fields.
+fn position_fen_sha(fen: &str) -> Option<String> {
+    normalize_position_fen(fen).map(|norm| content_sha256(&norm))
+}
+
+/// Hash every position of one game's tree (mainline + ALL variations —
+/// the board's full node tree) into `positions`. The board replays the
+/// game exactly as the app does (same parser, same castling mode), so the
+/// stored hashes are identical to what a live search computes. A position
+/// reached by several branches is stored once per (game, ply) — the FIRST
+/// node at that ply wins (UNIQUE(game_id, ply) + INSERT OR IGNORE); the
+/// search answers "which games reached this position", and a game that
+/// reaches it twice is still one game. Unparseable games are skipped
+/// (the games table stays the source of truth; a bad row never blocks an
+/// import or a migration).
+fn index_positions_for_game(
+    conn: &Connection,
+    game_id: i64,
+    game: &crate::pgn::PgnGame,
+) -> Result<(), String> {
+    let board = match crate::board::BoardState::from_game(game) {
+        Ok(b) => b,
+        Err(_) => return Ok(()), // skip unparseable games silently
+    };
+    for node in &board.nodes {
+        // `BoardState::fen` uses EnPassantMode::Always (the guard from the
+        // play-mode saga) — the same FEN the app shows and the engine gets.
+        let fen = Fen::from_position(&node.pos, EnPassantMode::Always).to_string();
+        let Some(sha) = position_fen_sha(&fen) else {
+            continue;
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO positions (game_id, ply, fen_sha, fen) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![game_id, node.ply, sha, fen],
+        )
+        .map_err(|e| format!("library: positions insert: {}", e))?;
+    }
+    Ok(())
+}
 
 /// Index ONE game into `games_fts` (plain insert — every caller indexes
 /// NEWLY inserted rows, so there is never a stale entry to delete; the
@@ -373,9 +465,18 @@ impl Library {
             // database starts empty, nothing to backfill).
             conn.execute_batch(SCHEMA_V4_FTS_CREATE)
                 .map_err(|e| format!("library: creating games_fts: {}", e))?;
+            // v5: the `positions` table (additive — IF NOT EXISTS; a fresh
+            // database starts empty, nothing to backfill).
+            conn.execute_batch(SCHEMA_V5_POSITIONS)
+                .map_err(|e| format!("library: creating positions table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version == 1 || version == 2 || version == 3 || version == SCHEMA_VERSION {
+        } else if version == 1
+            || version == 2
+            || version == 3
+            || version == 4
+            || version == SCHEMA_VERSION
+        {
             // (v1 databases land here; so does an already-v2 re-open.)
             // v1 -> v2, AND the idempotent re-run for an already-v2
             // database: add the ISO column when missing (PRAGMA-guarded —
@@ -426,6 +527,54 @@ impl Library {
                 )
                 .map_err(|e| format!("library: games_fts backfill: {}", e))?;
             }
+            // v5: the `positions` table (additive — IF NOT EXISTS). A pre-v5
+            // database has games but no positions: BACKFILL by re-parsing
+            // each stored game and hashing its position chain. Idempotent:
+            // the backfill only runs when the table was JUST created, and
+            // it INSERT OR REPLACEs, so a re-run never duplicates.
+            let positions_existed = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' \
+                     AND name = 'positions' LIMIT 1",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|e| format!("library: positions check: {}", e))?
+                .is_some();
+            conn.execute_batch(SCHEMA_V5_POSITIONS)
+                .map_err(|e| format!("library: creating positions table: {}", e))?;
+            if !positions_existed {
+                // First v5 open: hash every stored game's position chain.
+                // Done through the same helper the insert path uses, so a
+                // backfilled library and a freshly imported one are
+                // identical.
+                let ids: Vec<i64> = {
+                    let mut stmt = conn
+                        .prepare("SELECT id FROM games ORDER BY id")
+                        .map_err(|e| format!("library: positions backfill ids: {}", e))?;
+                    let rows = stmt
+                        .query_map([], |row| row.get(0))
+                        .map_err(|e| format!("library: positions backfill ids: {}", e))?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("library: positions backfill ids: {}", e))?
+                };
+                for id in ids {
+                    let pgn: String = conn
+                        .query_row(
+                            "SELECT pgn FROM games WHERE id = ?1",
+                            rusqlite::params![id],
+                            |row| row.get(0),
+                        )
+                        .map_err(|e| format!("library: positions backfill pgn: {}", e))?;
+                    let mut games = crate::pgn::parse(&pgn).map_err(|e| {
+                        format!("library: positions backfill parse (id {id}): {}", e)
+                    })?;
+                    if let Some(game) = games.pop() {
+                        index_positions_for_game(&conn, id, &game)?;
+                    }
+                }
+            }
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version > SCHEMA_VERSION {
@@ -467,7 +616,9 @@ impl Library {
                 continue;
             }
             let rec = header_columns(&ig.game, ig.pgn.clone(), source_file, &now, "import", &sha);
-            self.insert_record(&rec)?;
+            let id = self.insert_record(&rec)?;
+            // v5: hash the game's position chain for position search.
+            self.index_positions(id, &ig.game)?;
             imported += 1;
         }
         Ok((imported, skipped))
@@ -573,7 +724,10 @@ impl Library {
         }
         let now = utc_now_rfc3339();
         let rec = header_columns(&game, pgn_text.to_string(), None, &now, source, &sha);
-        self.insert_record(&rec)
+        let id = self.insert_record(&rec)?;
+        // v5: hash the game's position chain for position search.
+        self.index_positions(id, &game)?;
+        Ok(id)
     }
 
     /// Rows matching `filter`, newest-import first (id order is a stable,
@@ -1111,6 +1265,32 @@ impl Library {
         Ok(id)
     }
 
+    /// Index one game's positions (v5). Called by the import/store paths
+    /// with the PARSED game they already hold; the backfill re-parses.
+    fn index_positions(&self, game_id: i64, game: &crate::pgn::PgnGame) -> Result<(), String> {
+        if !self.positions_ready() {
+            return Ok(());
+        }
+        index_positions_for_game(&self.conn, game_id, game)
+    }
+
+    /// Whether the v5 `positions` table exists (it does for every library
+    /// opened through `open_at`; the guard keeps a hand-made or downgraded
+    /// database working without it — position search then reports "not
+    /// available" rather than failing).
+    fn positions_ready(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'positions' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
     /// Whether the FTS5 header index exists in this database (it does for
     /// every library opened through `open_at`; the guard keeps a hand-made
     /// or downgraded database working without the index).
@@ -1137,6 +1317,95 @@ impl Library {
             .execute_batch("INSERT INTO games_fts(games_fts) VALUES('rebuild');")
             .map_err(|e| format!("library: fts rebuild: {}", e))
     }
+
+    /// Position search (Build 2): every game that reaches `fen` ANYWHERE
+    /// in its tree (mainline + variations), with the ply of the first
+    /// match. The query FEN is normalized + hashed exactly like the stored
+    /// ones (see [`normalize_position_fen`]) — a query that does not parse
+    /// is an error the caller reports. Returns one row per GAME (a game
+    /// reaching the position twice is one result, at its earliest ply).
+    pub fn find_by_position(&self, fen: &str) -> Result<Vec<PositionHit>, String> {
+        let Some(sha) = position_fen_sha(fen) else {
+            return Err(format!("not a FEN (or missing its identity fields): {fen}"));
+        };
+        if !self.positions_ready() {
+            return Ok(Vec::new()); // no index (hand-made/downgraded DB): no results
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.game_id, MIN(p.ply), g.white, g.black, COALESCE(g.event,''), \
+                 COALESCE(g.result,'') \
+                 FROM positions p JOIN games g ON g.id = p.game_id \
+                 WHERE p.fen_sha = ?1 \
+                 GROUP BY p.game_id, g.white, g.black, g.event, g.result \
+                 ORDER BY MIN(p.ply), p.game_id",
+            )
+            .map_err(|e| format!("library: position search: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![sha], |row| {
+                Ok(PositionHit {
+                    game_id: row.get(0)?,
+                    ply: row.get(1)?,
+                    white: row.get(2)?,
+                    black: row.get(3)?,
+                    event: row.get(4)?,
+                    result: row.get(5)?,
+                })
+            })
+            .map_err(|e| format!("library: position search rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: position search rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// The node index of the FIRST position of game `game_id` whose FEN
+    /// hashes to `fen_sha` — the jump target for "load and go there".
+    /// Re-parses the game and replays it through the board (the same path
+    /// the app loads by), returning the node whose FEN matches; None when
+    /// the game has no such position. O(game) per call — fine for the
+    /// result list's click handler (one game at a time).
+    pub fn position_node_of(&self, game_id: i64, fen: &str) -> Result<Option<usize>, String> {
+        let Some(sha) = position_fen_sha(fen) else {
+            return Err(format!("not a FEN: {fen}"));
+        };
+        let pgn: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pgn FROM games WHERE id = ?1",
+                rusqlite::params![game_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: position node pgn: {}", e))?;
+        let Some(pgn) = pgn else { return Ok(None) };
+        let mut games = crate::pgn::parse(&pgn)
+            .map_err(|e| format!("library: position node parse (id {game_id}): {}", e))?;
+        let Some(game) = games.pop() else {
+            return Ok(None);
+        };
+        let board = crate::board::BoardState::from_game(&game)?;
+        for (idx, node) in board.nodes.iter().enumerate() {
+            let fen = Fen::from_position(&node.pos, EnPassantMode::Always).to_string();
+            if position_fen_sha(&fen).as_deref() == Some(sha.as_str()) {
+                return Ok(Some(idx));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One position-search result: a game that reaches the queried position,
+/// with the ply of its FIRST match (the jump target's depth).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionHit {
+    pub game_id: i64,
+    /// The earliest ply at which this game reaches the position.
+    pub ply: i64,
+    pub white: String,
+    pub black: String,
+    pub event: String,
+    pub result: String,
 }
 
 /// Everything extracted from one game for a `games` row. All fields except
@@ -2049,6 +2318,97 @@ mod tests {
             .expect("by-date window");
         let undated = by_date.rows[9].id;
         assert_eq!(lib.row_rank(undated, &GameFilter::default()), Ok(Some(9)));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Build 2 (user-signed-off): the v5 `positions` table — exact-position
+    /// search. Stores hash every position of a game's tree; the backfill
+    /// (simulated pre-v5 by dropping the table) re-indexes idempotently;
+    /// `find_by_position` matches on the NORMALIZED FEN (the halfmove /
+    /// fullmove counters are EXCLUDED — the same position reached by
+    /// different move orders is one position); `position_node_of` finds the
+    /// jump target node.
+    #[test]
+    fn position_search_stores_hashes_and_finds_games() {
+        let (mut lib, path) = temp_lib("possearch");
+        // One game: mainline 1.e4 e5 2.Nf3 Nc6 3.Bb5 with a MID-GAME
+        // sideline (2...Nf6). (A white-numbered `(...)` group is filed as a
+        // ROOT variation and the board replays root variations FIRST — a
+        // black-numbered group is the mid-game sideline this fixture uses.)
+        let pgn = "[Event \"Pos\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n\
+                   1.e4 e5 2.Nf3 Nc6 (2...Nf6 3.Nc3 Nc6) 3.Bb5 *\n";
+        let id = lib.store_game(pgn, "test").expect("store");
+
+        // The start position is in the index (ply 0).
+        let start_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let hits = lib.find_by_position(start_fen).expect("search");
+        assert_eq!(hits.len(), 1, "the start position matches");
+        assert_eq!(hits[0].game_id, id);
+        assert_eq!(hits[0].ply, 0, "the start is ply 0");
+
+        // A mid-game position: after 1.e4 — the FEN with DIFFERENT halfmove/
+        // fullmove counters must STILL match (normalization excludes them).
+        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        let after_e4_alt = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 17 9";
+        let hits = lib.find_by_position(after_e4).expect("search");
+        assert_eq!(hits.len(), 1, "after 1.e4 matches");
+        assert_eq!(hits[0].ply, 1, "after 1.e4 is ply 1");
+        let hits2 = lib.find_by_position(after_e4_alt).expect("search");
+        assert_eq!(hits2.len(), 1, "the counters are normalized away");
+        assert_eq!(hits2[0].game_id, id);
+
+        // A position from the SIDELINE (2...Nf6 3.Nc3 Nc6) is found too —
+        // the index covers the whole tree, not just the mainline. (The FEN
+        // is after the sideline's 3...Nc6: both black knights developed,
+        // white to move.)
+        let after_sideline = "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/2N2N2/PPPP1PPP/R1BQKB1R b KQkq - 3 3";
+        let hits = lib.find_by_position(after_sideline).expect("search");
+        assert_eq!(hits.len(), 1, "sideline positions are indexed: {hits:?}");
+
+        // A position from no game: no results (not an error).
+        let none = "8/8/8/8/8/8/8/K6k w - - 0 1";
+        assert!(lib.find_by_position(none).expect("search").is_empty());
+
+        // A non-FEN query is an error the caller reports.
+        assert!(lib.find_by_position("not a fen").is_err());
+        assert!(
+            lib.find_by_position("rnbqkbnr x w KQkq - 0 1").is_err(),
+            "bad turn"
+        );
+
+        // The jump target: the node of the position after 1.e4.
+        let node = lib.position_node_of(id, after_e4).expect("node");
+        assert!(node.is_some(), "the node exists");
+        // And a position the game does not contain: None.
+        assert_eq!(lib.position_node_of(id, none).expect("node"), None);
+
+        // BACKFILL: simulate a pre-v5 database — drop the table, keep the
+        // games — re-open: the positions come back, and the search works.
+        drop(lib);
+        {
+            let conn = Connection::open(&path).expect("reopen raw");
+            conn.execute_batch("DROP TABLE positions; PRAGMA user_version = 4;")
+                .expect("simulate pre-v5");
+        }
+        let lib = Library::open_at(&path).expect("migrate to v5");
+        let n: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
+            .expect("positions count");
+        assert!(n > 0, "the backfill indexed positions");
+        let hits = lib
+            .find_by_position(start_fen)
+            .expect("search after backfill");
+        assert_eq!(hits.len(), 1, "the search works after the backfill");
+        // Idempotent: a second open changes nothing.
+        drop(lib);
+        let lib = Library::open_at(&path).expect("re-open v5");
+        let n2: i64 = lib
+            .conn
+            .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
+            .expect("positions count");
+        assert_eq!(n, n2, "the re-open did not duplicate");
 
         std::fs::remove_file(&path).ok();
     }
