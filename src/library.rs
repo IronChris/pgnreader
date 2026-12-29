@@ -194,6 +194,32 @@ pub struct LineRow {
     pub lapses: i64,
 }
 
+/// The trainer's aggregate statistics (see [`Library::trainer_stats`]) —
+/// one pass over `lines`, no new columns. `learned` counts lines that
+/// GRADUATED the SM-2 ladder (reps >= 3: past the 1 -> 6 -> 14-day steps);
+/// `best_streak` is the highest current repetition count any line carries
+/// (a lapse resets a line's reps to 0, so this is a CURRENT streak, not a
+/// historical record); `total_reviews` sums every line's CURRENT reps —
+/// the reviews backing the live schedules (a lapse resets its line's
+/// contribution; a true lifetime count would need a review log the schema
+/// deliberately does not keep); accuracy is derivable as
+/// `correct / (correct + wrong + revealed)` over the per-line LAST results
+/// (a per-line last-result tally, not a per-review log — the schema stores
+/// no review history, by design).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrainerStats {
+    pub total: usize,
+    pub due_now: usize,
+    pub learned: usize,
+    pub never_reviewed: usize,
+    pub best_streak: i64,
+    pub correct: usize,
+    pub wrong: usize,
+    pub revealed: usize,
+    pub total_reviews: i64,
+    pub total_lapses: i64,
+}
+
 /// The persistent library. Open lazily (only when first imported into or
 /// read from) so a user who never touches it never creates the file.
 pub struct Library {
@@ -680,6 +706,46 @@ impl Library {
             )
             .map(|c| c.max(0) as usize)
             .map_err(|e| format!("library: due count: {}", e))
+    }
+
+    /// The trainer's aggregate statistics over the `lines` table (user-
+    /// signed-off 2026-12-29, trainer polish): one pass, no new columns —
+    /// every number derives from the existing schedule columns. See
+    /// [`TrainerStats`] for the field meanings.
+    pub fn trainer_stats(&self) -> Result<TrainerStats, String> {
+        let now = utc_now_rfc3339();
+        self.conn
+            .query_row(
+                // COALESCE everywhere: every SUM/MAX is NULL over an EMPTY
+                // table (the trainer opens the window before any import).
+                "SELECT COUNT(*), \
+                     COALESCE(SUM(CASE WHEN due <= ?1 THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN reps >= 3 THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN reps = 0 AND last_review = '' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(MAX(reps), 0), \
+                     COALESCE(SUM(CASE WHEN last_result = 'correct' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN last_result = 'wrong' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(CASE WHEN last_result = 'revealed' THEN 1 ELSE 0 END), 0), \
+                     COALESCE(SUM(reps), 0), \
+                     COALESCE(SUM(lapses), 0) \
+                  FROM lines",
+                rusqlite::params![now],
+                |row| {
+                    Ok(TrainerStats {
+                        total: row.get(0)?,
+                        due_now: row.get(1)?,
+                        learned: row.get(2)?,
+                        never_reviewed: row.get(3)?,
+                        best_streak: row.get(4)?,
+                        correct: row.get(5)?,
+                        wrong: row.get(6)?,
+                        revealed: row.get(7)?,
+                        total_reviews: row.get(8)?,
+                        total_lapses: row.get(9)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("library: trainer stats: {}", e))
     }
 
     fn find_by_sha(&self, sha: &str) -> Result<Option<i64>, String> {
@@ -1684,6 +1750,63 @@ mod tests {
         let conn = Connection::open(&path).expect("reopen");
         let version: i64 = conn.pragma_update_only("user_version").expect("version");
         assert_eq!(version, SCHEMA_VERSION);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The trainer's aggregate statistics (user-signed-off 2026-12-29,
+    /// trainer polish): the counts over a small, fully-known schedule —
+    /// due/learned/never-reviewed, the best CURRENT streak, the review and
+    /// lapse sums, and the last-result tally the accuracy derives from.
+    #[test]
+    fn trainer_stats_aggregate_the_schedule() {
+        let (mut lib, path) = temp_lib("trainer_stats");
+        let game_id = lib.store_game(ONE_GAME, "test").expect("store");
+        let line = |sans: &[&str]| -> Vec<String> { sans.iter().map(|s| s.to_string()).collect() };
+        let hash_of = |sans: &[&str]| -> String {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(sans.join(" ").as_bytes());
+            h.finalize().iter().map(|b| format!("{:02x}", b)).collect()
+        };
+
+        // Empty library: all-zero stats (not an error).
+        let s = lib.trainer_stats().expect("stats on empty");
+        assert_eq!(s.total, 0);
+        assert_eq!(s.due_now, 0);
+        assert_eq!(s.best_streak, 0);
+
+        // Three lines: A graduated (3 correct -> learned, streak 3),
+        // B lapsed once after 2 correct (streak reset to 0, 1 lapse),
+        // C never reviewed (due immediately).
+        let a = line(&["e4", "e5", "Nf3"]);
+        let b = line(&["d4", "d5"]);
+        let c = line(&["c4"]);
+        lib.upsert_line(game_id, &a).expect("upsert a");
+        lib.upsert_line(game_id, &b).expect("upsert b");
+        lib.upsert_line(game_id, &c).expect("upsert c");
+        let (ha, hb) = (hash_of(&["e4", "e5", "Nf3"]), hash_of(&["d4", "d5"]));
+        for _ in 0..3 {
+            lib.review_line(&ha, true).expect("a correct");
+        }
+        lib.review_line(&hb, true).expect("b correct 1");
+        lib.review_line(&hb, true).expect("b correct 2");
+        lib.review_line(&hb, false).expect("b lapse");
+
+        let s = lib.trainer_stats().expect("stats");
+        assert_eq!(s.total, 3);
+        assert_eq!(s.due_now, 2, "B (lapsed, due now) + C (new, due now)");
+        assert_eq!(s.learned, 1, "only A graduated (reps >= 3)");
+        assert_eq!(s.never_reviewed, 1, "only C");
+        assert_eq!(s.best_streak, 3, "A's current streak is the max");
+        // `SUM(reps)` counts the CURRENT streaks: A 3 + B 0 (the lapse
+        // reset it) + C 0 = 3. (A true lifetime review count would need a
+        // review log the schema deliberately does not keep.)
+        assert_eq!(s.total_reviews, 3, "current reps: 3 + 0 (lapsed) + 0");
+        assert_eq!(s.total_lapses, 1);
+        // Last-result tally: A "correct", B "wrong" (the lapse), C "".
+        assert_eq!(s.correct, 1);
+        assert_eq!(s.wrong, 1);
+        assert_eq!(s.revealed, 0);
         std::fs::remove_file(&path).ok();
     }
 }

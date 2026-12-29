@@ -663,6 +663,12 @@ pub struct App {
     /// The "New game vs engine" side-choice dialog is open (headless-test
     /// metric: `play_dialog_open`).
     play_dialog_open: bool,
+    /// The "📊 Trainer stats" window is open (user-signed-off 2026-12-29,
+    /// trainer polish; headless-test metric: `trainer_stats_open`). The
+    /// window's CONTENT is re-queried from the library every frame it is
+    /// open (the schedule can change under it — e.g. a session completed
+    /// elsewhere) — no cached snapshot.
+    trainer_stats_open: bool,
     /// The side chosen in the dialog before pressing Start (White default).
     play_dialog_side: Color,
     /// The "Chess960 (random start)" checkbox state in the New-game dialog
@@ -858,6 +864,7 @@ impl App {
             play_over: None,
             play_save_offered: false,
             play_dialog_open: false,
+            trainer_stats_open: false,
             play_dialog_side: Color::White,
             play_dialog_960: false,
             play_dialog_clock: 0,
@@ -2282,6 +2289,8 @@ impl App {
         self.central(ctx);
         // Play-mode dialogs (side choice + game over) float above everything.
         self.play_dialogs(ctx);
+        // The trainer stats window (user-signed-off 2026-12-29).
+        self.trainer_stats_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -2357,6 +2366,7 @@ impl App {
                 let mut add_lib_clicked = false;
                 let mut course_clicked = false;
                 let mut train_clicked = false;
+                let mut stats_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2401,6 +2411,17 @@ impl App {
                             train_clicked = true;
                             ui.close_menu();
                         }
+                        if ui
+                            .button("📊 Trainer stats…")
+                            .on_hover_text(
+                                "The spaced-repetition schedule at a glance: due/learned \n\
+                                 lines, streaks, accuracy",
+                            )
+                            .clicked()
+                        {
+                            stats_clicked = true;
+                            ui.close_menu();
+                        }
                     });
                 });
                 if open_clicked {
@@ -2426,6 +2447,9 @@ impl App {
                     {
                         self.import_as_course(&path.to_string_lossy());
                     }
+                }
+                if stats_clicked {
+                    self.trainer_stats_open = true;
                 }
                 if train_clicked {
                     self.start_due_training();
@@ -2616,6 +2640,126 @@ impl App {
                 });
             });
         });
+    }
+
+    /// The "📊 Trainer stats" window (user-signed-off 2026-12-29, trainer
+    /// polish): the spaced-repetition schedule at a glance — the aggregate
+    /// stats (`Library::trainer_stats`) plus the next few due lines with
+    /// their games. Re-queried from the library every frame it is open (no
+    /// cached snapshot — a session completed elsewhere updates it live).
+    /// A missing/unopenable library reads as all-zero stats, not an error
+    /// (the panel behaves the same way).
+    fn trainer_stats_window(&mut self, ctx: &egui::Context) {
+        if !self.trainer_stats_open {
+            return;
+        }
+        let mut close = false;
+        let mut start_training = false;
+        let stats = self.library().and_then(|lib| lib.trainer_stats().ok());
+        let due_preview = self
+            .library()
+            .and_then(|lib| lib.due_lines(5).ok())
+            .unwrap_or_default();
+        // Game labels for the preview rows ("White – Black"), resolved once
+        // (a single list query, not per row); a missing game shows its id.
+        let lib_opt = self.library();
+        let all_rows = lib_opt
+            .as_ref()
+            .and_then(|lib| lib.list(&crate::library::GameFilter::default()).ok())
+            .unwrap_or_default();
+        let mut preview: Vec<(String, String)> = Vec::new();
+        if lib_opt.is_some() {
+            for row in &due_preview {
+                let game = all_rows
+                    .iter()
+                    .find(|r| r.id == row.game_id)
+                    .map(|r| format!("{} – {}", r.white, r.black))
+                    .unwrap_or_else(|| format!("game #{}", row.game_id));
+                // The due date's DATE part (the RFC3339 timestamp's first
+                // 10 chars) — enough for "due soonest" triage.
+                let due_day = row.due.get(..10).unwrap_or(&row.due).to_string();
+                preview.push((
+                    game,
+                    format!("{due_day} · {} ply", row.line_text.split(' ').count()),
+                ));
+            }
+        }
+        egui::Window::new("Trainer stats")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                match &stats {
+                    Some(s) => {
+                        ui.horizontal(|ui| {
+                            ui.strong("Due now:");
+                            ui.label(s.due_now.to_string());
+                            ui.separator();
+                            ui.strong("Learned:");
+                            ui.label(format!("{} (of {} lines)", s.learned, s.total));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.strong("Best streak:");
+                            ui.label(format!("{} reps", s.best_streak));
+                            ui.separator();
+                            ui.strong("Scheduled reviews:");
+                            ui.label(format!("{} ({} lapses)", s.total_reviews, s.total_lapses));
+                        });
+                        let decided = s.correct + s.wrong + s.revealed;
+                        let acc = s
+                            .correct
+                            .checked_mul(100)
+                            .and_then(|c| c.checked_div(decided))
+                            .map(|p| format!("{p}%"))
+                            .unwrap_or_else(|| "—".to_string());
+                        ui.horizontal(|ui| {
+                            ui.strong("Accuracy (last results):");
+                            ui.label(format!(
+                                "{acc}  (✓ {} · ✗ {} · revealed {})",
+                                s.correct, s.wrong, s.revealed
+                            ));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.strong("New:");
+                            ui.label(format!("{} lines never reviewed", s.never_reviewed));
+                        });
+                        if !preview.is_empty() {
+                            ui.add_space(6.0);
+                            ui.strong("Due next:");
+                            for (game, when) in &preview {
+                                ui.label(format!("• {game} — due {when}"));
+                            }
+                        } else if let Some(s) = stats.as_ref() {
+                            if s.total == 0 {
+                                ui.add_space(6.0);
+                                ui.label("No quiz lines yet — import a course (📂 File) to start.");
+                            } else {
+                                ui.add_space(6.0);
+                                ui.label("Nothing is due — the schedule is up to date.");
+                            }
+                        }
+                    }
+                    None => {
+                        ui.label("No library available.");
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("📚 Train due").clicked() {
+                        start_training = true;
+                        close = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if start_training {
+            self.start_due_training();
+        }
+        if close {
+            self.trainer_stats_open = false;
+        }
     }
 
     /// Play-mode dialogs: the side-choice window (opened by the toolbar
@@ -9846,6 +9990,43 @@ mod tests {
         app.stop_tutor();
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         assert!(!app.tutor_complete_announced, "stop clears the flag");
+    }
+
+    /// The "📊 Trainer stats" window (user-signed-off 2026-12-29, trainer
+    /// polish): opens on the flag, renders without panicking over a real
+    /// library schedule, and closes on the flag. The numbers themselves are
+    /// covered by `library::tests::trainer_stats_aggregate_the_schedule`;
+    /// this guards the App-side wiring (menu -> flag -> window) and that
+    /// the window survives a rendered frame with a live schedule.
+    #[test]
+    fn trainer_stats_window_opens_and_closes() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "trainer_stats_window");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let game_id = lib.store_game(OPERA, "test").expect("stores");
+            let sans: Vec<String> = ["e4", "e5", "Nf3"].iter().map(|s| s.to_string()).collect();
+            lib.upsert_line(game_id, &sans).expect("upsert");
+        }
+        assert!(!app.trainer_stats_open, "closed by default");
+        // Open (the menu click sets the flag — the headless path is the
+        // flag itself; the menu button's rect is inside an egui menu and
+        // not recorded as a metric).
+        app.trainer_stats_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        // The window rendered against a live schedule without panicking;
+        // the stats behind it are sane.
+        let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+        let stats = lib.trainer_stats().expect("stats");
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.due_now, 1, "a fresh line is due");
+        // Close.
+        app.trainer_stats_open = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
     }
 
     /// The score DENOMINATOR is the LINE's length, never the settled count
