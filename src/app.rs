@@ -705,6 +705,23 @@ pub struct App {
     /// open (the schedule can change under it — e.g. a session completed
     /// elsewhere) — no cached snapshot.
     trainer_stats_open: bool,
+    /// The "🔍 Find position" window is open (Build 2 of the database
+    /// upgrade, user-signed-off 2026-12-29; headless-test metric:
+    /// `position_search_open`).
+    position_search_open: bool,
+    /// The FEN text box in the Find-position window (the user's query —
+    /// pasted, or filled by the "use current position" button).
+    position_search_fen: String,
+    /// The last search's results (re-queried on every Search click; empty
+    /// = no search run yet or no matches). Headless-test metric.
+    position_search_hits: Vec<crate::library::PositionHit>,
+    /// The last search's error (a non-FEN query), cleared on the next
+    /// search. Headless-test metric.
+    position_search_error: Option<String>,
+    /// The FEN to jump to after clicking a result row: the game id + the
+    /// queried FEN, consumed by the frame loop after the window closure
+    /// (the board is borrowed inside it).
+    position_jump_pending: Option<(i64, String)>,
     /// The side chosen in the dialog before pressing Start (White default).
     play_dialog_side: Color,
     /// The "Chess960 (random start)" checkbox state in the New-game dialog
@@ -904,6 +921,11 @@ impl App {
             play_save_offered: false,
             play_dialog_open: false,
             trainer_stats_open: false,
+            position_search_open: false,
+            position_search_fen: String::new(),
+            position_search_hits: Vec::new(),
+            position_search_error: None,
+            position_jump_pending: None,
             play_dialog_side: Color::White,
             play_dialog_960: false,
             play_dialog_clock: 0,
@@ -2387,6 +2409,8 @@ impl App {
         self.play_dialogs(ctx);
         // The trainer stats window (user-signed-off 2026-12-29).
         self.trainer_stats_window(ctx);
+        // The Find-position window (Build 2 of the database upgrade).
+        self.position_search_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -2464,6 +2488,7 @@ impl App {
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
+                let mut position_search_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2532,6 +2557,18 @@ impl App {
                             export_all_clicked = true;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if ui
+                            .button("🔍 Find position…")
+                            .on_hover_text(
+                                "Find library games that reach a position (paste a FEN or \n\
+                                 use the current board position)",
+                            )
+                            .clicked()
+                        {
+                            position_search_clicked = true;
+                            ui.close_menu();
+                        }
                     });
                 });
                 if open_clicked {
@@ -2566,6 +2603,15 @@ impl App {
                 }
                 if export_all_clicked {
                     self.export_all_to_library_file();
+                }
+                if position_search_clicked {
+                    // Pre-fill the box with the CURRENT board position when
+                    // one is loaded (the common case: "where else did I play
+                    // THIS?"); an empty box otherwise.
+                    if let Some(board) = self.board.as_ref() {
+                        self.position_search_fen = board.fen();
+                    }
+                    self.position_search_open = true;
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -2872,6 +2918,185 @@ impl App {
         }
         if close {
             self.trainer_stats_open = false;
+        }
+    }
+
+    /// The "🔍 Find position" window (Build 2 of the database upgrade,
+    /// user-signed-off 2026-12-29): exact-position search over the library.
+    /// The FEN box is pre-filled with the CURRENT board position when the
+    /// menu entry opens it ("where else did I play THIS?"); "Search" runs
+    /// `Library::find_by_position`; a result row loads that game and jumps
+    /// the board to the matched position (the jump is consumed by the frame
+    /// loop after the window closure — the board is borrowed inside).
+    fn position_search_window(&mut self, ctx: &egui::Context) {
+        if !self.position_search_open {
+            return;
+        }
+        let mut close = false;
+        let mut do_search = false;
+        let mut use_current = false;
+        let mut jump: Option<(i64, String)> = None;
+        egui::Window::new("Find position")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Library games that reach this position:");
+                let resp = egui::TextEdit::singleline(&mut self.position_search_fen)
+                    .hint_text("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+                    .desired_width(420.0)
+                    .show(ui);
+                // Enter in the box runs the search (the natural gesture).
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.response.has_focus() {
+                    do_search = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Use current position")
+                        .on_hover_text("Fill the box with the board's current FEN")
+                        .clicked()
+                    {
+                        use_current = true;
+                    }
+                    if ui.button("Search").clicked() {
+                        do_search = true;
+                    }
+                });
+                if let Some(err) = &self.position_search_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 60), err);
+                }
+                if !self.position_search_hits.is_empty() {
+                    ui.add_space(6.0);
+                    ui.strong(format!(
+                        "{} game(s) reach this position:",
+                        self.position_search_hits.len()
+                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for hit in &self.position_search_hits {
+                                let label = format!(
+                                    "{} – {} {}  (ply {})",
+                                    hit.white, hit.black, hit.result, hit.ply
+                                );
+                                if ui
+                                    .button(label)
+                                    .on_hover_text("Load this game and jump to the position")
+                                    .clicked()
+                                {
+                                    jump = Some((
+                                        hit.game_id,
+                                        self.position_search_fen.trim().to_string(),
+                                    ));
+                                    close = true;
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if use_current {
+            if let Some(board) = self.board.as_ref() {
+                self.position_search_fen = board.fen();
+            } else {
+                self.position_search_error =
+                    Some("No board loaded — open a game first.".to_string());
+            }
+        }
+        if do_search {
+            self.run_position_search();
+        }
+        if let Some((game_id, fen)) = jump {
+            self.position_jump_pending = Some((game_id, fen));
+        }
+        if close {
+            self.position_search_open = false;
+        }
+        // The jump is consumed HERE (after the window closure) so the board
+        // borrow inside `show` cannot conflict.
+        if let Some((game_id, fen)) = self.position_jump_pending.take() {
+            self.load_and_jump_to_position(game_id, &fen);
+        }
+    }
+
+    /// Run the position search for the window's FEN box: results into
+    /// `position_search_hits`, a non-FEN query into `position_search_error`.
+    fn run_position_search(&mut self) {
+        let fen = self.position_search_fen.trim().to_string();
+        self.position_search_error = None;
+        if fen.is_empty() {
+            self.position_search_error =
+                Some("Paste a FEN (or use the current position).".to_string());
+            self.position_search_hits.clear();
+            return;
+        }
+        match self.library() {
+            Some(lib) => match lib.find_by_position(&fen) {
+                Ok(hits) => {
+                    if hits.is_empty() {
+                        self.position_search_error =
+                            Some("No library game reaches this position.".to_string());
+                    }
+                    self.position_search_hits = hits;
+                }
+                Err(e) => {
+                    self.position_search_error = Some(e);
+                    self.position_search_hits.clear();
+                }
+            },
+            None => {
+                self.position_search_error = Some("cannot resolve the library path".to_string());
+                self.position_search_hits.clear();
+            }
+        }
+    }
+
+    /// Load library game `game_id` and jump the board to the position
+    /// matching `fen` (the result row's click path). The jump target is
+    /// resolved by re-parsing + replaying the game (the same path the
+    /// library loader uses), so the board lands exactly where the search
+    /// says the position is.
+    fn load_and_jump_to_position(&mut self, game_id: i64, fen: &str) {
+        let Some(lib) = self.library() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        let loaded = lib.load_game(game_id);
+        let game = match loaded {
+            Ok(g) => g,
+            Err(e) => {
+                self.load_error = Some(format!("Library load failed: {e}"));
+                return;
+            }
+        };
+        self.games = vec![game];
+        self.game_index = 0;
+        self.library_selected_id = Some(game_id);
+        self.rebuild_board();
+        self.load_error = None;
+        // Jump: find the node whose FEN matches and route the cursor there.
+        let node = match lib.position_node_of(game_id, fen) {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                self.status =
+                    "Position search: the game no longer contains that position.".to_string();
+                return;
+            }
+            Err(e) => {
+                self.status = format!("Position search: {e}");
+                return;
+            }
+        };
+        if let Some(board) = self.board.as_mut() {
+            if board.goto_node(node) {
+                self.status = "Position search: jumped to the matched position.".to_string();
+            } else {
+                self.status =
+                    "Position search: the position could not be reached on the board.".to_string();
+            }
         }
     }
 
@@ -10395,6 +10620,69 @@ mod tests {
         assert_eq!(stats.due_now, 1, "a fresh line is due");
         // Close.
         app.trainer_stats_open = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The "🔍 Find position" window (Build 2 of the database upgrade,
+    /// user-signed-off 2026-12-29): the App-side wiring — the search runs
+    /// through the window's state, a hit loads the game AND jumps the board
+    /// to the matched position, and a non-FEN query reports instead of
+    /// crashing. The storage/query semantics are covered by
+    /// `library::tests::position_search_stores_hashes_and_finds_games`;
+    /// this guards the menu -> window -> board path.
+    #[test]
+    fn position_search_window_finds_and_jumps() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "position_search_window");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        // One game: 1.e4 e5 2.Nf3 — the position after 1.e4 is the query.
+        let pgn = "[Event \"PS\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n1.e4 e5 2.Nf3 *\n";
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(pgn, "test").expect("stores");
+        }
+        assert!(!app.position_search_open, "closed by default");
+
+        // Search through the window's own state (the headless path is the
+        // state the menu/buttons write; the menu button's rect is inside an
+        // egui menu and not recorded as a metric).
+        let after_e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        app.position_search_open = true;
+        app.position_search_fen = after_e4.to_string();
+        app.run_position_search();
+        assert_eq!(app.position_search_hits.len(), 1, "one game matches");
+        assert_eq!(app.position_search_hits[0].ply, 1);
+        assert!(app.position_search_error.is_none());
+        let game_id = app.position_search_hits[0].game_id;
+
+        // A non-FEN query reports, does not crash, clears the hits.
+        app.position_search_fen = "not a fen".to_string();
+        app.run_position_search();
+        assert!(app.position_search_error.is_some());
+        assert!(app.position_search_hits.is_empty());
+
+        // The jump path: load + goto the matched node, driven through the
+        // same function the result row's click calls.
+        app.load_and_jump_to_position(game_id, after_e4);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        let board = app.board.as_ref().expect("board loaded");
+        assert_eq!(
+            board.fen(),
+            after_e4,
+            "the board sits on the matched position"
+        );
+        assert!(
+            app.status.contains("jumped to the matched position"),
+            "{}",
+            app.status
+        );
+
+        // Close.
+        app.position_search_open = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         std::fs::remove_file(&lib_path).ok();
     }
