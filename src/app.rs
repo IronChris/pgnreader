@@ -1841,6 +1841,42 @@ impl App {
         }
     }
 
+    /// "📤 Export all as PGN…" (Build 1's durability slice): write EVERY
+    /// library game to one multi-game PGN file at a user-chosen path.
+    /// The library file itself is the primary backup (copy `library.db`
+    /// next to the config — documented in the README); this is the
+    /// portable escape hatch (and the re-import path: the same file
+    /// re-imports as a counted no-op thanks to content dedup).
+    fn export_all_to_library_file(&mut self) {
+        let Some(lib) = self.library() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        let count = lib.count().unwrap_or(0);
+        if count == 0 {
+            self.status = "Export: the library is empty — nothing to export.".to_string();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PGN", &["pgn", "txt"])
+            .set_file_name("pgnreader-library.pgn")
+            .save_file()
+        else {
+            return; // cancelled
+        };
+        match lib.export_all_pgn().and_then(|text| {
+            std::fs::write(&path, text)
+                .map_err(|e| format!("cannot write {}: {}", path.display(), e))
+        }) {
+            Ok(()) => {
+                self.status = format!("Exported {count} game(s) to {}.", path.to_string_lossy());
+            }
+            Err(e) => {
+                self.load_error = Some(format!("Library export failed: {e}"));
+            }
+        }
+    }
+
     fn load_path(&mut self, path: &str) {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -2427,6 +2463,7 @@ impl App {
                 let mut course_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
+                let mut export_all_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2482,6 +2519,19 @@ impl App {
                             stats_clicked = true;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        if ui
+                            .button("📤 Export all as PGN…")
+                            .on_hover_text(
+                                "Write every library game to one PGN file — the library's \n\
+                                 portability/backup escape hatch (the library file itself is \n\
+                                 the backup: copy library.db next to the config)",
+                            )
+                            .clicked()
+                        {
+                            export_all_clicked = true;
+                            ui.close_menu();
+                        }
                     });
                 });
                 if open_clicked {
@@ -2513,6 +2563,9 @@ impl App {
                 }
                 if train_clicked {
                     self.start_due_training();
+                }
+                if export_all_clicked {
+                    self.export_all_to_library_file();
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.

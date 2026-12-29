@@ -70,6 +70,20 @@ live FEN in the status bar.*
   round-trips): save the current game *with your board branches*,
   import files, filter by text/result/ECO/date. Additive schema
   migrations; old libraries open untouched in new builds.
+- **Full-text header search** — the filter box routes word-like
+  queries to an FTS5 index over white / black / event / opening /
+  round / site (token + prefix matching: `carls*` finds Carlsen);
+  anything else keeps substring matching. Built on the bundled
+  SQLite — no extra dependencies.
+- **Scale-ready** — the games panel fetches a window of rows around
+  the selection (auto-sized to the panel), so a 50k-game library
+  lists and pages as fast as a 166-game one; `[` / `]` walk the
+  full filtered set.
+- **Export & backup** — "📤 Export all as PGN…" writes every game
+  to one portable file. **The library IS the backup:** `library.db`
+  next to the config is the whole library — copy it (or the whole
+  directory) and you have a complete backup; the app is never the
+  only copy of your games.
 - **Play vs engine** — side choice, optional 5+0 / 10+0 clocks,
   Chess960 random starts, a dedicated play engine (the eval bar stays
   live), skill-scaled move budgets, castling by dragging the king along
