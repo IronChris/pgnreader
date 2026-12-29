@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS positions (
 );
 CREATE INDEX IF NOT EXISTS idx_positions_sha ON positions(fen_sha);
 CREATE INDEX IF NOT EXISTS idx_positions_game ON positions(game_id);
+CREATE INDEX IF NOT EXISTS idx_games_sha ON games(content_sha);
 "#;
 
 /// The v6 addition (Build 3 of the database upgrade — user-signed-off
@@ -238,6 +239,44 @@ fn index_positions_for_game(
         .map_err(|e| format!("library: positions insert: {}", e))?;
     }
     Ok(())
+}
+
+/// Whether the FTS5 header index exists on a connection (the free twin of
+/// the method — the transaction path needs it without `&self`).
+fn fts_ready(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE name = 'games_fts' LIMIT 1",
+        [],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Index one game's positions inside a caller's transaction (the batched
+/// import): the same work as `index_positions_for_game`, guarded by the
+/// table's existence on the transaction's connection.
+fn index_positions_tx(
+    tx: &rusqlite::Transaction<'_>,
+    game_id: i64,
+    game: &crate::pgn::PgnGame,
+) -> Result<(), String> {
+    let ready: bool = tx
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'positions' LIMIT 1",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some();
+    if !ready {
+        return Ok(());
+    }
+    index_positions_for_game(tx, game_id, game)
 }
 
 /// Index ONE game into `games_fts` (plain insert — every caller indexes
@@ -580,6 +619,12 @@ impl Library {
                 .is_some();
             conn.execute_batch(SCHEMA_V5_POSITIONS)
                 .map_err(|e| format!("library: creating positions table: {}", e))?;
+            // The dedup index (the MEGA-scale import fix): content_sha had
+            // NO index — the per-game dedup check was a FULL TABLE SCAN per
+            // game, i.e. O(n^2) over an import (15k games crawled; the
+            // index makes it O(n log n)). Idempotent on every open.
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_games_sha ON games(content_sha)")
+                .map_err(|e| format!("library: dedup index: {}", e))?;
             if !positions_existed {
                 // First v5 open: hash every stored game's position chain.
                 // Done through the same helper the insert path uses, so a
@@ -639,6 +684,14 @@ impl Library {
         let mut imported = 0;
         let mut skipped = 0;
         let now = utc_now_rfc3339();
+        // ONE transaction per batch (the MEGA-scale import fix): without
+        // it every INSERT and every position row was its own implicit
+        // transaction — a disk sync PER GAME. The streaming import's
+        // batches commit as units, so progress stays durable per batch.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("library: import transaction: {}", e))?;
         for ig in games {
             let sha = content_sha256(&ig.pgn);
             let dup: bool = self
@@ -657,11 +710,13 @@ impl Library {
                 continue;
             }
             let rec = header_columns(&ig.game, ig.pgn.clone(), source_file, &now, "import", &sha);
-            let id = self.insert_record(&rec)?;
+            let id = self.insert_record_tx(&tx, &rec)?;
             // v5: hash the game's position chain for position search.
-            self.index_positions(id, &ig.game)?;
+            index_positions_tx(&tx, id, &ig.game)?;
             imported += 1;
         }
+        tx.commit()
+            .map_err(|e| format!("library: import commit: {}", e))?;
         Ok((imported, skipped))
     }
 
@@ -1357,8 +1412,25 @@ impl Library {
 
     #[allow(clippy::too_many_arguments)]
     fn insert_record(&mut self, rec: &GameRecord) -> Result<i64, String> {
-        self.conn
-            .execute(
+        self.insert_record_conn(&self.conn, rec)
+    }
+
+    /// The INSERT inside a caller's transaction (the batched import): the
+    /// same statement, executed on the transaction's connection.
+    fn insert_record_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        rec: &GameRecord,
+    ) -> Result<i64, String> {
+        self.insert_record_conn(tx, rec)
+    }
+
+    fn insert_record_conn(
+        &self,
+        conn: &rusqlite::Connection,
+        rec: &GameRecord,
+    ) -> Result<i64, String> {
+        conn.execute(
                 "INSERT INTO games (pgn, source_file, imported_at, source, event, site, round, \
                  \"date\", date_sort, white, white_elo, black, black_elo, result, time_control, \
                  utc_date, ec0, ec0_url, opening, move_count, start_fen, content_sha, \
@@ -1391,12 +1463,12 @@ impl Library {
                 ],
             )
             .map_err(|e| format!("library: insert: {}", e))?;
-        let id = self.conn.last_insert_rowid_checked()?;
+        let id = conn.last_insert_rowid_checked()?;
         // v4: keep the FTS5 header index in step with every insert (a
         // no-op if the table is somehow missing — the index is a derived
         // structure; `games` stays the source of truth).
-        if self.fts_ready() {
-            fts_index_game(&self.conn, id)?;
+        if fts_ready(conn) {
+            fts_index_game(conn, id)?;
         }
         Ok(id)
     }
