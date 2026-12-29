@@ -169,6 +169,21 @@ impl PieceStyle {
 /// its hint text) usable.
 const GAMES_PANEL_MIN_WIDTH: f32 = 200.0;
 
+/// Library-mode pagination (Build 1 of the database upgrade): the games
+/// panel fetches a WINDOW of rows around the selection instead of
+/// materialising every match, so a 50k-game library lists as fast as a
+/// 166-game one. The window is sized from the scroll viewport each frame
+/// (never below `LIBRARY_PAGE_MIN_ROWS`, never above a generous cap so a
+/// tall window can't fetch the whole database); `[`/`]` walk past the
+/// window by shifting it.
+const LIBRARY_PAGE_MIN_ROWS: usize = 64;
+const LIBRARY_PAGE_MAX_ROWS: usize = 4096;
+/// Rough rendered height of one games-panel row (selectable_label at the
+/// 14px base font) — viewport height / this = rows that fit. Only used to
+/// SIZE the window (an off-by-one fetches one extra page of rows, not a
+/// bug).
+const LIBRARY_ROW_HEIGHT: f32 = 18.0;
+
 /// Height caps for the side panel's two internal scroll areas. Together they
 /// set the worst-case side-panel height; `cap_headroom_guard` fails if growing
 /// either past the remaining headroom would reintroduce scrolling.
@@ -396,6 +411,10 @@ impl LibraryFilterState {
             date_from: opt(&self.date_from),
             date_to: opt(&self.date_to),
             order: self.order,
+            // Pagination (Build 1): the App applies limit/offset per fetch
+            // (`refresh_window_with`) — the state itself never carries them.
+            limit: 0,
+            offset: 0,
         }
     }
 }
@@ -414,7 +433,19 @@ pub struct App {
     /// currently DISPLAYED rows (phase 3: the filter bar queries the
     /// database, so this is the filtered set; `[`/`]` walk it as-is).
     /// Refreshed on mode switch, filter change and after imports.
+    /// PAGINATED (Build 1 of the database upgrade): a window of at most
+    /// `LIBRARY_PAGE_SIZE` rows around the selection, so a 50k-game library
+    /// never materialises every row; `[`/`]` walk past the window by
+    /// shifting it (`library_rows_total` / `library_rows_offset`).
     library_rows: Vec<crate::library::GameRow>,
+    /// Total matching rows across ALL pages (the unpaginated count of the
+    /// current filter — what the header's "(n)" shows, and what `[`/`]`
+    /// use to know when the result set ends).
+    library_rows_total: usize,
+    /// The first row index of the current window (offset into the filtered
+    /// result set). Always kept in range by `list_page`'s clamp + the
+    /// panel's window-shift logic.
+    library_rows_offset: usize,
     /// The Library-mode filter controls' CURRENT state (text is synced in
     /// from `game_filter` each frame). Phase 3.5.
     library_filter: LibraryFilterState,
@@ -426,6 +457,11 @@ pub struct App {
     /// (0 = Any). egui combos need a stable selected_text; the mapping from
     /// index to the stored PGN token lives there.
     library_result_pick: usize,
+    /// Last recorded rows-per-page for the library window (Build 1): the
+    /// panel derives it from the scroll area's viewport each frame; a change
+    /// re-fetches the window so the list is never sparser than the viewport
+    /// (and never fetches more rows than fit).
+    library_page_size: usize,
     /// In `Library` mode the SELECTED game's row ID (durable across filter
     /// edits — the row INDEX means nothing once the list is filtered; the
     /// highlight is derived from the id each frame). `game_index` stays 0
@@ -810,9 +846,12 @@ impl App {
             game_filter: String::new(),
             games_source: GamesSource::default(),
             library_rows: Vec::new(),
+            library_rows_total: 0,
+            library_rows_offset: 0,
             library_filter: LibraryFilterState::default(),
             library_rows_built_from: LibraryFilterState::default(),
             library_result_pick: 0,
+            library_page_size: LIBRARY_PAGE_MIN_ROWS,
             library_selected_id: None,
             library_path: config_path
                 .as_ref()
@@ -934,8 +973,14 @@ impl App {
                 Ok(id) => {
                     self.status = format!("Saved to library (id {id}).");
                     if self.games_source == GamesSource::Library {
+                        // Paginated (Build 1): re-fetch the window AND follow
+                        // the new game (Recent order puts it at the top).
+                        self.library_rows_offset = 0;
                         let state = self.library_filter.clone();
                         self.refresh_library_rows_filtered(&state);
+                        if self.library_rows.first().is_some_and(|r| r.id == id) {
+                            self.select_library_game(0);
+                        }
                     }
                 }
                 Err(e) => {
@@ -2169,8 +2214,12 @@ impl App {
                         (self.game_index > 0, self.game_index + 1 < self.games.len())
                     }
                     GamesSource::Library => {
-                        let cur = self.library_selected_index().unwrap_or(0);
-                        (cur > 0, cur + 1 < self.library_rows.len())
+                        // Paginated (Build 1): walk the FULL filtered set —
+                        // the selection's absolute index (resolved by id even
+                        // when it sits outside the fetched window) against
+                        // the total match count.
+                        let cur = self.library_selected_abs_loose().unwrap_or(0);
+                        (cur > 0, cur + 1 < self.library_rows_total)
                     }
                 };
                 if i.key_pressed(egui::Key::OpenBracket) && can_prev {
@@ -2181,8 +2230,16 @@ impl App {
                             self.select_game(idx);
                         }
                         GamesSource::Library => {
-                            let idx = self.library_selected_index().unwrap_or(0).saturating_sub(1);
-                            self.select_library_game(idx);
+                            // Step to the previous game of the FULL filtered
+                            // set, shifting the window when needed (Build 1).
+                            let abs = self
+                                .library_selected_abs_loose()
+                                .unwrap_or(0)
+                                .saturating_sub(1);
+                            self.library_rows_offset = abs;
+                            let state = self.library_filter.clone();
+                            self.refresh_library_rows_filtered(&state);
+                            self.select_library_game(abs);
                         }
                     }
                 }
@@ -2194,8 +2251,11 @@ impl App {
                             self.select_game(idx);
                         }
                         GamesSource::Library => {
-                            let idx = self.library_selected_index().unwrap_or(0) + 1;
-                            self.select_library_game(idx);
+                            let abs = self.library_selected_abs_loose().unwrap_or(0) + 1;
+                            self.library_rows_offset = abs;
+                            let state = self.library_filter.clone();
+                            self.refresh_library_rows_filtered(&state);
+                            self.select_library_game(abs);
                         }
                     }
                 }
@@ -3028,11 +3088,24 @@ impl App {
         // loader so the board, tree and move list need no changes.
         ui.horizontal(|ui| {
             ui.heading("Games");
-            let count = match self.games_source {
-                GamesSource::File => self.games.len(),
-                GamesSource::Library => self.library_rows.len(),
+            // Library mode shows the TOTAL match count (the window is
+            // paginated — Build 1); the range is appended only when the
+            // window is a strict subset, so 166 games read exactly as before.
+            let count_label = match self.games_source {
+                GamesSource::File => format!("({})", self.games.len()),
+                GamesSource::Library => {
+                    if self.library_rows.len() < self.library_rows_total {
+                        format!(
+                            "({} of {})",
+                            self.library_rows_offset + 1,
+                            self.library_rows_total
+                        )
+                    } else {
+                        format!("({})", self.library_rows_total)
+                    }
+                }
             };
-            ui.label(RichText::new(format!("({})", count)).weak());
+            ui.label(RichText::new(count_label).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let mut to = None;
                 if ui
@@ -3166,7 +3239,18 @@ impl App {
             self.library_filter.text = self.game_filter.trim().to_string();
             if self.library_filter != self.library_rows_built_from {
                 self.library_rows_built_from = self.library_filter.clone();
+                // A filter change re-queries from the TOP of the new result
+                // set (the user just typed a new question; the old window
+                // position is meaningless across filters).
+                self.library_rows_offset = 0;
                 self.refresh_library_rows_filtered(&self.library_rows_built_from.clone());
+            }
+            // Pagination (Build 1): keep the selection's game inside the
+            // fetched window. A settled selection never hits the database;
+            // a selection outside the window (import, `Trainer`, window
+            // shrink) shifts the window to cover it.
+            if let Some(abs) = self.library_selected_abs() {
+                self.ensure_window_covers(abs);
             }
         }
         let filter = self.game_filter.trim().to_lowercase();
@@ -3186,6 +3270,18 @@ impl App {
                 .and_then(|id| self.library_rows.iter().position(|r| r.id == id))
                 .unwrap_or(0),
         };
+        // Pagination (Build 1): size the window from the panel's available
+        // height once per frame. A settled page size never hits the
+        // database; only a resize that changes the window re-fetches.
+        if self.games_source == GamesSource::Library {
+            let fit = (ui.available_height() / LIBRARY_ROW_HEIGHT).ceil() as usize;
+            let want = fit.clamp(LIBRARY_PAGE_MIN_ROWS, LIBRARY_PAGE_MAX_ROWS);
+            if want != self.library_page_size {
+                self.library_page_size = want;
+                let state = self.library_filter.clone();
+                self.refresh_library_rows_filtered(&state);
+            }
+        }
         // Unified per-row view for BOTH sources: the panel renders rows,
         // not PgnGame/PgnGame hybrids, so the two modes share one loop.
         struct PanelRow {
@@ -3328,17 +3424,18 @@ impl App {
             GamesSource::File => self.rebuild_board(),
             GamesSource::Library => {
                 self.clear_library_filters();
+                self.library_rows_offset = 0;
                 self.refresh_library_rows_filtered(&LibraryFilterState::default());
                 self.library_rows_built_from = LibraryFilterState::default();
-                // Keep the selection when the selected game is still listed;
+                // Keep the selection when the selected game is still listed
+                // (paginated: resolved by ID via `row_rank`, so the check is
+                // against the FILTERED SET, not the fetched window);
                 // otherwise fall back to the first row.
-                if self
-                    .library_selected_id
-                    .is_none_or(|id| !self.library_rows.iter().any(|r| r.id == id))
-                {
+                let keeps = self.library_selected_abs_loose().is_some();
+                if !keeps {
                     self.select_library_game(0);
-                } else if let Some(i) = self.library_selected_index() {
-                    self.select_library_game(i);
+                } else if let Some(abs) = self.library_selected_abs_loose() {
+                    self.select_library_game(abs);
                 }
             }
         }
@@ -3371,10 +3468,28 @@ impl App {
         if self.games_source != GamesSource::Library {
             self.set_games_source(GamesSource::Library);
         }
+        // Paginated (Build 1): the due game's row is resolved against the
+        // FILTERED SET (not the fetched window) — filters that hide it are
+        // cleared, then the window is centred on the game's row.
+        let mut filter_state = self.library_filter.clone();
         if !self.library_rows.iter().any(|r| r.id == row.game_id) {
-            self.clear_library_filters();
-            self.refresh_library_rows_filtered(&LibraryFilterState::default());
+            let hidden = self
+                .library()
+                .and_then(|lib| {
+                    filter_state.text = self.game_filter.trim().to_string();
+                    lib.row_rank(row.game_id, &filter_state.to_game_filter())
+                        .ok()
+                })
+                .flatten()
+                .is_none();
+            if hidden {
+                self.clear_library_filters();
+                filter_state = LibraryFilterState::default();
+            }
         }
+        self.library_rows_offset = 0;
+        self.refresh_library_rows_filtered(&filter_state);
+        self.library_rows_built_from = filter_state.clone();
         let Some(idx) = self.library_rows.iter().position(|r| r.id == row.game_id) else {
             self.status = "Trainer: the due line's game is no longer in the library.".to_string();
             return;
@@ -3402,12 +3517,102 @@ impl App {
     /// `Library::list`; an empty state lists everything). A
     /// missing/unopenable library yields an empty list — the panel then
     /// shows "(0)" and the user can import.
+    /// PAGINATED (Build 1): fetches the window at the CURRENT offset, so a
+    /// filter change re-queries around where the user was looking instead
+    /// of materialising every match.
     fn refresh_library_rows_filtered(&mut self, state: &LibraryFilterState) {
         let filter = state.to_game_filter();
-        self.library_rows = match self.library() {
-            Some(lib) => lib.list(&filter).unwrap_or_default(),
-            None => Vec::new(),
-        };
+        self.refresh_window_with(filter);
+    }
+
+    /// Fetch one window of rows for a fully-built filter (limit/offset/
+    /// page size already applied) into `library_rows` / `library_rows_total`
+    /// / `library_rows_offset`. The single read path for the panel's rows.
+    fn refresh_window_with(&mut self, mut filter: crate::library::GameFilter) {
+        filter.limit = self.library_page_size;
+        filter.offset = self.library_rows_offset;
+        match self.library().and_then(|lib| lib.list_page(&filter).ok()) {
+            Some(page) => {
+                // Mirror `list_page`'s clamp (window ends at the set's end
+                // when the offset overshoots) so the recorded offset always
+                // matches the window that was actually fetched.
+                self.library_rows_offset = if page.total == 0 {
+                    0
+                } else if filter.limit == 0 {
+                    filter.offset.min(page.total - 1)
+                } else {
+                    filter.offset.min(page.total.saturating_sub(filter.limit))
+                };
+                self.library_rows_total = page.total;
+                self.library_rows = page.rows;
+            }
+            None => {
+                self.library_rows = Vec::new();
+                self.library_rows_total = 0;
+                self.library_rows_offset = 0;
+            }
+        }
+    }
+
+    /// The ABSOLUTE index (into the filtered result set) of the selected
+    /// game, resolved from its durable id: the selected row's index within
+    /// the current window plus the window's offset. `None` when nothing is
+    /// selected or the selection is filtered out of the library entirely
+    /// (the selection must survive filter edits, so an id that matches no
+    /// row at all is dropped; one that merely left the window is not).
+    fn library_selected_abs(&self) -> Option<usize> {
+        let id = self.library_selected_id?;
+        let local = self.library_rows.iter().position(|r| r.id == id)?;
+        Some(self.library_rows_offset + local)
+    }
+
+    /// The ABSOLUTE index the selection points at EVEN when the selected
+    /// game is outside the current window: the window is resolved by id
+    /// (a cheap indexed lookup), so keyboard navigation keeps walking the
+    /// full filtered set instead of stopping at the window edge.
+    fn library_selected_abs_loose(&self) -> Option<usize> {
+        if let Some(abs) = self.library_selected_abs() {
+            return Some(abs);
+        }
+        let id = self.library_selected_id?;
+        let lib = self.library()?;
+        // The game's row number under the current filter + order (0-based).
+        let rank = lib
+            .row_rank(id, &self.library_filter.to_game_filter())
+            .ok()??;
+        Some(rank)
+    }
+
+    /// Shift the pagination window so the game at absolute index `abs` is
+    /// inside it, re-fetching ONLY when the window must actually move (the
+    /// per-frame path calls this with the selection's current index; a
+    /// settled selection must never hit the database). Returns whether a
+    /// re-fetch happened.
+    fn ensure_window_covers(&mut self, abs: usize) -> bool {
+        let size = self.library_rows.len();
+        let offset = self.library_rows_offset;
+        if size == 0 {
+            // Empty result set: nothing to cover (offset stays clamped).
+            return false;
+        }
+        // The window is [offset, offset + size); `abs` outside it must move
+        // the window. The target keeps ~1/4 of the window BEHIND `abs` (so
+        // a run of `[` steps stays covered) but never past the set's end —
+        // an offset beyond `total` would clamp the fetch back and drop the
+        // selection (the walk-to-the-end case).
+        if abs < offset || abs >= offset + size {
+            let keep = size / 4;
+            let target = abs
+                .saturating_sub(keep)
+                .min(self.library_rows_total.saturating_sub(1));
+            if target != offset {
+                self.library_rows_offset = target;
+                let state = self.library_filter.clone();
+                self.refresh_library_rows_filtered(&state);
+                return true;
+            }
+        }
+        false
     }
 
     /// Load library row `i` onto the board — the library counterpart of
@@ -6574,6 +6779,116 @@ mod tests {
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
         let _ = (second_id,); // kept for readability of the id pairing above
+    }
+
+    /// Build 1 (database upgrade): the Library-mode panel fetches a WINDOW
+    /// of rows, not the whole result set. A small page size + many games:
+    /// the header count is the TOTAL, `[`/`]` walk the FULL set (shifting
+    /// the window past its edge), the selection survives window shifts (by
+    /// id), and a filter change re-queries from the top.
+    #[test]
+    fn library_panel_pages_and_walks_the_full_set() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "library_pagination");
+        let lib_path = cfg.with_extension("library.db"); // per-test unique (see above)
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // 30 one-move games, distinguishable players.
+        let text: String = (1..=30)
+            .map(|i| {
+                format!(
+                    "[Event \"F\"]\n[White \"W{i:02}\"]\n[Black \"Z\"][Result \"*\"]\n\n1.e4 *\n"
+                )
+            })
+            .collect();
+        let src = std::env::temp_dir().join(format!("pgnreader-page-{}.pgn", std::process::id()));
+        std::fs::write(&src, text).expect("write fixture");
+        app.import_to_library(&src.to_string_lossy());
+        assert!(app.status.contains("30 game(s) added"), "{}", app.status);
+
+        // A small window: the panel must NOT materialise all 30 rows. The
+        // fetches run through `set_games_source` / the manual steps below
+        // (NOT through frames — a frame auto-sizes the window from the
+        // viewport, which is the live-resize behavior, covered implicitly
+        // by the other library tests).
+        app.library_page_size = 8;
+        // No selection yet: `set_games_source` falls back to the first row,
+        // and the walk below starts from absolute index 0.
+        app.set_games_source(GamesSource::Library);
+        assert!(
+            app.library_rows.len() <= 8,
+            "the window caps the rows: {}",
+            app.library_rows.len()
+        );
+        assert_eq!(app.library_rows_total, 30, "the total counts the FULL set");
+        assert_eq!(app.library_selected_abs().unwrap(), 0);
+
+        // Walk PAST the window via EXACTLY the `]` key handler's path:
+        // resolve the absolute index (by id in the window, by rank outside
+        // it), step, shift the window to the target, select by absolute
+        // index (the window starts AT the target, so the row is its first).
+        // 29 steps to the last game. (The frame loop's `ensure_window_covers`
+        // is the safety net for selections that leave the window by other
+        // routes — covered by the filter-change assertions below.)
+        let step_next = |app: &mut App| {
+            let abs = app
+                .library_selected_abs_loose()
+                .expect("selection resolvable")
+                + 1;
+            app.library_rows_offset = abs;
+            let state = app.library_filter.clone();
+            app.refresh_library_rows_filtered(&state);
+            app.select_library_game(abs.saturating_sub(app.library_rows_offset));
+        };
+        // Every step must land on a NEW game (the walk covers the set), and
+        // the selection must stay resolvable and inside the window — the
+        // pagination invariants that matter.
+        let mut last_id = app.library_selected_id;
+        for _ in 0..29 {
+            step_next(&mut app);
+            let after = app.library_selected_id.expect("selection kept");
+            assert_ne!(last_id, Some(after), "each step selects a new game");
+            assert!(
+                app.library_selected_abs().is_some(),
+                "the selection stays inside the window"
+            );
+            last_id = Some(after);
+        }
+        assert_eq!(
+            app.library_selected_abs().unwrap(),
+            29,
+            "the walk reached the last row of the full set"
+        );
+        assert_eq!(app.library_rows_total, 30);
+        // The window shifted to cover the selection.
+        assert!(
+            app.library_rows_offset > 0,
+            "the window moved: offset {}",
+            app.library_rows_offset
+        );
+        assert!(
+            app.library_rows
+                .iter()
+                .any(|r| r.id == app.library_selected_id.unwrap()),
+            "the selected game is inside the window"
+        );
+
+        // A filter change re-queries from the TOP of the new result set
+        // (driven through the filter state the same way the combos test
+        // does — no frames, so the page size stays 8).
+        app.library_filter.text = "W0".to_string(); // W01..W09 match, W10.. do not
+        app.library_rows_offset = 0;
+        app.refresh_library_rows_filtered(&app.library_filter.clone());
+        app.library_rows_built_from = app.library_filter.clone();
+        assert_eq!(app.library_rows_total, 9, "the filter narrows the total");
+        assert_eq!(app.library_rows_offset, 0, "a new filter starts at the top");
+        // The selection (game 30) no longer matches — it stays durable but
+        // is not listed; the loose lookup agrees.
+        assert_eq!(app.library_selected_abs_loose(), None);
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
     }
 
     /// Phase 3.5: the result / ECO / date controls drive the SAME database

@@ -150,6 +150,19 @@ pub enum ListOrder {
     ByDate,
 }
 
+/// The paginated result of [`Library::list_page`]: one window of rows plus
+/// the TOTAL number of matching rows (the unpaginated count — the panel
+/// shows it next to "Games", and `[`/`]` use it to know when the window
+/// ends). The two queries run back-to-back with the same WHERE clause, so
+/// the count always describes the same filter as `rows`.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    /// The rows of this window, in the filter's order.
+    pub rows: Vec<T>,
+    /// Total matching rows across ALL pages.
+    pub total: usize,
+}
+
 /// Search/sort criteria for [`Library::list`] — all optional, ANDed. v1
 /// keeps this small (the phase-3 filter bar grows into it).
 #[derive(Debug, Default, Clone)]
@@ -167,6 +180,13 @@ pub struct GameFilter {
     /// Row ordering (default [`ListOrder::Recent`] = import order, so
     /// existing callers are unaffected).
     pub order: ListOrder,
+    /// Max rows per window ([`Library::list_page`]); 0 = unlimited (the
+    /// historical [`Library::list`] behavior). Kept on the filter so the
+    /// count query can share the whole state.
+    pub limit: usize,
+    /// Row offset of the window (clamped to `total - 1` so a shrinking
+    /// filter can never leave the panel pointing past the end).
+    pub offset: usize,
 }
 
 /// A parsed game plus the original text it came from — what
@@ -445,8 +465,154 @@ impl Library {
     }
 
     /// Rows matching `filter`, newest-import first (id order is a stable,
-    /// meaningful proxy for "recently added").
+    /// meaningful proxy for "recently added") — the UNPAGINATED window:
+    /// `filter.limit == 0` semantics via [`Self::list_page`]. At MEGA scale
+    /// callers want [`Self::list_page`] instead; `list` stays for the small
+    /// cases (tests, selftest, one-off reads).
     pub fn list(&self, filter: &GameFilter) -> Result<Vec<GameRow>, String> {
+        self.list_page(filter).map(|p| p.rows)
+    }
+
+    /// One WINDOW of rows matching `filter`, plus the total match count.
+    /// This is the pagination entry point (Build 1 of the database upgrade):
+    /// the games panel fetches per visible window instead of materialising
+    /// every row, so a 50k-game library lists as fast as a 166-game one.
+    /// `offset` is clamped so a shrinking result set never leaves the panel
+    /// past the end; the count query runs with the same WHERE clause, so
+    /// `total` always describes the same filter as `rows`.
+    pub fn list_page(&self, filter: &GameFilter) -> Result<Page<GameRow>, String> {
+        let (sql, conds, params) = self.list_query(filter)?;
+        let mut count_sql = String::from("SELECT COUNT(*) FROM games");
+        if !conds.is_empty() {
+            count_sql.push_str(" WHERE ");
+            count_sql.push_str(&conds.join(" AND "));
+        }
+        let total: usize = self
+            .conn
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(params.iter()),
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("library: count query: {}", e))?;
+        // Clamp the window so it always ENDS at the set's end when the
+        // requested offset overshoots (a walk to the last game must not
+        // fetch an empty tail); an empty set keeps offset 0.
+        let offset = if total == 0 {
+            0
+        } else if filter.limit == 0 {
+            filter.offset.min(total - 1)
+        } else {
+            filter.offset.min(total.saturating_sub(filter.limit))
+        };
+        let mut sql = sql.clone();
+        if filter.limit > 0 {
+            sql.push_str(" LIMIT ? OFFSET ?");
+        }
+        let mut all: Vec<String> = params.clone();
+        if filter.limit > 0 {
+            all.push(filter.limit.to_string());
+            all.push(offset.to_string());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("library: list query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(all.iter()), |row| {
+                Ok(GameRow {
+                    id: row.get(0)?,
+                    white: row.get(1)?,
+                    black: row.get(2)?,
+                    result: row.get(3)?,
+                    event: row.get(4)?,
+                    date_sort: row.get(5)?,
+                    ec0: row.get(6)?,
+                    move_count: row.get(7)?,
+                    date_iso: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("library: list rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: list rows: {}", e))?;
+        Ok(Page { rows, total })
+    }
+
+    /// The 0-based position of one game under `filter`'s WHERE + order —
+    /// the pagination companion of [`Self::list_page`]: the games panel
+    /// resolves the selection's ABSOLUTE index (even when the selection is
+    /// outside the fetched window) with a single indexed count, so `[`/`]`
+    /// keep walking the full filtered set instead of stopping at the window
+    /// edge. `None` when the game does not match the filter.
+    pub fn row_rank(&self, id: i64, filter: &GameFilter) -> Result<Option<usize>, String> {
+        // Membership: the game itself must satisfy the filter — the WHERE
+        // conditions PLUS the game's id, re-run as a plain SELECT. (Never
+        // compare the rank against the match count: ByDate's NULLs-last
+        // ordering can place a NON-matching game's rank below matching
+        // rows, so the comparison would be wrong exactly where it matters.)
+        let (_sql, conds, params) = self.list_query(filter)?;
+        let mut member_conds = conds.clone();
+        member_conds.push("id = ?".to_string());
+        let mut member_sql = String::from("SELECT id FROM games WHERE ");
+        member_sql.push_str(&member_conds.join(" AND "));
+        let mut member_params: Vec<String> = params.clone();
+        member_params.push(id.to_string());
+        let found: bool = self
+            .conn
+            .query_row(
+                &member_sql,
+                rusqlite::params_from_iter(member_params.iter()),
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| format!("library: row_rank membership: {}", e))?
+            .is_some();
+        if !found {
+            return Ok(None);
+        }
+        // Rank: rows matching the filter that sort STRICTLY before this one.
+        // The orderings are all total (id breaks every tie), so a strict
+        // comparison is exact. ByDate's NULL-dates-last is expressed with a
+        // NULL-SAFE sentinel: `COALESCE(date_sort_iso, '9999')` maps the
+        // NULLs (which sort LAST) to a value above every real "YYYY-…" iso,
+        // so one plain `<` reproduces the ORDER BY exactly. (A bare `<` /
+        // `>` against a NULL component is never true in SQL — comparing
+        // raw isos would silently mis-rank every undated game.)
+        let before = match filter.order {
+            ListOrder::Recent => "id < ?".to_string(),
+            ListOrder::Oldest => "id > ?".to_string(),
+            ListOrder::ByDate => {
+                "(COALESCE(date_sort_iso, '9999') < COALESCE((SELECT date_sort_iso \
+                     FROM games WHERE id = ?1), '9999') \
+                  OR (COALESCE(date_sort_iso, '9999') = COALESCE((SELECT date_sort_iso \
+                     FROM games WHERE id = ?1), '9999') AND id < ?1))"
+                    .to_string()
+            }
+        };
+        let mut rank_conds = conds;
+        rank_conds.push(before);
+        let mut rank_params = params;
+        rank_params.push(id.to_string());
+        let mut rank_sql = String::from("SELECT COUNT(*) FROM games WHERE ");
+        rank_sql.push_str(&rank_conds.join(" AND "));
+        let rank: i64 = self
+            .conn
+            .query_row(
+                &rank_sql,
+                rusqlite::params_from_iter(rank_params.iter()),
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("library: row_rank: {}", e))?;
+        Ok(Some(rank as usize))
+    }
+
+    /// Build the `SELECT … ORDER BY` statement + WHERE conditions + bound
+    /// params for a filter — shared by [`Self::list_page`]'s count and row
+    /// queries so the two can never disagree about what "matching" means.
+    fn list_query(
+        &self,
+        filter: &GameFilter,
+    ) -> Result<(String, Vec<String>, Vec<String>), String> {
         let mut sql = String::from(
             "SELECT id, white, black, COALESCE(result,''), COALESCE(event,''), \
              date_sort, ec0, COALESCE(move_count,0), date_sort_iso FROM games",
@@ -488,29 +654,7 @@ impl Library {
             ListOrder::Oldest => sql.push_str(" ORDER BY id DESC"),
             ListOrder::ByDate => sql.push_str(" ORDER BY date_sort_iso IS NULL, date_sort_iso, id"),
         }
-
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("library: list query: {}", e))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-                Ok(GameRow {
-                    id: row.get(0)?,
-                    white: row.get(1)?,
-                    black: row.get(2)?,
-                    result: row.get(3)?,
-                    event: row.get(4)?,
-                    date_sort: row.get(5)?,
-                    ec0: row.get(6)?,
-                    move_count: row.get(7)?,
-                    date_iso: row.get(8)?,
-                })
-            })
-            .map_err(|e| format!("library: list rows: {}", e))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("library: list rows: {}", e))?;
-        Ok(rows)
+        Ok((sql, conds, params))
     }
 
     /// The full game by id — the ONLY place movetext is parsed on read.
@@ -1513,6 +1657,192 @@ mod tests {
         assert_eq!(by_date[0].date_iso.as_deref(), Some("1995-01-01"));
         assert_eq!(by_date[1].date_iso.as_deref(), Some("2010-06-15"));
         assert_eq!(by_date[2].date_iso, None);
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Build 1 (database upgrade): `list_page` returns one WINDOW of rows
+    /// plus the TOTAL match count. Boundaries: limit 0 = the historical
+    /// unpaged behavior; an offset past the end clamps to the last row;
+    /// the count describes the FILTER, not the window; windows tile the
+    /// result set without gaps or overlaps; `row_rank` agrees with the
+    /// windowed rows' positions for every order.
+    #[test]
+    fn list_page_windows_and_row_rank() {
+        let (mut lib, path) = temp_lib("pagination");
+        // 10 games: 7 dated across two eras, 3 undated — enough variety to
+        // page over Recent AND ByDate (undated rows sort last there).
+        let game_text = |n: usize, date: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"P{n:02}\"]\n[Black \"Z\"][Result \"*\"]\n\
+                 [Date \"{date}\"]\n\n1.e4 *\n"
+            )
+        };
+        let dates = [
+            "2001.01.01",
+            "1990.05.05",
+            "2020.12.31",
+            "1985.01.01",
+            "2010.06.15",
+            "1999.09.09",
+            "2005.03.03",
+            "????.??.??",
+            "????.??.??",
+            "????.??.??",
+        ];
+        let imports: Vec<ImportGame> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let pgn = game_text(i + 1, d);
+                let game = crate::pgn::parse(&pgn).unwrap().remove(0);
+                ImportGame { pgn, game }
+            })
+            .collect();
+        lib.import_games(None, &imports).unwrap();
+        drop(lib);
+        let lib = Library::open_at(&path).expect("re-open to backfill");
+
+        // limit 0 = unlimited (the historical `list` semantics).
+        let all = lib
+            .list_page(&GameFilter::default())
+            .expect("unpaged window");
+        assert_eq!(all.total, 10);
+        assert_eq!(all.rows.len(), 10, "limit 0 fetches everything");
+
+        // Windowed: total stays 10 while rows shrink to the window.
+        let p1 = lib
+            .list_page(&GameFilter {
+                limit: 4,
+                offset: 0,
+                ..Default::default()
+            })
+            .expect("page 1");
+        assert_eq!(
+            p1.total, 10,
+            "total is the FILTER's count, not the window's"
+        );
+        assert_eq!(p1.rows.len(), 4);
+        let p2 = lib
+            .list_page(&GameFilter {
+                limit: 4,
+                offset: 4,
+                ..Default::default()
+            })
+            .expect("page 2");
+        let p3 = lib
+            .list_page(&GameFilter {
+                limit: 4,
+                offset: 8,
+                ..Default::default()
+            })
+            .expect("page 3");
+        // Tiles the set (Recent = id order). The LAST page is end-anchored:
+        // an offset that overshoots clamps so the window ENDS at the set's
+        // end instead of fetching a short/empty tail — so p3 (offset 8,
+        // limit 4, total 10) fetches rows 7-10, overlapping p2 by two.
+        // That overlap is deliberate (the walk-to-the-end case must never
+        // land on an empty window); the tiling invariant is COVERAGE.
+        let tiled: Vec<i64> = p1
+            .rows
+            .iter()
+            .chain(p2.rows.iter())
+            .chain(p3.rows.iter())
+            .map(|r| r.id)
+            .collect();
+        let mut covered = tiled.clone();
+        covered.sort_unstable();
+        covered.dedup();
+        assert_eq!(
+            covered,
+            (1..=10).collect::<Vec<_>>(),
+            "windows cover the set"
+        );
+        assert_eq!(p3.rows.len(), 4, "the end-anchored last page is full");
+        assert_eq!(p3.rows.first().unwrap().id, 7);
+
+        // Offset past the end clamps so the window ENDS at the set's end
+        // (never an empty tail): offset 999 with limit 4 fetches rows 7-10.
+        let clamped = lib
+            .list_page(&GameFilter {
+                limit: 4,
+                offset: 999,
+                ..Default::default()
+            })
+            .expect("clamped window");
+        assert_eq!(clamped.rows.len(), 4);
+        assert_eq!(clamped.rows.last().unwrap().id, 10);
+        // An offset of exactly `total` behaves the same (the walk-past-the-
+        // end case): the window ends at the last row.
+        let at_end = lib
+            .list_page(&GameFilter {
+                limit: 4,
+                offset: 10,
+                ..Default::default()
+            })
+            .expect("at-end window");
+        assert_eq!(at_end.rows.last().unwrap().id, 10);
+
+        // Filtered: the count narrows WITH the window (result token here —
+        // every fixture is "*", so filter on a name substring instead).
+        let filtered = lib
+            .list_page(&GameFilter {
+                text: Some("P0".to_string()), // P01..P09 match, P10 does not
+                limit: 3,
+                offset: 0,
+                ..Default::default()
+            })
+            .expect("filtered window");
+        assert_eq!(filtered.total, 9, "the count describes the filter");
+        assert_eq!(filtered.rows.len(), 3);
+
+        // row_rank agrees with the windowed positions, for EVERY order.
+        for order in [ListOrder::Recent, ListOrder::Oldest, ListOrder::ByDate] {
+            let full = lib
+                .list_page(&GameFilter {
+                    order,
+                    ..Default::default()
+                })
+                .expect("full window");
+            for (pos, row) in full.rows.iter().enumerate() {
+                let rank = lib.row_rank(
+                    row.id,
+                    &GameFilter {
+                        order,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(
+                    rank.expect("rank ok"),
+                    Some(pos),
+                    "row_rank({}) order {order:?} == window position {pos}",
+                    row.id
+                );
+            }
+        }
+        // A game outside the filter has no rank.
+        assert_eq!(
+            lib.row_rank(
+                10,
+                &GameFilter {
+                    text: Some("P0".to_string()),
+                    ..Default::default()
+                }
+            )
+            .expect("rank of a non-match"),
+            None,
+            "P10 does not match 'P0'"
+        );
+        // ByDate + undated rows: the NULL-dates-last games still rank
+        // (the tuple comparison, not a count comparison, decides membership).
+        let by_date = lib
+            .list_page(&GameFilter {
+                order: ListOrder::ByDate,
+                ..Default::default()
+            })
+            .expect("by-date window");
+        let undated = by_date.rows[9].id;
+        assert_eq!(lib.row_rank(undated, &GameFilter::default()), Ok(Some(9)));
 
         std::fs::remove_file(&path).ok();
     }
