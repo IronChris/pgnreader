@@ -3497,6 +3497,7 @@ impl App {
         let mut expand_roots: Vec<usize> = Vec::new(); // roots with a [+]/[−] button
         let mut expand_rects: Vec<egui::Rect> = Vec::new(); // their button rects
         let mut side_quiz: Option<usize> = None; // sideline root to quiz (🎓)
+        let mut side_quiz_line: Option<usize> = None; // deep row's 🎓 node (T2)
         let mut quiz_roots: Vec<usize> = Vec::new(); // roots with a 🎓 button
         let mut quiz_rects: Vec<egui::Rect> = Vec::new(); // their button rects
         let mut group_open: Option<usize> = None; // branch to open a collapsed group
@@ -3614,6 +3615,7 @@ impl App {
                                 branch: ni,
                                 root: c,
                                 quiz_root: if *d == 0 { Some(c) } else { None },
+                                quiz_node: if *d == 0 { Some(c) } else { Some(*n) },
                                 ancestors: ancestors.clone(),
                                 depth: *d as u32,
                                 number: cn.ply.div_ceil(2),
@@ -3651,6 +3653,7 @@ impl App {
                             branch: block.branch,
                             root,
                             quiz_root: None,
+                            quiz_node: None,
                             ancestors: Vec::new(),
                             depth: u32::MAX,
                             number: 0,
@@ -3885,7 +3888,15 @@ impl App {
                                     side_toggle = o.toggle;
                                 }
                                 if o.quiz_rect != egui::Rect::NOTHING {
-                                    side_quiz = o.quiz;
+                                    // Only a CLICKED button starts a session —
+                                    // a rendered (unclicked) button must not
+                                    // clobber an earlier row's click.
+                                    if o.quiz.is_some() {
+                                        side_quiz = o.quiz;
+                                    }
+                                    if let Some(node) = o.quiz_line {
+                                        side_quiz_line = Some(node);
+                                    }
                                     quiz_roots.push(sidelines[side_cursor].root);
                                     quiz_rects.push(o.quiz_rect);
                                 }
@@ -3919,7 +3930,13 @@ impl App {
                                 side_toggle = o.toggle;
                             }
                             if o.quiz_rect != egui::Rect::NOTHING {
-                                side_quiz = o.quiz;
+                                // Only a clicked button (see the first site).
+                                if o.quiz.is_some() {
+                                    side_quiz = o.quiz;
+                                }
+                                if let Some(node) = o.quiz_line {
+                                    side_quiz_line = Some(node);
+                                }
                                 quiz_roots.push(sidelines[side_cursor].root);
                                 quiz_rects.push(o.quiz_rect);
                             }
@@ -3987,6 +4004,67 @@ impl App {
         // A collapsed sideline-group header opened ("▸ (N variations)").
         if let Some(branch) = group_open {
             self.expanded_sideline_groups.insert(branch);
+        }
+        // Sub-variation quiz (T2): a DEEP row's "🎓" quizzes the line
+        // root→…→that row + its continuation to the leaf — the same
+        // `start_tutor_on_line` machinery. The branch is the sideline's
+        // branch node on the path; the chain is the sideline root + the
+        // row's ancestors past the root + the row's full (uncapped)
+        // continuation. `select_sideline`-style validation runs inside
+        // `start_tutor_on_line` (a stale line is refused, not played).
+        if let Some(row_node) = side_quiz_line {
+            let quiz = self.board.as_ref().and_then(|b| {
+                // Walk up from the row's node to the sideline's ROOT: the
+                // deepest ancestor whose parent is NOT on the current path
+                // (the parent above it is the sideline's branch). The walk
+                // must not stop at the root of the whole tree — a deep row's
+                // ancestor chain runs through the sideline root, its branch
+                // and all the way to the game root.
+                let on_path = |n: usize| b.path.contains(&n);
+                let mut cursor = row_node;
+                loop {
+                    let parent = b.nodes[cursor].parent?;
+                    if on_path(parent) {
+                        return Some((parent, row_node));
+                    }
+                    cursor = parent;
+                }
+            });
+            // The block above only locates the branch; the line itself is
+            // built once the sideline root is known.
+            let quiz = quiz.and_then(|(branch, row_node)| {
+                let b = self.board.as_ref()?;
+                // The sideline's root: the child of `branch` whose subtree
+                // holds the row's node.
+                let root = b.nodes[branch].children.iter().copied().find(|&c| {
+                    b.sideline_tree(c, usize::MAX, SIDELINE_FULL_EXPAND_ROWS)
+                        .iter()
+                        .any(|(n, _, _)| *n == row_node)
+                })?;
+                // The line: the sideline root, then the row's ancestors past
+                // the root, then the row's FULL continuation to the leaf
+                // (uncapped — the same usize::MAX the root 🎓 path uses; a
+                // pathological game makes it long, but it is bounded by the
+                // game's own tree).
+                let mut trail = vec![row_node];
+                let mut cursor = row_node;
+                while cursor != root {
+                    let p = b.nodes[cursor].parent?;
+                    trail.push(p);
+                    cursor = p;
+                }
+                trail.reverse(); // root .. row_node
+                let mut chain = trail;
+                let mut last = row_node;
+                while let Some(c) = b.main_line_child(last) {
+                    chain.push(c);
+                    last = c;
+                }
+                Some((branch, chain))
+            });
+            if let Some((branch, chain)) = quiz {
+                self.start_tutor_on_line(branch, &chain);
+            }
         }
         // Variation quiz ("🎓" on a sideline root): start a tutor session on
         // that sideline's line (the variation quiz). The board is routed
@@ -5447,6 +5525,10 @@ struct SidelineRow {
     /// The sideline root this row belongs to (root rows only): the "🎓" quiz
     /// button starts a variation session on THIS sideline's line.
     quiz_root: Option<usize>,
+    /// The row node this row belongs to (root rows only): the "🎓" button on
+    /// a DEEP row (expanded mode, depth > 0) quizzes the sub-variation line
+    /// root→…→this row + its continuation to the leaf (T2).
+    quiz_node: Option<usize>,
     /// Path from the sideline's root to this row's node (inclusive) — the
     /// chain `select_sideline` replays to jump here.
     ancestors: Vec<usize>,
@@ -5486,6 +5568,10 @@ struct SidelineRowOutcome {
     /// The sideline root to QUIZ when its "🎓" button was clicked (root
     /// rows only; `None` otherwise).
     quiz: Option<usize>,
+    /// The row NODE whose DEEP 🎓 button was clicked (T2): the app builds
+    /// the sub-variation line (root→…→this node + its continuation) and
+    /// starts the session via `start_tutor_on_line`.
+    quiz_line: Option<usize>,
     /// The "🎓" button's rect (`Rect::NOTHING` when none rendered).
     quiz_rect: egui::Rect,
     /// The collapsed sideline-group header's rect (`Rect::NOTHING` when the
@@ -5504,6 +5590,7 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
     let mut toggle = None;
     let mut expand_rect = egui::Rect::NOTHING;
     let mut quiz = None;
+    let mut deep_quiz = None;
     let mut quiz_rect = egui::Rect::NOTHING;
     let mut group_rect = egui::Rect::NOTHING;
     let mut group_clicked = false;
@@ -5523,6 +5610,7 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
             toggle: None,
             expand_rect: egui::Rect::NOTHING,
             quiz: None,
+            quiz_line: None,
             quiz_rect: egui::Rect::NOTHING,
             group_rect,
             group_clicked,
@@ -5569,16 +5657,26 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
             });
         }
         // Variation quiz: a root row offers "🎓" to start a tutor session on
-        // THIS sideline's line (the variation quiz). Separate from the row's
-        // jump click and the [+]/[−] expansion.
-        if root && s.quiz_root.is_some() {
+        // THIS sideline's line (the variation quiz); a DEEP row (expanded
+        // mode, T2) offers it too — that session quizzes the sub-variation
+        // line root→…→this row + its continuation to the leaf. Separate from
+        // the row's jump click and the [+]/[−] expansion.
+        if let Some(quiz_node) = s.quiz_node {
             let btn = ui.small_button("🎓");
             quiz_rect = btn.rect;
-            if btn
-                .on_hover_text("Quiz this variation (spaced repetition)")
-                .clicked()
-            {
-                quiz = s.quiz_root;
+            let clicked = btn
+                .on_hover_text(if root {
+                    "Quiz this variation (spaced repetition)"
+                } else {
+                    "Quiz this sub-variation line (spaced repetition)"
+                })
+                .clicked();
+            if clicked {
+                if root {
+                    quiz = s.quiz_root;
+                } else {
+                    deep_quiz = Some(quiz_node);
+                }
             }
         }
         // Per-sideline on-demand expansion: a truncated sideline offers "[+]"
@@ -5607,6 +5705,7 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
         toggle,
         expand_rect,
         quiz,
+        quiz_line: deep_quiz,
         quiz_rect,
         group_rect,
         group_clicked: false,
@@ -9324,6 +9423,87 @@ mod tests {
         std::fs::remove_file(&lib_path).ok();
     }
 
+    /// T2 — sub-variation quizzing: the "🎓" on a DEEP sideline row (the
+    /// `4.d4` row inside the `3...Nf6` sideline of SUBVAR_PGN) starts a
+    /// session on the SUB-VARIATION's line — root→…→that row + its
+    /// continuation to the leaf — and completing it schedules that line
+    /// under the game's library id as a DISTINCT row.
+    #[test]
+    fn subvariation_quiz_follows_the_deep_line() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "subvariation_quiz");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        let game_id = {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(SUBVAR_PGN, "test").expect("stores")
+        };
+        app.set_games_source(GamesSource::Library);
+        app.select_library_game(0);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        app.sideline_focus = false; // show all sidelines
+        goto_end(&mut app);
+        // The Nf6 group (6 rows) is dense — open it so the DEEP rows render.
+        open_all_sideline_groups(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 6, "the opened group renders its rows");
+
+        // The deep d4 row (depth 1, the sub-variation's root) offers a 🎓 —
+        // find its button among the recorded rects (parallel to the rows).
+        let idx = app
+            .sideline_sans
+            .iter()
+            .position(|s| s == "d4")
+            .expect("the d4 sub-variation row");
+        assert!(app.sideline_depths[idx] > 0, "a DEEP row");
+        let btn = app.sideline_quiz_rects[idx];
+        assert!(btn.is_positive(), "the deep row's 🎓 has a rect");
+        click_at(&ctx, &mut app, btn.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        eprintln!(
+            "DBG status={} tutor={:?} sans={:?} depths={:?}",
+            app.status,
+            app.tutor.as_ref().map(|t| t.expected_sans()),
+            app.sideline_sans,
+            app.sideline_depths
+        );
+
+        // The session quizzes the SUB-VARIATION's line: Nf6 → d4 → exd4 → c3
+        // (the row's path + its continuation to the leaf), NOT the sideline's
+        // main line (Nf6 Ba4 Nd4) and NOT the game's main line.
+        let session = app.tutor.as_ref().expect("a session started");
+        assert_eq!(
+            session.expected_sans(),
+            vec![
+                "Nf6".to_string(),
+                "d4".to_string(),
+                "exd4".to_string(),
+                "c3".to_string()
+            ],
+            "the session quizzes the sub-variation: {:?}",
+            session.expected_sans()
+        );
+        assert_eq!(session.total(), 4);
+        assert!(app.tutor_line.is_some(), "the line is schedulable");
+
+        // Complete it (reveals = misses): the sub-variation's line schedules
+        // under the game's id as a DISTINCT row.
+        for _ in 0..session.total() {
+            press_key(&ctx, &mut app, egui::Key::ArrowRight, false);
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 1);
+        }
+        assert!(app.status.contains("Tutor complete"), "{}", app.status);
+        {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            assert_eq!(lib.due_count().unwrap(), 1, "the sub-variation is due");
+            let row = lib.due_lines(1).unwrap().remove(0);
+            assert_eq!(row.game_id, game_id);
+            assert_eq!(row.line_text, "Nf6 d4 exd4 c3", "the sub-variation's line");
+        }
+        std::fs::remove_file(&lib_path).ok();
+    }
+
     /// Variation quiz end-to-end: the "🎓" button on a sideline root starts
     /// a tutor session on THAT variation's line (not the main line) — the
     /// session follows the variation's moves, and completing it schedules
@@ -9346,6 +9526,10 @@ mod tests {
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         app.sideline_focus = false; // show all sidelines
         goto_end(&mut app);
+        // (The 3.Bb5 branch's group is 2 sidelines × 3 rows = 6 > the
+        // threshold of 4, so T1a collapses it under a header — open it so
+        // the sideline ROOT ROWS (with their 🎓) render.)
+        open_all_sideline_groups(&mut app);
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
         // The Berlin sideline (3...Nf6) has a 🎓 button; click it.
