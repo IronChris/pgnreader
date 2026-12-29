@@ -482,9 +482,14 @@ pub struct App {
     /// How deep expanded sidelines nest (persisted `sideline_depth`).
     sideline_depth: usize,
     /// Focus window on: only show sidelines from the last
-    /// [`SIDELINE_FOCUS_PLIES`] plies behind the cursor (persisted
+    /// `sideline_focus_plies` plies behind the cursor (persisted
     /// `sideline_focus`; the quiet default for variation-heavy games).
     sideline_focus: bool,
+    /// The focus window's size in plies (persisted `sideline_focus_plies`,
+    /// default [`SIDELINE_FOCUS_PLIES`] = today's constant). A STRONGER
+    /// cull is a SMALLER window — the slider (4/8/16/32, plies) is the
+    /// opt-in second level; the default behavior is unchanged.
+    sideline_focus_plies: usize,
     /// Sideline root nodes the user expanded in full ("[+]"), rendered past
     /// the depth slider. Keyed by node id, so cleared on game change
     /// (session-only; not persisted).
@@ -768,6 +773,7 @@ impl App {
             sidelines_expanded: saved.sidelines_expanded,
             sideline_depth: saved.sideline_depth,
             sideline_focus: saved.sideline_focus,
+            sideline_focus_plies: saved.sideline_focus_plies,
             expanded_sidelines: std::collections::HashSet::new(),
             sideline_toggle_rect: None,
             moves_scroll_offset: 0.0,
@@ -1873,6 +1879,7 @@ impl App {
             sidelines_expanded: self.sidelines_expanded,
             sideline_depth: self.sideline_depth,
             sideline_focus: self.sideline_focus,
+            sideline_focus_plies: self.sideline_focus_plies,
             engine_ponder: self.engine_ponder,
             engine_show_wdl: self.engine_show_wdl,
             engine_skill: self.engine_skill,
@@ -3536,6 +3543,7 @@ impl App {
         let expanded = self.sidelines_expanded;
         let depth = self.sideline_depth.clamp(1, MAX_SIDELINE_DEPTH);
         let focus = self.sideline_focus;
+        let focus_plies = self.sideline_focus_plies;
         let (sidelines, sideline_hidden) = self
             .board
             .as_ref()
@@ -3568,7 +3576,7 @@ impl App {
                         if Some(c) == successor {
                             continue; // the active line already shows it
                         }
-                        if focus && cursor - pos > SIDELINE_FOCUS_PLIES {
+                        if focus && cursor - pos > focus_plies {
                             hidden += 1;
                             continue;
                         }
@@ -3752,22 +3760,38 @@ impl App {
                             self.sideline_compact_rect = None;
                         }
                         // Focus window ("near"): culls sidelines from branch
-                        // points older than SIDELINE_FOCUS_PLIES plies behind
-                        // the cursor — the quiet default for variation-heavy
-                        // games. The cull count shows in the tooltip so it is
-                        // visible what switching it off would bring back.
+                        // points older than the focus window plies behind the
+                        // cursor — the quiet default for variation-heavy games.
+                        // The window SIZE is the opt-in second cull level
+                        // (T1b): a smaller window culls HARDER. The cull count
+                        // shows in the tooltip so it is visible what switching
+                        // it off would bring back.
                         let focus = ui.toggle_value(&mut self.sideline_focus, "near");
                         self.sideline_focus_rect = Some(focus.rect);
                         focus.on_hover_text(format!(
                             "Quiet mode: only show variations from the last {} moves\n\
                              near the current position{}",
-                            SIDELINE_FOCUS_PLIES / 2,
+                            self.sideline_focus_plies / 2,
                             if sideline_hidden > 0 {
                                 format!(" ({} hidden)", sideline_hidden)
                             } else {
                                 String::new()
                             }
                         ));
+                        // Window size (plies): 4 = the strongest cull, 32 the
+                        // loosest. Own row (a second slider on this row would
+                        // re-widen the side panel — the width budget).
+                        if self.sideline_focus {
+                            ui.add(
+                                egui::Slider::new(&mut self.sideline_focus_plies, 4..=32)
+                                    .step_by(4.0)
+                                    .text("Window"),
+                            )
+                            .on_hover_text(
+                                "Focus window (plies behind the cursor): smaller \n\
+                                 culls more variations — the stronger second level",
+                            );
+                        }
                         // Nesting-depth control, only relevant when expanded.
                         if self.sidelines_expanded {
                             ui.add(
@@ -5214,6 +5238,8 @@ struct Prefs {
     sidelines_expanded: bool,
     sideline_depth: usize,
     sideline_focus: bool,
+    /// Focus-window size in plies (default [`SIDELINE_FOCUS_PLIES`]).
+    sideline_focus_plies: usize,
     engine_ponder: bool,
     engine_show_wdl: bool,
     engine_skill: u32,
@@ -5240,6 +5266,7 @@ impl Default for Prefs {
             sidelines_expanded: true,
             sideline_depth: DEFAULT_SIDELINE_DEPTH,
             sideline_focus: true,
+            sideline_focus_plies: SIDELINE_FOCUS_PLIES,
             engine_ponder: false,
             engine_show_wdl: false,
             engine_skill: DEFAULT_SKILL_LEVEL,
@@ -5282,6 +5309,9 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.sideline_depth = v.trim().parse().unwrap_or(prefs.sideline_depth);
                 } else if let Some(v) = line.strip_prefix("sideline_focus=") {
                     prefs.sideline_focus = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("sideline_focus_plies=") {
+                    prefs.sideline_focus_plies =
+                        v.trim().parse().unwrap_or(prefs.sideline_focus_plies);
                 } else if let Some(v) = line.strip_prefix("engine_ponder=") {
                     prefs.engine_ponder = v.trim() == "true";
                 } else if let Some(v) = line.strip_prefix("engine_show_wdl=") {
@@ -5323,6 +5353,7 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("sidelines_expanded={}\n", prefs.sidelines_expanded);
     text += &format!("sideline_depth={}\n", prefs.sideline_depth);
     text += &format!("sideline_focus={}\n", prefs.sideline_focus);
+    text += &format!("sideline_focus_plies={}\n", prefs.sideline_focus_plies);
     text += &format!("engine_ponder={}\n", prefs.engine_ponder);
     text += &format!("engine_show_wdl={}\n", prefs.engine_show_wdl);
     text += &format!("engine_skill={}\n", prefs.engine_skill);
@@ -7564,6 +7595,7 @@ mod tests {
             sidelines_expanded: false,
             sideline_depth: 6,
             sideline_focus: false,
+            sideline_focus_plies: 16,
             engine_ponder: true,
             engine_show_wdl: true,
             engine_skill: 13,
@@ -7588,6 +7620,10 @@ mod tests {
         assert_eq!(
             loaded.play_hash, DEFAULT_PLAY_HASH_MB,
             "play hash defaults small"
+        );
+        assert_eq!(
+            loaded.sideline_focus_plies, SIDELINE_FOCUS_PLIES,
+            "the focus window defaults to the historical 8 plies"
         );
     }
 
@@ -8029,6 +8065,67 @@ mod tests {
         }
     }
 
+    /// T1b: the focus window's size is a persisted slider (4/8/16/32 plies,
+    /// default 8 = the historical constant). A SMALLER window is the opt-in
+    /// stronger second cull level: it hides the branch the default window
+    /// still shows. The default behavior is unchanged (the boundary test in
+    /// `sideline_focus_window_hides_distant_variations` still guards it).
+    #[test]
+    fn focus_window_size_is_a_configurable_cull_level() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "focus_window_size_levels");
+        app.load_text(FOCUS_PGN);
+        assert_eq!(
+            Prefs::default().sideline_focus_plies,
+            SIDELINE_FOCUS_PLIES,
+            "the window defaults to the historical 8 plies"
+        );
+        app.sideline_focus = true;
+        goto_end(&mut app); // the branch sits 10 plies behind the cursor
+
+        // Default window (8): the branch is outside it — culled.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 0);
+        assert_eq!(app.sideline_hidden, 1);
+
+        // Window 16 (a LOOSER level): the branch is inside it — shown.
+        app.sideline_focus_plies = 16;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 3, "window 16 shows the distant branch");
+        assert_eq!(app.sideline_hidden, 0);
+
+        // Window 4 (the STRONGER level): still culled — the second cull
+        // level works by shrinking the window below the default.
+        app.sideline_focus_plies = 4;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 0, "window 4 culls harder than 8");
+        assert_eq!(app.sideline_hidden, 1);
+
+        // The slider is reachable while focus is on (and hidden when off —
+        // the row only matters with the window active).
+        app.sideline_focus_plies = SIDELINE_FOCUS_PLIES;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        // (No dedicated rect metric: the slider shares the controls row and
+        // its presence is covered by the side-panel fit guard below.)
+        assert!(
+            app.side_content_h <= app.side_view_h + 0.5,
+            "side panel grew: {:.0} > {:.0}",
+            app.side_content_h,
+            app.side_view_h
+        );
+
+        // The window size persists alongside `sideline_focus`.
+        app.sideline_focus_plies = 32;
+        let rt = app.config_path.clone();
+        save_prefs_to(&rt, &app.current_prefs());
+        let back = load_prefs_from(&rt);
+        assert_eq!(back.sideline_focus_plies, 32, "the window size round-trips");
+        assert!(back.sideline_focus, "and rides along with the toggle");
+        if let Some(rt) = &rt {
+            let _ = std::fs::remove_file(rt);
+        }
+    }
+
     /// Step a loaded game's cursor to the end of its mainline. Games now
     /// open at the START, so tests that specifically exercise the end
     /// position (comment box, historical sidelines, full move list) call
@@ -8225,6 +8322,30 @@ mod tests {
             on_late,
             off_late
         );
+        // T1b measurement: the STRONGER second cull level (window 4 plies —
+        // half the default 8) must quiet the worst case further. Recorded in
+        // the commit body; the baseline is the T5 numbers (157 off / 106 on).
+        app.sideline_focus = true;
+        app.sideline_focus_plies = 4;
+        let (w4_rows, w4_hidden) = walk_max_sideline_rows(&ctx, &mut app);
+        let (w4_late, _) = walk_late_game_rows(&ctx, &mut app);
+        eprintln!(
+            "COURSE FOCUS window-4: worst rows={} (hidden up to {}) late={}",
+            w4_rows, w4_hidden, w4_late
+        );
+        assert!(
+            w4_rows <= on_rows,
+            "window 4 must not be noisier than the default 8: {} vs {}",
+            w4_rows,
+            on_rows
+        );
+        assert!(
+            w4_late <= on_late,
+            "window 4 must not be noisier late: {} vs {}",
+            w4_late,
+            on_late
+        );
+        app.sideline_focus_plies = SIDELINE_FOCUS_PLIES;
         // ... without ever blanking the list completely.
         assert!(on_rows > 0, "focus must not hide everything everywhere");
         // The side panel still fits at the end position (sideline rows live
