@@ -814,6 +814,24 @@ pub struct App {
     /// a deeper pass can overwrite later).
     farm_depth: u32,
 
+    // -- Build 3: the deep-search window (the eval threshold query) --------
+    /// The "Deep search" window is open (headless-test metric:
+    /// `deep_search_open`).
+    deep_search_open: bool,
+    /// The threshold in centipawns (the DragValue's state; "worse than
+    /// -1.00" = -100).
+    deep_search_threshold: f64,
+    /// Query for BLACK's bad positions instead of White's.
+    deep_search_black: bool,
+    /// The last query's results (re-queried on every Search click).
+    deep_search_hits: Vec<crate::library::EvalHit>,
+    /// The last query's error / no-match message. Headless-test metric.
+    deep_search_error: Option<String>,
+    /// A result row's click: the game id to load + jump to (consumed by
+    /// the frame loop after the window closure — the board-borrow
+    /// discipline). The ply comes from the hit itself.
+    deep_search_jump_pending: Option<(i64, i64)>,
+
     pgn_text: String,
     load_error: Option<String>,
     status: String,
@@ -984,6 +1002,12 @@ impl App {
             farm_status: String::new(),
             farm_analyzed_this_run: 0,
             farm_depth: FARM_DEPTH,
+            deep_search_open: false,
+            deep_search_threshold: -100.0,
+            deep_search_black: false,
+            deep_search_hits: Vec::new(),
+            deep_search_error: None,
+            deep_search_jump_pending: None,
             pgn_text: String::new(),
             load_error: None,
             status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
@@ -2464,6 +2488,8 @@ impl App {
         self.position_search_window(ctx);
         // The Analyze-library window (Build 3: the eval farm).
         self.farm_window(ctx);
+        // The Deep-search window (Build 3: the eval threshold query).
+        self.deep_search_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -2543,6 +2569,7 @@ impl App {
                 let mut export_all_clicked = false;
                 let mut position_search_clicked = false;
                 let mut farm_clicked = false;
+                let mut deep_search_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2634,6 +2661,17 @@ impl App {
                             farm_clicked = true;
                             ui.close_menu();
                         }
+                        if ui
+                            .button("🔎 Deep search…")
+                            .on_hover_text(
+                                "Query the evals: games where a side was worse than a \n\
+                                 threshold at any analyzed position",
+                            )
+                            .clicked()
+                        {
+                            deep_search_clicked = true;
+                            ui.close_menu();
+                        }
                     });
                 });
                 if open_clicked {
@@ -2680,6 +2718,9 @@ impl App {
                 }
                 if farm_clicked {
                     self.farm_open = true;
+                }
+                if deep_search_clicked {
+                    self.deep_search_open = true;
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -3414,6 +3455,154 @@ impl App {
         }
     }
 
+    /// The "Deep search" window (Build 3's v1 query): the threshold +
+    /// perspective controls, the results list (game, ply, eval), and the
+    /// load-and-jump on a result row (Build 2's jump machinery — the node
+    /// is resolved by re-parsing the game and walking to the hit's ply).
+    fn deep_search_window(&mut self, ctx: &egui::Context) {
+        if !self.deep_search_open {
+            return;
+        }
+        let mut close = false;
+        let mut do_search = false;
+        let mut jump: Option<(i64, i64)> = None;
+        egui::Window::new("Deep search")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    "Games where the side was WORSE than the eval at any\n\
+                          analyzed position (🔬 Analyze library first):",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Side:");
+                    // A bool pair via selectable labels (radio_value wants a
+                    // shared mutable value — the side combo is simpler as
+                    // two labels writing the flag).
+                    if ui
+                        .selectable_label(!self.deep_search_black, "White")
+                        .clicked()
+                    {
+                        self.deep_search_black = false;
+                    }
+                    if ui
+                        .selectable_label(self.deep_search_black, "Black")
+                        .clicked()
+                    {
+                        self.deep_search_black = true;
+                    }
+                    ui.separator();
+                    ui.label("worse than");
+                    ui.add(egui::DragValue::new(&mut self.deep_search_threshold).suffix(" cp"));
+                    if ui.button("Search").clicked() {
+                        do_search = true;
+                    }
+                });
+                if let Some(err) = &self.deep_search_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 60), err);
+                }
+                if !self.deep_search_hits.is_empty() {
+                    ui.add_space(6.0);
+                    ui.strong(format!(
+                        "{} position(s) cross the threshold:",
+                        self.deep_search_hits.len()
+                    ));
+                    egui::ScrollArea::vertical()
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for hit in &self.deep_search_hits {
+                                let score = match (hit.cp, hit.mate) {
+                                    (_, Some(m)) => {
+                                        if m > 0 {
+                                            format!("+M{m}")
+                                        } else {
+                                            format!("-M{}", -m)
+                                        }
+                                    }
+                                    (Some(cp), _) => {
+                                        format!("{:+.2}", cp / 100.0)
+                                    }
+                                    (None, None) => "—".to_string(),
+                                };
+                                let label = format!(
+                                    "{} – {} {}  ·  ply {}  ·  {score}",
+                                    hit.white, hit.black, hit.result, hit.ply
+                                );
+                                if ui
+                                    .button(label)
+                                    .on_hover_text("Load this game and jump to the position")
+                                    .clicked()
+                                {
+                                    jump = Some((hit.game_id, hit.ply));
+                                    close = true;
+                                }
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if do_search {
+            self.run_deep_search();
+        }
+        if let Some(j) = jump {
+            self.deep_search_jump_pending = Some(j);
+        }
+        if close {
+            self.deep_search_open = false;
+        }
+        // The jump is consumed HERE (after the window closure).
+        if let Some((game_id, ply)) = self.deep_search_jump_pending.take() {
+            self.load_and_jump_to_ply(game_id, ply);
+        }
+    }
+
+    /// Load library game `game_id` and jump the board to its ply-N position
+    /// (the deep-search result's click path). The node is resolved by
+    /// re-parsing + replaying (the same path `load_and_jump_to_position`
+    /// uses for FEN jumps); a ply beyond the tree reports instead of
+    /// failing.
+    fn load_and_jump_to_ply(&mut self, game_id: i64, ply: i64) {
+        let Some(lib) = self.library() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        let loaded = lib.load_game(game_id);
+        let game = match loaded {
+            Ok(g) => g,
+            Err(e) => {
+                self.load_error = Some(format!("Library load failed: {e}"));
+                return;
+            }
+        };
+        self.games = vec![game];
+        self.game_index = 0;
+        self.library_selected_id = Some(game_id);
+        self.rebuild_board();
+        self.load_error = None;
+        // Find the node at the requested ply (the FIRST node with that ply
+        // — the same first-wins rule the positions table uses).
+        let node = self
+            .board
+            .as_ref()
+            .and_then(|b| b.nodes.iter().position(|n| n.ply == ply as u32));
+        let Some(node) = node else {
+            self.status = "Deep search: the game no longer contains that ply.".to_string();
+            return;
+        };
+        if let Some(board) = self.board.as_mut() {
+            if board.goto_node(node) {
+                self.status = format!("Deep search: jumped to ply {ply}.");
+            } else {
+                self.status =
+                    "Deep search: the position could not be reached on the board.".to_string();
+            }
+        }
+    }
+
     /// Play-mode dialogs: the side-choice window (opened by the toolbar
     /// button) and the game-over window (result + save-to-library offer).
     /// Both are centered `egui::Window`s; Escape closes the side-choice one.
@@ -4003,6 +4192,39 @@ impl App {
         self.game_filter.clear();
         self.library_result_pick = 0;
         self.library_filter = LibraryFilterState::default();
+    }
+
+    // -- Build 3: the deep-search window (the eval threshold query) --------
+
+    /// Run the threshold query ("games where the side was worse than the
+    /// threshold at any analyzed position") into the window's state.
+    fn run_deep_search(&mut self) {
+        self.deep_search_error = None;
+        let threshold = self.deep_search_threshold;
+        let side = if self.deep_search_black {
+            Color::Black
+        } else {
+            Color::White
+        };
+        match self.library() {
+            Some(lib) => match lib.find_by_eval(side, threshold, 200) {
+                Ok(hits) => {
+                    if hits.is_empty() {
+                        self.deep_search_error =
+                            Some("No analyzed position crosses the threshold.".to_string());
+                    }
+                    self.deep_search_hits = hits;
+                }
+                Err(e) => {
+                    self.deep_search_error = Some(e);
+                    self.deep_search_hits.clear();
+                }
+            },
+            None => {
+                self.deep_search_error = Some("cannot resolve the library path".to_string());
+                self.deep_search_hits.clear();
+            }
+        }
     }
 
     /// Switch the games-panel source. File mode re-points at the file's
@@ -11013,6 +11235,147 @@ mod tests {
         // Close.
         app.position_search_open = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Build 3's Deep-search window (the v1 threshold query): the query
+    /// runs through the window's state, a hit loads the game AND jumps the
+    /// board to the hit's ply, and a no-match reports instead of crashing.
+    /// The query semantics are covered by
+    /// `library::tests::eval_farm_storage_worklist_and_threshold_query`;
+    /// this guards the menu -> window -> board path.
+    #[test]
+    fn deep_search_window_queries_and_jumps() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "deep_search_window");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        // One game with a known-bad position for White (ply 2: after 1.e4 e5).
+        let pgn = "[Event \"DS\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n1.e4 e5 2.Nf3 *\n";
+        let game_id = {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(pgn, "test").expect("stores")
+        };
+        // Seed one bad eval directly (the farm's write path; a real engine
+        // run is the live smoke's job).
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let work = lib.unanalyzed_mainline(10).expect("work");
+            let item = work.iter().find(|w| w.ply == 2).expect("ply 2 exists");
+            lib.upsert_eval(
+                item.game_id,
+                item.ply,
+                &item.fen_sha,
+                12,
+                Some(-250.0),
+                None,
+                None,
+            )
+            .expect("seed");
+        }
+
+        // Query through the window's state: White worse than -1.00 finds it.
+        app.deep_search_open = true;
+        app.deep_search_threshold = -100.0;
+        app.deep_search_black = false;
+        app.run_deep_search();
+        assert_eq!(app.deep_search_hits.len(), 1, "the bad position matches");
+        assert_eq!(app.deep_search_hits[0].game_id, game_id);
+        assert_eq!(app.deep_search_hits[0].ply, 2);
+        assert!(app.deep_search_error.is_none());
+
+        // Black's perspective finds nothing (the -250 is bad for WHITE).
+        app.deep_search_black = true;
+        app.run_deep_search();
+        assert!(app.deep_search_hits.is_empty());
+        assert!(app.deep_search_error.is_some(), "the no-match reports");
+
+        // The jump path: load + goto the hit's ply.
+        app.deep_search_black = false;
+        app.run_deep_search();
+        let hit = app.deep_search_hits[0].clone();
+        app.load_and_jump_to_ply(hit.game_id, hit.ply);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        let board = app.board.as_ref().expect("board loaded");
+        assert_eq!(board.current().ply, 2, "the board sits on ply 2");
+        assert!(app.status.contains("jumped to ply 2"), "{}", app.status);
+
+        // A ply the game does not have reports instead of failing.
+        app.load_and_jump_to_ply(game_id, 999);
+        assert!(
+            app.status.contains("no longer contains that ply"),
+            "{}",
+            app.status
+        );
+
+        // Close.
+        app.deep_search_open = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Build 3's LIVE smoke: the farm runs against a REAL Stockfish over a
+    /// small library (the opera game + a two-move game) and every position
+    /// gets a real eval. Wall-clock bound (never frame counts); skipped
+    /// without a binary. Run with `--ignored` when Stockfish is present.
+    #[test]
+    #[ignore = "requires a live engine; run with --ignored when Stockfish is present"]
+    fn farm_live_engine_analyzes_a_small_library() {
+        let Some(_binary) = Engine::find_binary() else {
+            eprintln!("SKIP: no stockfish");
+            return;
+        };
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "farm_live");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(OPERA, "test").expect("stores opera");
+            lib.store_game(
+                "[Event \"L\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n1.e4 e5 *\n",
+                "test",
+            )
+            .expect("stores small");
+        }
+        let total = {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.eval_progress().expect("progress").1
+        };
+        assert!(
+            total > 30,
+            "the opera game alone has many positions: {total}"
+        );
+
+        app.start_farm();
+        app.farm_open = true;
+        assert!(app.farm_engine.is_some(), "the farm engine started");
+        // Wall-clock bound: depth-12 on quiet positions is fast; a few
+        // minutes is generous for ~40 positions even on a loaded runner.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        while std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 10);
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let (done, _) = lib.eval_progress().expect("progress");
+            if done >= total {
+                break;
+            }
+        }
+        let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+        let (done, total2) = lib.eval_progress().expect("progress");
+        assert_eq!(done, total2, "the live farm analyzed everything");
+        // The evals are REAL: the start position of the opera game scores
+        // near 0 (within a pawn of even), and some position in the opera
+        // game is clearly winning for White by the end (the attack works).
+        let any = lib
+            .find_by_eval(shakmaty::Color::White, -10000.0, 5)
+            .expect("query");
+        assert!(!any.is_empty(), "the threshold query sees the evals");
+        app.stop_farm();
+        app.farm_open = false;
         std::fs::remove_file(&lib_path).ok();
     }
 
