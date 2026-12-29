@@ -77,4 +77,14 @@ jobs:
       - name: Tests (sound feature)
         # Parallel again: tests inject their config path directly (no
         # process-global env var — see docs/pgnreader-config-isolation.md).
-        run: cargo test --features sound
+        # Tee + failure artifact: same diagnosis hatch as the default leg
+        # (2026-12-29: a red sound-feature run with no readable log).
+        run: cargo test --features sound 2>&1 | tee test-output-sound.txt
+
+      - name: Upload sound test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-sound
+          path: test-output-sound.txt
+          if-no-files-found: ignore
