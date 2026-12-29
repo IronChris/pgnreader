@@ -197,6 +197,13 @@ const SIDELINE_MAX_PLY: usize = 4;
 /// cull hides everything).
 const SIDELINE_FOCUS_PLIES: usize = 8;
 
+/// Dense sideline groups: when a branch point's off-path alternatives
+/// render more than this many rows (focus cull applied, compact-mode
+/// count), their rows collapse under a "▸ (N variations)" header the
+/// user can click open (per branch). The header REPLACES the rows, so
+/// dense positions get fewer — every row stays one click away.
+const SIDELINE_GROUP_THRESHOLD: usize = 4;
+
 /// Expanded-mode nesting: how deep a sideline's sub-variation subtree is
 /// rendered. User-configurable (persisted `sideline_depth`); the default
 /// matches the historical fixed bound. The per-sideline row cap scales with
@@ -482,9 +489,22 @@ pub struct App {
     /// the depth slider. Keyed by node id, so cleared on game change
     /// (session-only; not persisted).
     expanded_sidelines: std::collections::HashSet<usize>,
+    /// Branch nodes whose dense sideline group the user clicked open (a
+    /// collapsed group renders only its "▸ (N variations)" header; see
+    /// `SIDELINE_GROUP_THRESHOLD`). Keyed by the branch node id, cleared on
+    /// game change (session-only; not persisted). The toolbar "compact"
+    /// toggle clears the whole set.
+    expanded_sideline_groups: std::collections::HashSet<usize>,
+    /// Branch nodes of the sideline-group headers rendered this frame,
+    /// with their header rects (headless click tests target these).
+    sideline_group_roots: Vec<usize>,
+    sideline_group_rects: Vec<egui::Rect>,
     /// Rect of the "vars" expand/collapse toggle (headless click tests);
     /// None when no sideline row is rendered.
     sideline_toggle_rect: Option<egui::Rect>,
+    /// Rect of the "compact" reset button (rendered only while a sideline
+    /// group is open; headless click tests target it).
+    sideline_compact_rect: Option<egui::Rect>,
     /// Current vertical scroll offset of the move list (headless-test metric:
     /// proves the auto-follow scroll eases over frames instead of jumping).
     moves_scroll_offset: f32,
@@ -737,6 +757,10 @@ impl App {
             sideline_rects: Vec::new(),
             sideline_expand_roots: Vec::new(),
             sideline_expand_rects: Vec::new(),
+            expanded_sideline_groups: std::collections::HashSet::new(),
+            sideline_group_roots: Vec::new(),
+            sideline_group_rects: Vec::new(),
+            sideline_compact_rect: None,
             sideline_quiz_roots: Vec::new(),
             sideline_quiz_rects: Vec::new(),
             sideline_hidden: 0,
@@ -1069,6 +1093,7 @@ impl App {
                 }
                 self.last_moves_current = None;
                 self.expanded_sidelines.clear();
+                self.expanded_sideline_groups.clear();
                 self.status = format!(
                     "Playing against the engine — you are {}.",
                     if human == Color::White {
@@ -1681,8 +1706,10 @@ impl App {
         self.engine_info = EngineInfo::default();
         // Force the move list to follow the (new) current move on the next frame.
         self.last_moves_current = None;
-        // Node ids are per-board; per-sideline full expansions no longer map.
+        // Node ids are per-board; per-sideline full expansions and open
+        // sideline groups no longer map.
         self.expanded_sidelines.clear();
+        self.expanded_sideline_groups.clear();
         // A tutor session is keyed to the loaded game — switching games
         // (or loading a new file) ends it (no cross-game mixing).
         self.tutor = None;
@@ -3465,6 +3492,9 @@ impl App {
         let mut side_quiz: Option<usize> = None; // sideline root to quiz (🎓)
         let mut quiz_roots: Vec<usize> = Vec::new(); // roots with a 🎓 button
         let mut quiz_rects: Vec<egui::Rect> = Vec::new(); // their button rects
+        let mut group_open: Option<usize> = None; // branch to open a collapsed group
+        let mut group_roots: Vec<usize> = Vec::new(); // branches with a group header
+        let mut group_rects: Vec<egui::Rect> = Vec::new(); // their header rects
 
         // Variation browser: snapshot the alternatives around the current
         // position (siblings of the current move when the cursor sits inside
@@ -3510,8 +3540,17 @@ impl App {
             .board
             .as_ref()
             .map(|b| {
-                let mut out = Vec::new();
                 let mut hidden = 0usize;
+                // Per-branch sideline blocks: one per branch point on the
+                // path with off-path children, each holding its sideline
+                // rows (a dense block collapses under a header — see
+                // SIDELINE_GROUP_THRESHOLD).
+                struct Block {
+                    branch: usize,
+                    after: u32,
+                    rows: Vec<SidelineRow>,
+                }
+                let mut blocks: Vec<Block> = Vec::new();
                 // Focus window: distance from the cursor (end of the path) in
                 // plies; branches older than the window are culled when
                 // "near" mode is on (see SIDELINE_FOCUS_PLIES).
@@ -3524,6 +3563,7 @@ impl App {
                     let successor = b.path.get(pos + 1).copied();
                     let main = b.main_line_child(ni);
                     let after = node.ply.div_ceil(2); // row the sideline follows
+                    let mut block_rows: Vec<SidelineRow> = Vec::new();
                     for &c in &node.children {
                         if Some(c) == successor {
                             continue; // the active line already shows it
@@ -3562,7 +3602,7 @@ impl App {
                         for (n, d, ancestors) in &rows {
                             let cn = &b.nodes[*n];
                             let root = *d == 0;
-                            out.push(SidelineRow {
+                            block_rows.push(SidelineRow {
                                 branch: ni,
                                 root: c,
                                 quiz_root: if *d == 0 { Some(c) } else { None },
@@ -3579,6 +3619,44 @@ impl App {
                                 comment: if root { cn.comment.clone() } else { None },
                             });
                         }
+                    }
+                    if !block_rows.is_empty() {
+                        blocks.push(Block {
+                            branch: ni,
+                            after,
+                            rows: block_rows,
+                        });
+                    }
+                }
+                // Dense-block collapse: a block with more than
+                // SIDELINE_GROUP_THRESHOLD rows renders only its
+                // "▸ (N variations)" header UNLESS the user opened it (the
+                // per-branch `expanded_sideline_groups` set; the toolbar
+                // "compact" toggle resets them all). Sparse branches render
+                // their rows exactly as before — strictly additive.
+                let mut out = Vec::new();
+                for block in blocks {
+                    let dense = block.rows.len() > SIDELINE_GROUP_THRESHOLD;
+                    if dense && !self.expanded_sideline_groups.contains(&block.branch) {
+                        let root = block.rows.first().expect("non-empty block").root;
+                        out.push(SidelineRow {
+                            branch: block.branch,
+                            root,
+                            quiz_root: None,
+                            ancestors: Vec::new(),
+                            depth: u32::MAX,
+                            number: 0,
+                            after: block.after,
+                            san: format!("({} variations)", block.rows.len()),
+                            white: false,
+                            is_main: false,
+                            truncated: false,
+                            expanded_full: false,
+                            full_line: String::new(),
+                            comment: None,
+                        });
+                    } else {
+                        out.extend(block.rows);
                     }
                 }
                 (out, hidden)
@@ -3656,6 +3734,23 @@ impl App {
                         self.sideline_toggle_rect = Some(toggle.rect);
                         toggle
                             .on_hover_text("Expand sidelines to show their sub-variations inline");
+                        // Dense groups open/closed: clicking a "▸ (N
+                        // variations)" header opens that branch; the
+                        // "compact" toggle resets them all to collapsed.
+                        if !self.expanded_sideline_groups.is_empty() {
+                            let compact = ui.button("compact");
+                            self.sideline_compact_rect = Some(compact.rect);
+                            let clicked = compact
+                                .on_hover_text(
+                                    "Collapse all open variation groups back to their headers",
+                                )
+                                .clicked();
+                            if clicked {
+                                self.expanded_sideline_groups.clear();
+                            }
+                        } else {
+                            self.sideline_compact_rect = None;
+                        }
                         // Focus window ("near"): culls sidelines from branch
                         // points older than SIDELINE_FOCUS_PLIES plies behind
                         // the cursor — the quiet default for variation-heavy
@@ -3687,6 +3782,7 @@ impl App {
                 } else {
                     self.sideline_toggle_rect = None;
                     self.sideline_focus_rect = None;
+                    self.sideline_compact_rect = None;
                 }
 
                 let scroll_out = egui::ScrollArea::vertical()
@@ -3773,6 +3869,13 @@ impl App {
                                     expand_roots.push(sidelines[side_cursor].root);
                                     expand_rects.push(o.expand_rect);
                                 }
+                                if o.group_rect != egui::Rect::NOTHING {
+                                    if o.group_clicked {
+                                        group_open = Some(sidelines[side_cursor].branch);
+                                    }
+                                    group_roots.push(sidelines[side_cursor].branch);
+                                    group_rects.push(o.group_rect);
+                                }
                                 side_rects.push(o.label_rect);
                                 side_cursor += 1;
                             }
@@ -3799,6 +3902,13 @@ impl App {
                             if o.expand_rect != egui::Rect::NOTHING {
                                 expand_roots.push(sidelines[side_cursor].root);
                                 expand_rects.push(o.expand_rect);
+                            }
+                            if o.group_rect != egui::Rect::NOTHING {
+                                if o.group_clicked {
+                                    group_open = Some(sidelines[side_cursor].branch);
+                                }
+                                group_roots.push(sidelines[side_cursor].branch);
+                                group_rects.push(o.group_rect);
                             }
                             side_rects.push(o.label_rect);
                             side_cursor += 1;
@@ -3831,6 +3941,8 @@ impl App {
         self.sideline_expand_rects = expand_rects;
         self.sideline_quiz_roots = quiz_roots;
         self.sideline_quiz_rects = quiz_rects;
+        self.sideline_group_roots = group_roots;
+        self.sideline_group_rects = group_rects;
 
         if let Some(child) = var_choice {
             if let Some(board) = self.board.as_mut() {
@@ -3847,6 +3959,10 @@ impl App {
             if !self.expanded_sidelines.remove(&root) {
                 self.expanded_sidelines.insert(root);
             }
+        }
+        // A collapsed sideline-group header opened ("▸ (N variations)").
+        if let Some(branch) = group_open {
+            self.expanded_sideline_groups.insert(branch);
         }
         // Variation quiz ("🎓" on a sideline root): start a tutor session on
         // that sideline's line (the variation quiz). The board is routed
@@ -5341,6 +5457,12 @@ struct SidelineRowOutcome {
     quiz: Option<usize>,
     /// The "🎓" button's rect (`Rect::NOTHING` when none rendered).
     quiz_rect: egui::Rect,
+    /// The collapsed sideline-group header's rect (`Rect::NOTHING` when the
+    /// row is not a collapsed-group header). Clicking it opens the branch's
+    /// whole sideline group.
+    group_rect: egui::Rect,
+    /// True when the collapsed-group header was clicked this frame.
+    group_clicked: bool,
 }
 
 /// Render one inline sideline row.
@@ -5352,6 +5474,29 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
     let mut expand_rect = egui::Rect::NOTHING;
     let mut quiz = None;
     let mut quiz_rect = egui::Rect::NOTHING;
+    let mut group_rect = egui::Rect::NOTHING;
+    let mut group_clicked = false;
+    // A collapsed sideline-group header row (see SIDELINE_GROUP_THRESHOLD):
+    // replaces the branch's dense rows; clicking opens the group.
+    if s.depth == u32::MAX {
+        ui.horizontal(|ui| {
+            let hdr = ui.selectable_label(false, RichText::new(format!("▸ {}", s.san)).weak());
+            let hdr = hdr.on_hover_text("Click to show this branch's variations");
+            group_rect = hdr.rect;
+            group_clicked = hdr.clicked();
+        });
+        return SidelineRowOutcome {
+            choice: None,
+            label_rect: group_rect,
+            hovered: None,
+            toggle: None,
+            expand_rect: egui::Rect::NOTHING,
+            quiz: None,
+            quiz_rect: egui::Rect::NOTHING,
+            group_rect,
+            group_clicked,
+        };
+    }
     let root = s.depth == 0;
     ui.horizontal(|ui| {
         if !root {
@@ -5432,6 +5577,8 @@ fn sideline_row_ui(ui: &mut egui::Ui, s: &SidelineRow) -> SidelineRowOutcome {
         expand_rect,
         quiz,
         quiz_rect,
+        group_rect,
+        group_clicked: false,
     }
 }
 
@@ -7221,6 +7368,12 @@ mod tests {
         // the focus window (covered by its own test) would cull them.
         app.sideline_focus = false;
         goto_end(&mut app); // exercise the game-end position
+                            // The 3.Bb5 branch's group (2 sidelines × their lines = 8 rows) is
+                            // DENSE (see SIDELINE_GROUP_THRESHOLD) and collapses under a header;
+                            // this test exercises the ROWS, so open the group first (the branch
+                            // node is the path position whose children include the sideline).
+        open_all_sideline_groups(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
 
         // At the end of the mainline the combo is hidden (the leaf does not
         // branch), but the 3.Bb5 branch on the path still shows its Nf6
@@ -7235,7 +7388,9 @@ mod tests {
         assert_eq!(app.sideline_depths, vec![0, 1, 2]);
 
         // At the branch point (3.Bb5) both alternatives are sidelines, each
-        // with its (capped) continuation; the combo is active too.
+        // with its (capped) continuation; the combo is active too. (The 5-ply
+        // forward lands on a6 — the branch node itself is still 3.Bb5's
+        // origin, already opened above.)
         app.board.as_mut().unwrap().reset();
         for _ in 0..5 {
             app.board.as_mut().unwrap().forward();
@@ -7285,6 +7440,7 @@ mod tests {
             app.board.as_mut().unwrap().forward();
         }
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        // (The group is open from the first phase — same branch node.)
         let idx = app
             .sideline_sans
             .iter()
@@ -7450,9 +7606,12 @@ mod tests {
         let (mut app, _cfg) = test_app(&ctx, "variation_sidelines_expand_sub_variations");
         app.load_text(SUBVAR_PGN);
         // Renders the game-end position, far behind the branch: keep the
-        // focus window out of this rendering test (it has its own).
+        // focus window out of this rendering test (it has its own). The
+        // Nf6 group (6 rows) is dense — open it so the ROWS render (the
+        // collapsed-header behavior has its own test).
         app.sideline_focus = false;
         goto_end(&mut app);
+        open_all_sideline_groups(&mut app);
 
         // Expanded by default: the Nf6 sideline shows its whole subtree —
         // Nf6 → Ba4 → Nd4, then the d4 branch → exd4 → c3.
@@ -7506,6 +7665,7 @@ mod tests {
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // depth test, not a focus-window test
         goto_end(&mut app);
+        open_all_sideline_groups(&mut app); // depth clips the ROWS, not the group
         assert!(app.sidelines_expanded);
         assert_eq!(app.sideline_depth, DEFAULT_SIDELINE_DEPTH, "default depth");
 
@@ -7534,6 +7694,59 @@ mod tests {
         );
     }
 
+    /// Dense sideline groups (T1a): a branch whose off-path alternatives
+    /// render more than `SIDELINE_GROUP_THRESHOLD` rows collapses under a
+    /// "▸ (N variations)" header (default state); clicking the header opens
+    /// just that branch, and the "compact" toolbar button resets them all.
+    /// Sparse branches render their rows exactly as before.
+    #[test]
+    fn dense_sideline_groups_collapse_under_a_header() {
+        // A root sideline (Nf6) whose subtree holds 6 rows — more than the
+        // threshold of 4 — so its group must collapse by default.
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "dense_sideline_groups");
+        app.load_text(SUBVAR_PGN);
+        app.sideline_focus = false; // the group test, not a focus-window test
+        goto_end(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Collapsed by default: ONE header row replaces the 6 sideline rows.
+        assert_eq!(
+            app.sideline_count, 1,
+            "the dense group shows only its header"
+        );
+        assert_eq!(app.sideline_depths, vec![u32::MAX]);
+        assert_eq!(app.sideline_sans, vec!["(6 variations)"]);
+        assert_eq!(app.sideline_group_roots.len(), 1, "the header is clickable");
+
+        // Clicking the header opens the branch: all 6 rows return. (The
+        // click's release frame ALSO records this frame's metrics — still
+        // collapsed — so the opened state is asserted on the frame after.)
+        let hdr = app.sideline_group_rects[0];
+        assert!(hdr.is_positive());
+        click_at(&ctx, &mut app, hdr.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert_eq!(app.sideline_count, 6, "the opened group renders its rows");
+        assert_eq!(
+            app.sideline_sans,
+            vec!["Nf6", "Ba4", "Nd4", "d4", "exd4", "c3"]
+        );
+        assert_eq!(app.sideline_group_roots.len(), 0, "no header while open");
+
+        // The "compact" button resets the open group back to its header.
+        let compact = app
+            .sideline_compact_rect
+            .expect("compact reset button while a group is open");
+        click_at(&ctx, &mut app, compact.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert_eq!(app.sideline_count, 1, "compact collapses the group back");
+        assert_eq!(app.sideline_sans, vec!["(6 variations)"]);
+        assert!(
+            app.sideline_compact_rect.is_none(),
+            "the reset button hides when nothing is open"
+        );
+    }
+
     /// On-demand sideline rendering past the depth slider: a sideline clipped
     /// by the depth cap shows a "[+]" on its root row; clicking it (a real
     /// simulated click on the button) renders the sideline's whole subtree,
@@ -7545,6 +7758,7 @@ mod tests {
         app.load_text(SUBVAR_PGN);
         app.sideline_focus = false; // on-demand expansion, not a focus test
         goto_end(&mut app);
+        open_all_sideline_groups(&mut app); // the [+] button lives on a root ROW
         assert!(app.sidelines_expanded);
 
         // Depth 2 clips the d4 branch's c3 (depth 3), so its sideline root
@@ -7823,6 +8037,24 @@ mod tests {
         app.board.as_mut().unwrap().goto_mainline_end();
     }
 
+    /// Open every sideline group on the current path (dense groups collapse
+    /// under a header — see `SIDELINE_GROUP_THRESHOLD`): tests that exercise
+    /// the sideline ROWS call this instead of clicking each header.
+    fn open_all_sideline_groups(app: &mut App) {
+        let Some(board) = app.board.as_ref() else {
+            return;
+        };
+        for (pos, &ni) in board.path.iter().enumerate().skip(1) {
+            if board.nodes[ni].children.len() < 2 {
+                continue;
+            }
+            let succ = board.path.get(pos + 1).copied();
+            if board.nodes[ni].children.iter().any(|&c| Some(c) != succ) {
+                app.expanded_sideline_groups.insert(ni);
+            }
+        }
+    }
+
     /// A freshly loaded game — and a game switched to via the list — opens
     /// at the START (the position before move 1), not the end: the reader
     /// steps forward from there.
@@ -7855,6 +8087,10 @@ mod tests {
     /// frame each, and return the maximum sideline rows / hidden roots seen.
     fn walk_max_sideline_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
         goto_end(app);
+        // Deterministic: open every dense group header (the collapse feature
+        // has its own test; this harness measures the ROWS). Must run AFTER
+        // the cursor is placed — the group set is keyed to path nodes.
+        open_all_sideline_groups(app);
         // Step along the EXACT mainline (path slices) — forward() would
         // follow the first child, which is a root variation when present.
         let full = app.board.as_ref().unwrap().path.clone();
@@ -7880,6 +8116,7 @@ mod tests {
     /// (the opening itself is genuinely variation-dense with or of focus).
     fn walk_late_game_rows(ctx: &egui::Context, app: &mut App) -> (usize, usize) {
         goto_end(app);
+        open_all_sideline_groups(app); // see walk_max_sideline_rows
         let full = app.board.as_ref().unwrap().path.clone();
         let start = full.len().saturating_sub(full.len() / 5);
         let mut out = (0usize, 0usize);
