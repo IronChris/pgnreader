@@ -41,6 +41,19 @@ lib.cairo_fill.argtypes = [ctypes.c_void_p]
 lib.cairo_stroke.argtypes = [ctypes.c_void_p]
 lib.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
 lib.cairo_destroy.argtypes = [ctypes.c_void_p]
+# The white-body shade (see WHITE_STROKE_WIDTH above): a linear pattern.
+lib.cairo_pattern_create_linear.restype = ctypes.c_void_p
+lib.cairo_pattern_create_linear.argtypes = [ctypes.c_double] * 4
+lib.cairo_pattern_add_color_stop_rgba.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_double,
+]
+lib.cairo_set_source.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+lib.cairo_pattern_destroy.argtypes = [ctypes.c_void_p]
 
 # cairo_format_t, verified empirically against this cairo 1.18.6 build (the
 # first cut used 2, which is A8 — an ALPHA-ONLY surface — so the PNGs came
@@ -88,6 +101,19 @@ def tokenize(d):
         yield c, nums
 
 
+# The white-piece visibility tuning (user-signed-off 2026-12-29): the
+# Livius set draws white pieces as a flat white fill + a 2px black outline,
+# and the white BODY nearly vanishes on a light square (the cream 240,217,181
+# board themes). Two render-parameter changes for the WHITE pieces only:
+#   1. a thicker outline (2px -> 3px) — the edge reads at a glance;
+#   2. a soft vertical SHADE on the body (white at the top -> a warm light
+#      grey at the bottom) — the body separates from the square instead of
+#      blending into it. Black pieces are untouched (dark on both colors).
+WHITE_STROKE_WIDTH = 3.0
+SHADE_TOP = (1.0, 1.0, 1.0)  # white
+SHADE_BOTTOM = (0.82, 0.80, 0.76)  # warm light grey (reads on cream AND white squares)
+
+
 def render_svg(svg_path, out_path):
     text = open(svg_path).read()
     # Collect paths in document order with fill/stroke/width attributes.
@@ -119,6 +145,7 @@ def render_svg(svg_path, out_path):
     lib.cairo_set_line_join(cr, LINE_JOIN_ROUND)
     lib.cairo_set_line_cap(cr, LINE_CAP_ROUND)
 
+    is_white = os.path.basename(svg_path).startswith("w")
     for p in paths:
         x = y = 0.0
         started = False
@@ -175,11 +202,32 @@ def render_svg(svg_path, out_path):
             else:
                 raise ValueError(f"unsupported command {cmd!r} in {svg_path}")
         if p["fill"] is not None:
-            lib.cairo_set_source_rgba(cr, *p["fill"], 1.0)
-            lib.cairo_fill(cr)
+            if is_white and p["fill"] == (1.0, 1.0, 1.0):
+                # The white-body shade: a vertical gradient from white (top)
+                # to warm light grey (bottom) over the 64-unit design space.
+                # (cairo_pattern_create_linear is not in the argtypes table —
+                # set it up once here; the gradient is in USER space, which
+                # the cairo_scale above already maps to the canvas.)
+                pat = lib.cairo_pattern_create_linear(0.0, 0.0, 0.0, 64.0)
+                lib.cairo_pattern_add_color_stop_rgba(
+                    pat, 0.0, *SHADE_TOP, 1.0
+                )
+                lib.cairo_pattern_add_color_stop_rgba(
+                    pat, 1.0, *SHADE_BOTTOM, 1.0
+                )
+                lib.cairo_set_source(cr, pat)
+                lib.cairo_fill(cr)
+                lib.cairo_pattern_destroy(pat)
+            else:
+                lib.cairo_set_source_rgba(cr, *p["fill"], 1.0)
+                lib.cairo_fill(cr)
         if p["stroke"] is not None:
             lib.cairo_set_source_rgba(cr, *p["stroke"], 1.0)
-            lib.cairo_set_line_width(cr, p["width"])
+            width = p["width"]
+            if is_white and p["stroke"] == (0.0, 0.0, 0.0):
+                # The thicker outline (tuning 1) — white pieces only.
+                width = max(width, WHITE_STROKE_WIDTH)
+            lib.cairo_set_line_width(cr, width)
             lib.cairo_stroke(cr)
 
     status = lib.cairo_surface_write_to_png(surface, out_path.encode())
