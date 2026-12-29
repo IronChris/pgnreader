@@ -1352,6 +1352,95 @@ impl App {
         );
     }
 
+    /// `T` shortcut (user-signed-off follow-up, 2026-12-29): start a tutor
+    /// session on the sideline at the NEAREST branch point behind the
+    /// cursor — the keyboard path to the 🎓 buttons, for when the small
+    /// button is hard to hit. The sidelines only RENDER for branches behind
+    /// the cursor (the focus window), so "nearest" searches backward from
+    /// the cursor. The line mirrors the buttons exactly: expanded mode
+    /// quizzes the DEEPEST rendered row under that branch (the
+    /// sub-variation line — root→…→row + its full continuation, the same
+    /// chain the deep 🎓 builds); compact mode the sideline's main-line
+    /// continuation (the root 🎓). Focus-culled branches are skipped (they
+    /// are not rendered). No branch behind → the status says so.
+    fn tutor_nearest_sideline(&mut self) {
+        if self.play_mode.is_some() {
+            self.status = "Tutor mode is unavailable during a play game.".to_string();
+            return;
+        }
+        let Some(board) = self.board.as_ref() else {
+            self.status = "Load a game first to use tutor mode.".to_string();
+            return;
+        };
+        let cursor = board.path.len().saturating_sub(1);
+        let focus = self.sideline_focus;
+        let focus_plies = self.sideline_focus_plies;
+        let expanded = self.sidelines_expanded;
+        let depth = self.sideline_depth.clamp(1, MAX_SIDELINE_DEPTH);
+        // The nearest branch BEHIND the cursor that renders a sideline: the
+        // first path position going backward, within the focus window.
+        let mut chosen: Option<(usize, Vec<usize>)> = None;
+        let lowest = cursor.saturating_sub(if focus { focus_plies } else { usize::MAX });
+        for pos in (lowest..cursor).rev() {
+            let ni = board.path[pos];
+            let successor = board.path.get(pos + 1).copied();
+            let main = board.main_line_child(ni);
+            // The sideline to quiz: the main-line child when it branches (the
+            // ★ root), else the first off-path child — the same choice the
+            // controls row's combo marks.
+            let target = match main {
+                Some(m) if board.nodes[ni].children.len() >= 2 => Some(m),
+                _ => board.nodes[ni]
+                    .children
+                    .iter()
+                    .find(|&&c| Some(c) != successor)
+                    .copied(),
+            };
+            let Some(root) = target else { continue };
+            // The line: expanded mode takes the DEEPEST rendered row's chain
+            // (the sub-variation case); compact mode the sideline's main-line
+            // continuation (uncapped — the root 🎓 behavior).
+            let chain = if expanded {
+                let rows = board.sideline_tree(root, depth, depth * SIDELINE_ROWS_PER_DEPTH);
+                // The deepest row that has children of its own (a sub-variation
+                // branch to quiz INTO); else the deepest rendered row.
+                let row = rows
+                    .iter()
+                    .rev()
+                    .find(|(n, d, _)| *d > 0 && !board.nodes[*n].children.is_empty())
+                    .or_else(|| {
+                        rows.iter()
+                            .rev()
+                            .find(|(n, ..)| !board.nodes[*n].children.is_empty())
+                    })
+                    .map(|(_, _, ancestors)| ancestors.clone());
+                match row {
+                    Some(mut chain) => {
+                        let mut last = *chain.last().expect("row chain is never empty");
+                        while let Some(c) = board.main_line_child(last) {
+                            chain.push(c);
+                            last = c;
+                        }
+                        chain
+                    }
+                    None => board.sideline_line(root, usize::MAX).0,
+                }
+            } else {
+                board.sideline_line(root, usize::MAX).0
+            };
+            if chain.is_empty() {
+                continue;
+            }
+            chosen = Some((ni, chain));
+            break;
+        }
+        let Some((branch, chain)) = chosen else {
+            self.status = "No sideline variation near the cursor to quiz (T).".to_string();
+            return;
+        };
+        self.start_tutor_on_line(branch, &chain);
+    }
+
     /// End the tutor session (the board keeps its position).
     fn stop_tutor(&mut self) {
         self.tutor = None;
@@ -1928,6 +2017,7 @@ impl App {
 
         // Global keyboard shortcuts (only when no text input has focus).
         let mut want_open = false;
+        let mut want_tutor_sideline = false;
         if ctx.memory(|m| m.focused().is_none()) {
             ctx.input(|i| {
                 // Tutor mode owns the navigation keys: ← retreats the
@@ -2025,6 +2115,19 @@ impl App {
                 if i.key_pressed(egui::Key::O) {
                     want_open = true;
                 }
+                // `T` — quiz the sideline at the NEAREST branch ahead of the
+                // cursor (the follow-up shortcut, user-signed-off 2026-12-29):
+                // the keyboard path to the same session the 🎓 buttons start,
+                // for when the small button is hard to hit. In expanded mode
+                // it quizzes the DEEPEST rendered row under that branch (the
+                // sub-variation line, T2); otherwise the sideline's main-line
+                // continuation (the root 🎓 behavior). A session already live:
+                // T starts a fresh session on the next branch (same as the
+                // buttons). Refuses during play mode (start_tutor_on_line's
+                // guard) and when no branch is ahead (status explains).
+                if i.key_pressed(egui::Key::T) && !i.modifiers.ctrl && !i.modifiers.command {
+                    want_tutor_sideline = true;
+                }
                 // `[` / `]` cycle the games panel — through the LIBRARY rows
                 // in Library mode, through the file's games otherwise.
                 let (can_prev, can_next) = match self.games_source {
@@ -2084,6 +2187,9 @@ impl App {
             {
                 self.load_path(&path.to_string_lossy());
             }
+        }
+        if want_tutor_sideline {
+            self.tutor_nearest_sideline();
         }
 
         self.top_bar(ctx);
@@ -9502,6 +9608,109 @@ mod tests {
             assert_eq!(row.line_text, "Nf6 d4 exd4 c3", "the sub-variation's line");
         }
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The `T` shortcut (user-signed-off follow-up): starts a tutor session
+    /// on the sideline at the NEAREST branch behind the cursor — the
+    /// keyboard path to the 🎓 buttons. Expanded mode quizzes the deepest
+    /// rendered sub-variation row (the T2 line); compact mode the sideline's
+    /// main-line continuation. No branch near → a clear status, no session.
+    #[test]
+    fn t_shortcut_quizzes_the_nearest_sideline() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "t_shortcut_sideline");
+        app.load_text(SUBVAR_PGN);
+        app.sideline_focus = false;
+        goto_end(&mut app);
+        open_all_sideline_groups(&mut app);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // Expanded mode: T quizzes the DEEPEST rendered row under the Nf6
+        // branch's subtree — the d4 sub-variation line (Nf6 d4 exd4 c3), the
+        // same chain the deep 🎓 builds.
+        assert!(app.sidelines_expanded);
+        press_key(&ctx, &mut app, egui::Key::T, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let session = app.tutor.as_ref().expect("T started a session");
+        assert_eq!(
+            session.expected_sans(),
+            vec![
+                "Nf6".to_string(),
+                "d4".to_string(),
+                "exd4".to_string(),
+                "c3".to_string()
+            ],
+            "T quizzes the deepest sub-variation: {:?}",
+            session.expected_sans()
+        );
+        assert!(app.status.contains("Tutor mode"), "{}", app.status);
+
+        // Compact mode: T quizzes the sideline's MAIN-LINE continuation
+        // (the root 🎓 behavior) — the longest chain, Nf6 d4 exd4 c3 here
+        // (the d4 line is the longest), so use a different fixture state:
+        // stop the session first, then check the compact line equals
+        // sideline_line(root, MAX).
+        app.stop_tutor();
+        app.sidelines_expanded = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        press_key(&ctx, &mut app, egui::Key::T, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let session = app.tutor.as_ref().expect("T started a compact session");
+        let expected = {
+            let b = app.board.as_ref().unwrap();
+            // The Nf6 sideline's main-line continuation (uncapped) — INCLUDING
+            // the root move (start_tutor_on_line quizzes the whole chain, the
+            // root 🎓 included).
+            let root = b
+                .path
+                .iter()
+                .rev()
+                .flat_map(|&n| b.nodes[n].children.iter().copied())
+                .find(|&c| b.nodes[c].san.as_deref() == Some("Nf6"))
+                .expect("the Nf6 sideline root");
+            b.sideline_line(root, usize::MAX)
+                .0
+                .iter()
+                .filter_map(|&n| b.nodes[n].san.clone())
+                .map(|s| s.trim_end_matches(['+', '#']).to_string())
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            session.expected_sans(),
+            expected,
+            "compact T quizzes the sideline's main line"
+        );
+
+        // At the game start (no branch behind the cursor): a clear status,
+        // no session.
+        app.stop_tutor();
+        app.board.as_mut().unwrap().reset();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        press_key(&ctx, &mut app, egui::Key::T, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            app.tutor.is_none(),
+            "no session with no branch behind the cursor"
+        );
+        assert!(
+            app.status.contains("No sideline variation"),
+            "status explains: {}",
+            app.status
+        );
+
+        // Play mode refuses the shortcut (the board is the play game's).
+        app.start_play_game(Color::White, false, None);
+        press_key(&ctx, &mut app, egui::Key::T, false);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(
+            app.tutor.is_none(),
+            "play mode owns the board — no tutor session"
+        );
+        assert!(
+            app.status.contains("unavailable during a play game"),
+            "{}",
+            app.status
+        );
     }
 
     /// Variation quiz end-to-end: the "🎓" button on a sideline root starts
