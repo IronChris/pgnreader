@@ -2,7 +2,9 @@
 name = "pgnreader"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop chess PGN reader and analysis board (lichess-style), built with egui + shakmaty"
+description = "Desktop chess PGN reader, analysis board and trainer (lichess-style), built with egui + shakmaty"
+license = "MIT"
+repository = "https://github.com/IronChris/pgnreader"
 
 [features]
 # Sound cues (move / capture / check). OFF by default so `cargo test`, CI and
