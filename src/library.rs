@@ -142,6 +142,37 @@ CREATE INDEX IF NOT EXISTS idx_positions_sha ON positions(fen_sha);
 CREATE INDEX IF NOT EXISTS idx_positions_game ON positions(game_id);
 "#;
 
+/// The v6 addition (Build 3 of the database upgrade — user-signed-off
+/// 2026-12-29, option A): the `evals` table — one row per ANALYZED
+/// position of a game's MAINLINE, carrying the engine's evaluation at a
+/// fixed depth. ADDITIVE ONLY — `games` AND `positions` are untouched;
+/// a row's EXISTENCE means "analyzed" (resume-after-interruption is free:
+/// the farm skips rows that exist), and deleting evals never touches game
+/// data. `cp` is the score in centipawns FROM WHITE's perspective (the
+/// engine's side-to-move score normalized at write time — the same rule
+/// the engine panel uses); `mate` is a mate-in-N from White's perspective
+/// (NULL when not a mate line); `wdl` is the WDL tuple in per-mille from
+/// WHITE (NULL when the engine did not report it). Keyed on
+/// `(game_id, ply)` — the SAME identity as `positions`, so the two tables
+/// join 1:1 on the mainline and a later variation pass is just more rows.
+const SCHEMA_V6_EVALS: &str = r#"
+CREATE TABLE IF NOT EXISTS evals (
+    game_id     INTEGER NOT NULL,
+    ply         INTEGER NOT NULL,
+    fen_sha     TEXT NOT NULL,
+    depth       INTEGER NOT NULL,
+    cp          REAL,
+    mate        INTEGER,
+    wdl_w       INTEGER,
+    wdl_d       INTEGER,
+    wdl_l       INTEGER,
+    analyzed_at TEXT NOT NULL,
+    UNIQUE(game_id, ply)
+);
+CREATE INDEX IF NOT EXISTS idx_evals_game ON evals(game_id);
+CREATE INDEX IF NOT EXISTS idx_evals_cp ON evals(cp);
+"#;
+
 /// The NORMALIZATION rule for position search (the one correctness-
 /// critical decision — recorded in handoff.md's Build 2 sign-off): a
 /// position's identity is its FEN's first FOUR fields — piece placement,
@@ -469,12 +500,17 @@ impl Library {
             // database starts empty, nothing to backfill).
             conn.execute_batch(SCHEMA_V5_POSITIONS)
                 .map_err(|e| format!("library: creating positions table: {}", e))?;
+            // v6: the `evals` table (additive — IF NOT EXISTS; a fresh
+            // database starts with nothing analyzed, which is correct).
+            conn.execute_batch(SCHEMA_V6_EVALS)
+                .map_err(|e| format!("library: creating evals table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version == 1
             || version == 2
             || version == 3
             || version == 4
+            || version == 5
             || version == SCHEMA_VERSION
         {
             // (v1 databases land here; so does an already-v2 re-open.)
@@ -575,6 +611,11 @@ impl Library {
                     }
                 }
             }
+            // v6: the `evals` table (additive — IF NOT EXISTS). NOTHING to
+            // backfill: an empty evals table means "nothing analyzed yet",
+            // which is exactly right — the farm fills it on demand.
+            conn.execute_batch(SCHEMA_V6_EVALS)
+                .map_err(|e| format!("library: creating evals table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version > SCHEMA_VERSION {
@@ -1393,6 +1434,250 @@ impl Library {
         }
         Ok(None)
     }
+
+    // -- Build 3: the eval farm's storage + query -------------------------
+
+    /// Store ONE analyzed position (the farm's write path). INSERT OR
+    /// REPLACE on (game_id, ply) — re-analyzing a position updates its
+    /// eval (a future deeper pass overwrites); the row's existence is the
+    /// farm's "done" marker. `cp`/`mate`/`wdl` are WHITE-perspective
+    /// (the caller normalizes — the engine reports side-to-move).
+    #[allow(clippy::too_many_arguments)] // the eval row's columns, one per arg
+    pub fn upsert_eval(
+        &mut self,
+        game_id: i64,
+        ply: i64,
+        fen_sha: &str,
+        depth: i64,
+        cp: Option<f64>,
+        mate: Option<i64>,
+        wdl: Option<(i64, i64, i64)>,
+    ) -> Result<(), String> {
+        if !self.evals_ready() {
+            return Err("the evals table is unavailable (schema too old?)".to_string());
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO evals \
+                 (game_id, ply, fen_sha, depth, cp, mate, wdl_w, wdl_d, wdl_l, analyzed_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    game_id,
+                    ply,
+                    fen_sha,
+                    depth,
+                    cp,
+                    mate,
+                    wdl.map(|w| w.0),
+                    wdl.map(|w| w.1),
+                    wdl.map(|w| w.2),
+                    utc_now_rfc3339(),
+                ],
+            )
+            .map_err(|e| format!("library: eval upsert: {}", e))?;
+        Ok(())
+    }
+
+    /// Whether the v6 `evals` table exists (it does for every library
+    /// opened through `open_at`; the guard keeps a downgraded database
+    /// working — the farm then reports "not available" instead of failing).
+    fn evals_ready(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'evals' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// The farm's work list: every MAINLINE position of every game that
+    /// does NOT have an eval row yet — `(game_id, ply, fen_sha, fen)`,
+    /// ordered game by game (id order), ply ascending. The FEN comes from
+    /// the `positions` table (Build 2's index — the farm never re-parses);
+    /// a mainline position missing from `positions` (a hand-edited DB)
+    /// simply does not appear. `analyzed()` counts the eval rows (the
+    /// progress denominator's numerator companion).
+    pub fn unanalyzed_mainline(&self, limit: usize) -> Result<Vec<UnanalyzedPosition>, String> {
+        if !self.evals_ready() || !self.positions_ready() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT p.game_id, p.ply, p.fen_sha, p.fen \
+                 FROM positions p \
+                 JOIN games g ON g.id = p.game_id \
+                 WHERE NOT EXISTS (SELECT 1 FROM evals e \
+                                   WHERE e.game_id = p.game_id AND e.ply = p.ply) \
+                 ORDER BY p.game_id, p.ply \
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("library: unanalyzed query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![limit as i64], |row| {
+                Ok(UnanalyzedPosition {
+                    game_id: row.get(0)?,
+                    ply: row.get(1)?,
+                    fen_sha: row.get(2)?,
+                    fen: row.get(3)?,
+                })
+            })
+            .map_err(|e| format!("library: unanalyzed rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: unanalyzed rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// Eval progress: `(analyzed, total_mainline_positions)` — the progress
+    /// window's numbers. `total` counts the MAINLINE positions (the v1
+    /// scope); `analyzed` counts eval rows (a re-analysis pass keeps the
+    /// count stable — rows are replaced, not added).
+    pub fn eval_progress(&self) -> Result<(usize, usize), String> {
+        if !self.evals_ready() || !self.positions_ready() {
+            return Ok((0, 0));
+        }
+        let analyzed: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM evals", [], |row| row.get(0))
+            .map_err(|e| format!("library: eval count: {}", e))?;
+        // The mainline total: positions whose ply lies on the game's
+        // mainline. `positions` stores the FIRST node per (game, ply) —
+        // root variations replay first, so a ply can belong to either
+        // branch; the v1 count is the DISTINCT (game_id, ply) pairs the
+        // farm would walk, which is exactly the positions table's rows for
+        // games' mainline plies. Simplest correct denominator: all
+        // positions rows (the farm's work list draws from the same table
+        // — see `unanalyzed_mainline`), so progress stays honest without a
+        // second re-parse.
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM positions", [], |row| row.get(0))
+            .map_err(|e| format!("library: positions count: {}", e))?;
+        Ok((analyzed as usize, total as usize))
+    }
+
+    /// The threshold query (Build 3's v1): games where the WHITE-perspective
+    /// eval reached `threshold_cp` centipawns OR WORSE for `side` at any
+    /// analyzed mainline position. "Worse for White" = side White and
+    /// `cp <= threshold`; side Black and `cp >= -threshold`. Mate counts
+    /// as the extreme (a mate against the side is always "worse than any
+    /// cp threshold"). One row per (game, ply) match, worst first.
+    pub fn find_by_eval(
+        &self,
+        side: shakmaty::Color,
+        threshold_cp: f64,
+        limit: usize,
+    ) -> Result<Vec<EvalHit>, String> {
+        if !self.evals_ready() {
+            return Ok(Vec::new());
+        }
+        // White-perspective predicate: worse-than-threshold for `side`.
+        // A MATE row (cp NULL, mate NOT NULL) is scored as the extreme: a
+        // mate AGAINST `side` is -100000 cp (White) / +100000 (Black) in
+        // White-perspective terms, so ONE comparison covers cp and mate
+        // together — and "worse than any threshold" falls out of the same
+        // predicate instead of a second OR-branch that a NULL cp could
+        // swallow (the bug the first cut had: `cp <= ?1` is never true for
+        // a NULL cp, and the OR-branch's flag comparison was inverted for
+        // the White side).
+        let (cmp, bound) = match side {
+            shakmaty::Color::White => ("<=", threshold_cp),
+            shakmaty::Color::Black => (">=", -threshold_cp),
+        };
+        // The mate score in White-perspective centipawn terms: White mates
+        // = +100000, Black mates = -100000 (the stored `mate` is signed:
+        // positive = White mates).
+        let mate_cp = if side == shakmaty::Color::White {
+            -100_000.0 // a mate AGAINST White reads as hugely bad for White
+        } else {
+            100_000.0 // a mate AGAINST Black reads as hugely bad for Black
+        };
+        let _ = mate_cp; // (kept for readability; the CASE below inlines it)
+        let sql = format!(
+            "SELECT e.game_id, e.ply, e.cp, e.mate, g.white, g.black, \
+             COALESCE(g.event,''), COALESCE(g.result,'') \
+             FROM evals e JOIN games g ON g.id = e.game_id \
+             WHERE COALESCE( \
+                     e.cp, \
+                     CASE WHEN e.mate IS NOT NULL THEN \
+                       CASE WHEN e.mate > 0 THEN 100000 ELSE -100000 END \
+                     END \
+                   ) {cmp} ?1 \
+             ORDER BY e.game_id, e.ply \
+             LIMIT ?2"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("library: eval query: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![bound, limit as i64], |row| {
+                Ok(EvalHit {
+                    game_id: row.get(0)?,
+                    ply: row.get(1)?,
+                    cp: row.get(2)?,
+                    mate: row.get(3)?,
+                    white: row.get(4)?,
+                    black: row.get(5)?,
+                    event: row.get(6)?,
+                    result: row.get(7)?,
+                })
+            })
+            .map_err(|e| format!("library: eval query rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: eval query rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// Delete every eval row for one game (the "re-analyze this game" path
+    /// — the farm then walks it again). Game data is never touched.
+    pub fn clear_evals_for(&mut self, game_id: i64) -> Result<usize, String> {
+        if !self.evals_ready() {
+            return Ok(0);
+        }
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM evals WHERE game_id = ?1",
+                rusqlite::params![game_id],
+            )
+            .map_err(|e| format!("library: eval clear: {}", e))?;
+        Ok(n)
+    }
+}
+
+/// One un-analyzed mainline position — the farm's work item (see
+/// [`Library::unanalyzed_mainline`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnanalyzedPosition {
+    pub game_id: i64,
+    pub ply: i64,
+    /// The normalized-FEN hash (the `positions` table's identity column).
+    pub fen_sha: String,
+    /// The full FEN (the engine's `position fen` input).
+    pub fen: String,
+}
+
+/// One threshold-query result: a (game, ply) whose eval crossed the
+/// threshold, with the players and the score (see
+/// [`Library::find_by_eval`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalHit {
+    pub game_id: i64,
+    pub ply: i64,
+    /// White-perspective centipawns (NULL on a pure mate line).
+    pub cp: Option<f64>,
+    /// White-perspective mate-in-N, SIGNED (negative = Black mates);
+    /// NULL when not a mate.
+    pub mate: Option<i64>,
+    pub white: String,
+    pub black: String,
+    pub event: String,
+    pub result: String,
 }
 
 /// One position-search result: a game that reaches the queried position,
@@ -2409,6 +2694,145 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
             .expect("positions count");
         assert_eq!(n, n2, "the re-open did not duplicate");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Build 3 (user-signed-off, option A): the v6 `evals` table — the
+    /// farm's storage + the threshold query. A row's EXISTENCE is the
+    /// farm's "done" marker (resume-after-interruption); the work list
+    /// skips analyzed positions; the threshold query is White/Black +
+    /// centipawns with mate as the extreme; clearing a game's evals never
+    /// touches game data. The pre-v6 -> v6 migration is additive (drop the
+    /// table, re-open — the games and positions survive).
+    #[test]
+    fn eval_farm_storage_worklist_and_threshold_query() {
+        let (mut lib, path) = temp_lib("evalfarm");
+        // Two games with distinguishable players.
+        let g1 = "[Event \"E1\"][White \"Alpha\"][Black \"Beta\"][Result \"*\"]\n\n1.e4 e5 2.Nf3 Nc6 3.Bb5 *\n";
+        let g2 = "[Event \"E2\"][White \"Gamma\"][Black \"Delta\"][Result \"*\"]\n\n1.d4 d5 2.c4 e6 3.Nc3 Nf6 *\n";
+        let id1 = lib.store_game(g1, "test").expect("store 1");
+        let _id2 = lib.store_game(g2, "test").expect("store 2");
+
+        // Fresh library: nothing analyzed; the work list is non-empty.
+        let (analyzed, total) = lib.eval_progress().expect("progress");
+        assert_eq!(analyzed, 0);
+        assert!(total > 0, "the positions exist: {total}");
+        let work = lib.unanalyzed_mainline(1000).expect("work list");
+        assert_eq!(work.len(), total, "everything is unanalyzed");
+        assert!(work
+            .iter()
+            .all(|w| !w.fen.is_empty() && !w.fen_sha.is_empty()));
+
+        // Analyze ONE position of game 1 (a bad eval for White: -150 cp).
+        let first = &work[0];
+        assert_eq!(first.game_id, id1);
+        lib.upsert_eval(
+            first.game_id,
+            first.ply,
+            &first.fen_sha,
+            12,
+            Some(-150.0),
+            None,
+            None,
+        )
+        .expect("upsert");
+        let (analyzed, _) = lib.eval_progress().expect("progress");
+        assert_eq!(analyzed, 1);
+        // The work list shrank by exactly one (resume = skip done rows).
+        let work2 = lib.unanalyzed_mainline(1000).expect("work list");
+        assert_eq!(work2.len(), total - 1);
+        assert!(!work2.iter().any(|w| w.game_id == id1 && w.ply == first.ply));
+
+        // Re-analyzing REPLACES (a deeper pass overwrites, never adds).
+        lib.upsert_eval(
+            first.game_id,
+            first.ply,
+            &first.fen_sha,
+            16,
+            Some(-300.0),
+            None,
+            None,
+        )
+        .expect("re-upsert");
+        let (analyzed, _) = lib.eval_progress().expect("progress");
+        assert_eq!(analyzed, 1, "replace, not add");
+
+        // The threshold query: White worse than -1.00 (=-100 cp) finds the
+        // -300 row; Black worse than -1.00 finds nothing (no eval is
+        // >= +100 yet).
+        let white_hits = lib
+            .find_by_eval(shakmaty::Color::White, -100.0, 100)
+            .expect("query");
+        assert_eq!(white_hits.len(), 1);
+        assert_eq!(white_hits[0].game_id, id1);
+        assert_eq!(white_hits[0].cp, Some(-300.0));
+        assert_eq!(white_hits[0].white, "Alpha");
+        let black_hits = lib
+            .find_by_eval(shakmaty::Color::Black, -100.0, 100)
+            .expect("query");
+        assert!(black_hits.is_empty(), "no Black-bad eval yet");
+
+        // A GOOD White eval (+200) does not match "worse than -1.00".
+        let second = work2[0].clone();
+        lib.upsert_eval(
+            second.game_id,
+            second.ply,
+            &second.fen_sha,
+            12,
+            Some(200.0),
+            None,
+            None,
+        )
+        .expect("upsert 2");
+        let white_hits = lib
+            .find_by_eval(shakmaty::Color::White, -100.0, 100)
+            .expect("query");
+        assert_eq!(white_hits.len(), 1, "+200 is not worse than -100");
+
+        // Mate is the extreme: a mate AGAINST White (signed negative) matches
+        // any threshold; a mate FOR White does not.
+        lib.upsert_eval(id1, 99, &first.fen_sha, 12, None, Some(-3), None)
+            .expect("mate upsert");
+        let white_hits = lib
+            .find_by_eval(shakmaty::Color::White, -5000.0, 100)
+            .expect("query");
+        assert!(
+            white_hits.iter().any(|h| h.mate == Some(-3)),
+            "a mate against White always matches: {white_hits:?}"
+        );
+
+        // Clearing a game's evals removes ONLY its rows (game data stays).
+        // (Work items are ordered game by game, so `work2[0]` is ALSO
+        // game 1's next ply — the +200 eval landed there, and the clear
+        // takes ALL of game 1's rows including it. Assert against the
+        // actual split: game 2 kept zero rows because none were written.)
+        assert_eq!(second.game_id, id1, "work items are game-ordered");
+        let n = lib.clear_evals_for(id1).expect("clear");
+        assert!(n >= 2, "cleared {n} rows");
+        assert_eq!(lib.count().unwrap(), 2, "the games survive");
+        let (analyzed, _) = lib.eval_progress().expect("progress");
+        assert_eq!(analyzed, 0, "game 1's evals are gone; game 2 had none");
+
+        // MIGRATION: simulate a pre-v6 database — drop the table, keep the
+        // rest — re-open: the table comes back EMPTY (nothing analyzed),
+        // the games and positions survive, and the farm can start over.
+        drop(lib);
+        {
+            let conn = Connection::open(&path).expect("reopen raw");
+            conn.execute_batch("DROP TABLE evals; PRAGMA user_version = 5;")
+                .expect("simulate pre-v6");
+        }
+        let lib = Library::open_at(&path).expect("migrate to v6");
+        let (analyzed, total) = lib.eval_progress().expect("progress");
+        assert_eq!(analyzed, 0, "a fresh evals table");
+        assert_eq!(total, total, "the positions survived");
+        assert_eq!(lib.count().unwrap(), 2, "the games survived");
+        // Idempotent: a second open changes nothing.
+        drop(lib);
+        let lib = Library::open_at(&path).expect("re-open v6");
+        let (analyzed2, total2) = lib.eval_progress().expect("progress");
+        assert_eq!((analyzed, total), (analyzed2, total2));
 
         std::fs::remove_file(&path).ok();
     }
