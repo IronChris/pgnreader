@@ -96,6 +96,9 @@ impl EngineInfo {
 
 enum Msg {
     Analyze(String, u32, u32),
+    /// Farm request (Build 3): search `fen` at a fixed depth and report
+    /// the score through the eval channel (see [`Engine::eval`]).
+    Eval(String, u32),
     /// Play-mode request: search `fen` for up to `millis` MILLISECONDS and
     /// report the best move (not an analysis). Delivered through the same
     /// state machine as `Analyze`, but the resulting bestmove is reported via
@@ -115,6 +118,21 @@ enum FromEngine {
     Died,
 }
 
+/// One farm evaluation result (Build 3): the score of a searched FEN at
+/// the requested depth. Scores are WHITE-perspective (the parser flips
+/// for Black — the same normalization the analysis snapshot gets), `mate`
+/// is SIGNED (positive = White mates), `wdl` per-mille White-perspective
+/// (None when the engine did not report it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvalResult {
+    /// The FEN that was searched (the staleness tag).
+    pub fen: String,
+    pub depth: u32,
+    pub score_cp: Option<i32>,
+    pub score_mate: Option<i32>,
+    pub wdl: Option<(i32, i32, i32)>,
+}
+
 /// Handle to a running UCI engine. Dropping it shuts the process down.
 pub struct Engine {
     tx: Option<mpsc::Sender<Msg>>,
@@ -122,6 +140,8 @@ pub struct Engine {
     /// Latest play-mode bestmove: (fen, uci move). `None` until a `Play`
     /// request completes; consumed (taken) by the app.
     play: Arc<Mutex<Option<(String, String)>>>,
+    /// Latest farm result (Build 3): consumed (taken) by the app.
+    eval_res: Arc<Mutex<Option<EvalResult>>>,
     pub binary: String,
 }
 
@@ -182,6 +202,9 @@ impl Engine {
         // tagged with the FEN it was computed for (the app matches it against
         // the board's current FEN before playing).
         let play: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        // Farm results (Build 3): the latest score for a `Msg::Eval`
+        // request, tagged with the FEN it was computed for.
+        let eval_res: Arc<Mutex<Option<EvalResult>>> = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Msg>();
         let (line_tx, line_rx) = mpsc::channel::<FromEngine>();
 
@@ -209,6 +232,7 @@ impl Engine {
         // Worker thread: owns the UCI state machine.
         let info_w = Arc::clone(&info);
         let play_w = Arc::clone(&play);
+        let eval_w = Arc::clone(&eval_res);
         std::thread::spawn(move || {
             let _ = writeln!(stdin, "uci");
             let mut stdin = stdin;
@@ -218,6 +242,14 @@ impl Engine {
             // play channel) rather than an analysis (bestmove mirrors into
             // the snapshot).
             let mut pending_is_play = false;
+            // True when `pending` is a FARM request (Build 3): the bestmove
+            // arm routes the SCORE to the eval channel instead. The score
+            // is read from the info snapshot at bestmove time (the engine
+            // reports it on the last `info` line of the search).
+            let mut pending_is_eval = false;
+            // The depth a pending farm request was dispatched for (the
+            // result carries it).
+            let mut pending_eval_depth: u32 = 0;
             // The FEN the RUNNING search was dispatched for. Separate from
             // `pending` because a `Msg::Stop` (or a new request) clears
             // `pending` while the engine is still finishing the search —
@@ -294,6 +326,32 @@ impl Engine {
                             } else if searching && line.starts_with("info ") {
                                 parse_info_line(&line, &info_w);
                             } else if searching && line.starts_with("bestmove") {
+                                if pending_is_eval {
+                                    // Farm result (Build 3): the score of the
+                                    // dispatched search, tagged with its FEN
+                                    // (the `search_fen` discipline — a Stop
+                                    // or a new request must not drop it). The
+                                    // snapshot holds the last info line's
+                                    // score; a search that ended WITHOUT any
+                                    // score (a mate-in-zero edge) reports
+                                    // None fields, which the farm stores as
+                                    // an analyzed-but-scoreless row.
+                                    let snap = info_w.lock().unwrap().clone();
+                                    if let Some(fen) = search_fen.as_ref() {
+                                        *eval_w.lock().unwrap() = Some(EvalResult {
+                                            fen: fen.clone(),
+                                            depth: pending_eval_depth,
+                                            score_cp: snap.score_cp,
+                                            score_mate: snap.score_mate,
+                                            wdl: snap.wdl,
+                                        });
+                                    }
+                                    pending_is_eval = false;
+                                    pending_is_play = false;
+                                    searching = false;
+                                    search_fen = None;
+                                    continue;
+                                }
                                 let bm = line
                                     .split_whitespace()
                                     .nth(1)
@@ -341,6 +399,20 @@ impl Engine {
                         send!("isready");
                         pending = Some((fen, depth, multipv));
                         pending_is_play = false;
+                        pending_is_eval = false;
+                        pending_play_ms = None;
+                    }
+                    Ok(Msg::Eval(fen, depth)) => {
+                        // Farm request (Build 3): same flush-and-queue path,
+                        // but the SCORE lands in the eval channel and the
+                        // search is bound by DEPTH (a stable eval, not a
+                        // time budget — the farm runs unattended).
+                        send!("stop");
+                        send!("isready");
+                        pending = Some((fen, depth, 1));
+                        pending_is_play = false;
+                        pending_is_eval = true;
+                        pending_eval_depth = depth;
                         pending_play_ms = None;
                     }
                     Ok(Msg::Play(fen, millis)) => {
@@ -351,6 +423,7 @@ impl Engine {
                         send!("isready");
                         pending = Some((fen, 1, 1));
                         pending_is_play = true;
+                        pending_is_eval = false;
                         pending_play_ms = Some(millis.max(1));
                     }
                     Ok(Msg::Stop) => {
@@ -387,6 +460,7 @@ impl Engine {
             tx: Some(cmd_tx),
             info,
             play,
+            eval_res,
             binary: binary.to_string(),
         })
     }
@@ -408,6 +482,24 @@ impl Engine {
         if let Some(tx) = &self.tx {
             let _ = tx.send(Msg::Play(fen.to_string(), millis.max(1)));
         }
+    }
+
+    /// Ask the engine to EVAL for the farm (Build 3): search `fen` at a
+    /// fixed depth and report the score through
+    /// [`Engine::take_eval_result`] (not the analysis snapshot — the
+    /// play-engine lesson: a farm request never shares a channel with the
+    /// analysis loop). The result is tagged with the FEN it was computed
+    /// for, so a stale answer is detectable.
+    pub fn eval(&self, fen: &str, depth: u32) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Msg::Eval(fen.to_string(), depth.max(1)));
+        }
+    }
+
+    /// Take the latest farm result: `Some(EvalResult)` once the search
+    /// completed, `None` otherwise (including after a take).
+    pub fn take_eval_result(&self) -> Option<EvalResult> {
+        self.eval_res.lock().unwrap().take()
     }
 
     /// Take the latest play-mode result: `Some((fen, uci_move))` once the

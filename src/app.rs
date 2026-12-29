@@ -778,6 +778,42 @@ pub struct App {
     /// tests inject a short one so the regression test runs fast.
     play_stall_timeout: std::time::Duration,
 
+    // -- Build 3: the eval farm (user-signed-off 2026-12-29, option A) ----
+    /// The "Analyze library" window is open (headless-test metric:
+    /// `farm_open`).
+    farm_open: bool,
+    /// The farm's DEDICATED engine (the play-engine pattern: its own
+    /// process + its own channel, never shared with analysis or play).
+    /// `None` = the farm is not running.
+    farm_engine: Option<Engine>,
+    /// The farm is PAUSED by the user (the engine stays up; no new
+    /// requests are sent).
+    farm_paused: bool,
+    /// The work item currently in flight: `(game_id, ply, fen_sha, fen)`.
+    /// `None` = idle (no request sent, or between batches).
+    farm_current: Option<(i64, i64, String, String)>,
+    /// When the current farm request was sent (the stall watchdog's clock;
+    /// the play-mode lesson — wall-clock, never frame counts).
+    farm_waiting_since: Option<std::time::Instant>,
+    /// Consecutive stalls for the current position (one re-send, then the
+    /// farm reports the stall and idles — the watchdog pattern, adapted:
+    /// a farm stall must NOT kill anything, it just stops and reports).
+    farm_stall_retries: u32,
+    /// The farm watchdog's timeout (a const in production; tests inject a
+    /// short one).
+    farm_stall_timeout: std::time::Duration,
+    /// The farm's last error/status line (shown in the window; cleared on
+    /// the next successful batch). Headless-test metric: `farm_status`.
+    farm_status: String,
+    /// Positions analyzed SINCE the farm started (the window's live
+    /// counter; the durable count is `Library::eval_progress`).
+    farm_analyzed_this_run: usize,
+    /// The farm's fixed search depth (centipawns-stable at 12–14 per the
+    /// sign-off; 12 chosen — the low end of the range keeps a 10k-game
+    /// farm within days, and the evals table stores the depth per row so
+    /// a deeper pass can overwrite later).
+    farm_depth: u32,
+
     pgn_text: String,
     load_error: Option<String>,
     status: String,
@@ -938,6 +974,16 @@ impl App {
             play_waiting_since: None,
             play_stall_retries: 0,
             play_stall_timeout: PLAY_STALL_TIMEOUT,
+            farm_open: false,
+            farm_engine: None,
+            farm_paused: false,
+            farm_current: None,
+            farm_waiting_since: None,
+            farm_stall_retries: 0,
+            farm_stall_timeout: FARM_STALL_TIMEOUT,
+            farm_status: String::new(),
+            farm_analyzed_this_run: 0,
+            farm_depth: FARM_DEPTH,
             pgn_text: String::new(),
             load_error: None,
             status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
@@ -2143,6 +2189,11 @@ impl App {
             // clock is set).
             self.poll_play_clock(ctx);
         }
+        // Build 3: the eval farm runs while its window is open (the engine
+        // is dedicated — it never fights the analysis or play channels).
+        if self.farm_open {
+            self.poll_farm(ctx);
+        }
 
         // Global keyboard shortcuts (only when no text input has focus).
         let mut want_open = false;
@@ -2411,6 +2462,8 @@ impl App {
         self.trainer_stats_window(ctx);
         // The Find-position window (Build 2 of the database upgrade).
         self.position_search_window(ctx);
+        // The Analyze-library window (Build 3: the eval farm).
+        self.farm_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -2489,6 +2542,7 @@ impl App {
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
                 let mut position_search_clicked = false;
+                let mut farm_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -2569,6 +2623,17 @@ impl App {
                             position_search_clicked = true;
                             ui.close_menu();
                         }
+                        if ui
+                            .button("🔬 Analyze library…")
+                            .on_hover_text(
+                                "Deep analysis: engine evals for every mainline position \n\
+                                 (the eval farm — progress, pause/resume, stop)",
+                            )
+                            .clicked()
+                        {
+                            farm_clicked = true;
+                            ui.close_menu();
+                        }
                     });
                 });
                 if open_clicked {
@@ -2612,6 +2677,9 @@ impl App {
                         self.position_search_fen = board.fen();
                     }
                     self.position_search_open = true;
+                }
+                if farm_clicked {
+                    self.farm_open = true;
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -3097,6 +3165,252 @@ impl App {
                 self.status =
                     "Position search: the position could not be reached on the board.".to_string();
             }
+        }
+    }
+
+    // -- Build 3: the eval farm (user-signed-off 2026-12-29, option A) ----
+
+    /// Start (or resume) the farm: a DEDICATED engine process (the
+    /// play-engine pattern — its own channel, never shared with analysis
+    /// or play). The engine stays up across pauses; `stop_farm` drops it.
+    fn start_farm(&mut self) {
+        if self.farm_engine.is_some() {
+            self.farm_paused = false;
+            return;
+        }
+        match Engine::find_binary() {
+            Some(binary) => match Engine::start(&binary) {
+                Ok(e) => {
+                    // A small table is plenty (the farm searches quiet
+                    // positions one at a time); Threads 1 keeps the process
+                    // footprint low next to the analysis engine.
+                    e.set_option("Threads", "1");
+                    e.set_option("Hash", "64");
+                    e.set_option("UCI_ShowWDL", "true");
+                    self.farm_engine = Some(e);
+                    self.farm_paused = false;
+                    self.farm_status = format!("Farm running (depth {}).", self.farm_depth);
+                }
+                Err(err) => {
+                    self.farm_status = format!("Farm engine failed to start: {err}");
+                }
+            },
+            None => {
+                self.farm_status = "Stockfish not found — the farm needs an engine.".to_string();
+            }
+        }
+    }
+
+    /// Stop the farm completely: drop the engine (its Drop sends `quit`
+    /// and kills the process), clear the in-flight item. Progress is
+    /// durable (the evals table) — stopping never loses analyzed work.
+    fn stop_farm(&mut self) {
+        self.farm_engine = None;
+        self.farm_current = None;
+        self.farm_waiting_since = None;
+        self.farm_stall_retries = 0;
+        self.farm_paused = false;
+    }
+
+    /// The farm's per-frame pump: send the next work item, collect the
+    /// reply, store it, repeat. Runs while the window is open (the frame
+    /// loop's `poll_farm`); wall-clock watchdog per the play-mode lesson.
+    fn poll_farm(&mut self, ctx: &egui::Context) {
+        if self.farm_paused {
+            return;
+        }
+        // 1. Collect a landed result.
+        let landed = self.farm_engine.as_ref().and_then(|e| e.take_eval_result());
+        if let Some(res) = landed {
+            // Match the result against the in-flight item's FEN (the
+            // staleness tag — a result for a since-changed request is
+            // dropped and the item re-sent).
+            let stale = self
+                .farm_current
+                .as_ref()
+                .is_none_or(|(_, _, _, fen)| res.fen != *fen);
+            if let Some((game_id, ply, fen_sha, _fen)) = self.farm_current.take() {
+                if !stale {
+                    if let Some(mut lib) = self.library_mut() {
+                        let wdl = res.wdl.map(|(w, d, l)| (w as i64, d as i64, l as i64));
+                        let cp = res.score_cp.map(|c| c as f64);
+                        let mate = res.score_mate.map(|m| m as i64);
+                        if let Err(e) =
+                            lib.upsert_eval(game_id, ply, &fen_sha, res.depth as i64, cp, mate, wdl)
+                        {
+                            self.farm_status = format!("Farm storage error: {e}");
+                            self.stop_farm();
+                            return;
+                        }
+                    }
+                    self.farm_analyzed_this_run += 1;
+                    self.farm_waiting_since = None;
+                    self.farm_stall_retries = 0;
+                    ctx.request_repaint();
+                }
+            }
+        }
+        // 2. Send the next request when idle.
+        if self.farm_current.is_some() {
+            // Waiting for the reply; watchdog below.
+        } else {
+            // Fetch the next batch item (the work list is ordered; one item
+            // at a time keeps the engine's pipeline simple and the pause
+            // responsive).
+            let next = self
+                .library()
+                .and_then(|lib| lib.unanalyzed_mainline(1).ok())
+                .and_then(|mut v| v.drain(..).next());
+            match next {
+                Some(item) => {
+                    if let Some(engine) = self.farm_engine.as_ref() {
+                        engine.eval(&item.fen, self.farm_depth);
+                        self.farm_current = Some((item.game_id, item.ply, item.fen_sha, item.fen));
+                        self.farm_waiting_since = Some(std::time::Instant::now());
+                        self.farm_stall_retries = 0;
+                        ctx.request_repaint();
+                    } else {
+                        // No engine (it could not start): idle, not a loop.
+                        self.farm_current = None;
+                    }
+                }
+                None => {
+                    // The library is fully analyzed — report and idle (the
+                    // engine stays up for a resume after new imports).
+                    if self.farm_status.is_empty() || !self.farm_status.contains("complete") {
+                        let (done, total) = self
+                            .library()
+                            .and_then(|lib| lib.eval_progress().ok())
+                            .unwrap_or((0, 0));
+                        self.farm_status =
+                            format!("Farm complete — {done} of {total} positions analyzed.");
+                    }
+                }
+            }
+        }
+        // 3. Watchdog: a request that never lands re-sends once, then the
+        //    farm reports and idles (a farm stall kills nothing).
+        if let Some(since) = self.farm_waiting_since {
+            if since.elapsed() > self.farm_stall_timeout {
+                if self.farm_stall_retries == 0 {
+                    if let (Some(engine), Some((_, _, _, fen))) =
+                        (self.farm_engine.as_ref(), self.farm_current.clone())
+                    {
+                        engine.eval(&fen, self.farm_depth);
+                        self.farm_stall_retries = 1;
+                        self.farm_waiting_since = Some(std::time::Instant::now());
+                    }
+                } else {
+                    self.farm_status = "Farm stalled — the engine stopped responding. Paused; \n\
+                         Resume to retry."
+                        .to_string();
+                    self.farm_current = None;
+                    self.farm_waiting_since = None;
+                    self.farm_stall_retries = 0;
+                    self.farm_paused = true;
+                }
+            }
+        }
+    }
+
+    /// The library for a WRITE (the farm's storage path): opened at the
+    /// startup-resolved path, or None when no path could be resolved.
+    fn library_mut(&self) -> Option<crate::library::Library> {
+        self.library()
+    }
+
+    /// The "Analyze library" window (Build 3): progress, pause/resume,
+    /// stop. The numbers come from `Library::eval_progress` every frame
+    /// (the durable truth); the live counter shows this run's progress.
+    fn farm_window(&mut self, ctx: &egui::Context) {
+        if !self.farm_open {
+            return;
+        }
+        let mut close = false;
+        let mut start = false;
+        let mut pause_toggle = false;
+        let mut stop = false;
+        let (done, total) = self
+            .library()
+            .and_then(|lib| lib.eval_progress().ok())
+            .unwrap_or((0, 0));
+        egui::Window::new("Analyze library")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Deep analysis: engine evals for every mainline position.");
+                if total > 0 {
+                    let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(frac).text(format!("{done} / {total}")));
+                } else {
+                    ui.label("No positions indexed yet — import games first.");
+                }
+                if self.farm_engine.is_some() {
+                    ui.label(format!(
+                        "Running at depth {} — {} analyzed this run.",
+                        self.farm_depth, self.farm_analyzed_this_run
+                    ));
+                }
+                if !self.farm_status.is_empty() {
+                    ui.label(RichText::new(&self.farm_status).weak());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if self.farm_engine.is_some() {
+                            "Restart"
+                        } else {
+                            "Start"
+                        })
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if self.farm_engine.is_some() {
+                        if ui
+                            .button(if self.farm_paused { "Resume" } else { "Pause" })
+                            .clicked()
+                        {
+                            pause_toggle = true;
+                        }
+                        if ui.button("Stop").clicked() {
+                            stop = true;
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "The evals live in the library file (additive table) — \n\
+                     stopping never loses analyzed work; resume continues.",
+                    )
+                    .weak(),
+                );
+            });
+        if start {
+            self.stop_farm();
+            self.farm_analyzed_this_run = 0;
+            self.start_farm();
+        }
+        if pause_toggle {
+            self.farm_paused = !self.farm_paused;
+            if !self.farm_paused {
+                self.farm_status = format!("Farm running (depth {}).", self.farm_depth);
+                self.farm_waiting_since = None;
+            }
+        }
+        if stop {
+            self.stop_farm();
+            self.farm_status = "Farm stopped.".to_string();
+        }
+        if close {
+            // Closing the window stops the farm (the engine dies with it —
+            // no background process outlives the window that owns it).
+            self.stop_farm();
+            self.farm_open = false;
         }
     }
 
@@ -5576,6 +5890,21 @@ const PLAY_MOVETIME_MID_MS: u64 = 500;
 /// search answers in roughly its budget (<= 800 ms) plus process overhead;
 /// 8 s is ~10x the worst budget — a reply that late is not coming.
 const PLAY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Build 3 (the eval farm): the fixed search depth per position. 12 is the
+/// low end of the signed-off 12–14 band — stable enough for a meaningful
+/// eval, fast enough that a 10k-game mainline farm stays within days. The
+/// depth is stored per eval row, so a deeper pass can overwrite later.
+const FARM_DEPTH: u32 = 12;
+/// The farm's stall watchdog: a `go depth 12` search on a quiet position
+/// answers in well under a second; 30 s is a died/wedged engine, not a
+/// slow one. On a stall the farm re-sends ONCE, then reports and idles (a
+/// farm stall kills nothing — it just stops, the user can resume).
+const FARM_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Positions fetched per work-list query (the farm's batch size — big
+/// enough to amortize the DB round-trip, small enough that a pause takes
+/// effect quickly).
+const FARM_BATCH: usize = 64;
 
 /// The play-mode time budget (ms) for a given Skill Level (0..=20):
 /// a quadratic Bézier from (0, [`PLAY_MOVETIME_MIN_MS`]) through the
@@ -10684,6 +11013,141 @@ mod tests {
         // Close.
         app.position_search_open = false;
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Build 3 (the eval farm): the App-side wiring — the farm's pump
+    /// stores analyzed positions, the work list shrinks, pause stops new
+    /// requests, and the stall watchdog (short-injected) pauses instead of
+    /// hanging. Driven with a FAKE engine script (the stuck-engine pattern):
+    /// a script that answers the handshake and every `go depth` with a
+    /// bestmove — the farm's happy path runs end to end in CI without
+    /// Stockfish. The live-engine farm smoke is a separate ignored test.
+    #[test]
+    fn farm_pump_stores_evals_and_watchdog_pauses() {
+        // The fake engine: answers uci/isready, and every `go depth N`
+        // with an info line (a fixed score) + bestmove — the minimum the
+        // farm's result path needs.
+        let script =
+            std::env::temp_dir().join(format!("pgnreader-farm-engine-{}.sh", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    uci) echo \"id name FarmFake\"; echo \"uciok\";;\n    isready) echo \"readyok\";;\n    position*) POS=\"${line#position fen }\";;\n    go*) echo \"info depth 12 score cp 25 pv e2e4\"; echo \"bestmove e2e4\";;\n    quit) exit 0;;\n  esac\ndone\n",
+        )
+        .expect("write fake engine");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake engine");
+        }
+        let engine = Engine::start(script.to_str().unwrap()).expect("fake engine starts");
+
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "farm_pump");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        // One game: the farm's work list needs indexed positions.
+        let pgn = "[Event \"FM\"][White \"A\"][Black \"B\"][Result \"*\"]\n\n1.e4 e5 2.Nf3 *\n";
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(pgn, "test").expect("stores");
+        }
+
+        // Inject the fake engine and open the farm (the menu click's headless
+        // path is the flag; the Start button's rect is inside a window).
+        app.farm_engine = Some(engine);
+        app.farm_open = true;
+        // Wall-clock bound (the f5e78ea lesson): the fake answers instantly,
+        // so a few seconds is generous even under parallel load.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let (_want_done, want_total) = {
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.eval_progress().expect("progress")
+        };
+        while std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+            let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let (done, _) = lib.eval_progress().expect("progress");
+            if done >= want_total && want_total > 0 {
+                break;
+            }
+        }
+        let lib = crate::library::Library::open_at(&lib_path).expect("opens");
+        let (done, total) = lib.eval_progress().expect("progress");
+        assert!(total > 0, "the work list was non-empty");
+        assert_eq!(done, total, "the farm analyzed everything: {done}/{total}");
+        assert!(
+            app.farm_status.contains("complete"),
+            "the completion status: {}",
+            app.farm_status
+        );
+        // The stored evals carry the fake's score (cp 25, White perspective).
+        let hits = lib
+            .find_by_eval(shakmaty::Color::White, -100.0, 10)
+            .expect("query");
+        assert!(hits.is_empty(), "+0.25 is not worse than -1.00");
+
+        // PAUSE: no new requests are sent while paused.
+        app.farm_paused = true;
+        let current_before = app.farm_current.clone();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert_eq!(app.farm_current, current_before, "pause freezes the pump");
+
+        // The STALL WATCHDOG: a fresh request that never lands re-sends
+        // once, then pauses (a farm stall kills nothing). Inject a second
+        // fake that swallows `go`.
+        app.farm_paused = false;
+        let stuck =
+            std::env::temp_dir().join(format!("pgnreader-farm-stuck-{}.sh", std::process::id()));
+        std::fs::write(
+            &stuck,
+            "#!/bin/sh\nwhile read -r line; do\n  case \"$line\" in\n    uci) echo \"id name Stuck\"; echo \"uciok\";;\n    isready) echo \"readyok\";;\n    quit) exit 0;;\n  esac\ndone\n",
+        )
+        .expect("write stuck engine");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stuck engine");
+        }
+        let stuck_engine = Engine::start(stuck.to_str().unwrap()).expect("stuck engine starts");
+        // Re-open the work list (clear the evals so there IS work) — via
+        // the public API (the game's evals; `conn` is private).
+        {
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            let ids: Vec<i64> = lib
+                .list(&crate::library::GameFilter::default())
+                .expect("list")
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            for id in ids {
+                lib.clear_evals_for(id).expect("clear evals");
+            }
+        }
+        app.stop_farm();
+        app.farm_engine = Some(stuck_engine);
+        app.farm_stall_timeout = std::time::Duration::from_millis(300);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !app.farm_paused && std::time::Instant::now() < deadline {
+            run_frames(&ctx, &mut app, 1200.0, 800.0, 5);
+        }
+        assert!(app.farm_paused, "the watchdog paused the stalled farm");
+        assert!(
+            app.farm_status.contains("stalled"),
+            "the stall status: {}",
+            app.farm_status
+        );
+        assert!(app.farm_current.is_none(), "the in-flight item was cleared");
+
+        // Close stops the farm (the engine dies with the window).
+        app.farm_open = false;
+        app.stop_farm();
+        assert!(app.farm_engine.is_none());
+        std::fs::remove_file(&script).ok();
+        std::fs::remove_file(&stuck).ok();
         std::fs::remove_file(&lib_path).ok();
     }
 
