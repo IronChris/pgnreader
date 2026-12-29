@@ -1,6 +1,6 @@
 [package]
 name = "pgnreader"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Desktop chess PGN reader, analysis board and trainer (lichess-style), built with egui + shakmaty"
 license = "MIT"
