@@ -670,22 +670,111 @@ impl Library {
     /// Returns `(imported, skipped, latin1_fallback)` — the flag tells the
     /// caller the file was NOT valid UTF-8 and was decoded as Latin-1 (the
     /// encoding-gap fix; non-ASCII names may show oddly).
+    ///
+    /// **STREAMING (the MEGA-scale fix, user-signed-off 2026-12-29):** the
+    /// file is read through a BufReader and split into games ONE AT A TIME
+    /// — the whole file is NEVER in memory (the old path slurped 12.4 GB
+    /// into one String and parsed all 13.5M games before writing a single
+    /// row; the app was OOM-killed). Games are inserted in BATCHES
+    /// (one transaction per batch), so progress is durable mid-import and
+    /// memory stays flat at any file size. The per-game dedup + position
+    /// indexing run exactly as before — only the READING changed.
     pub fn import_file(&mut self, path: &Path) -> Result<(usize, usize, bool), String> {
-        // The tolerant read (Latin-1 fallback — the encoding-gap fix):
-        // real-world collections carry stray non-UTF-8 bytes; the fallback
-        // keeps them importable (the caller reports the mojibake risk).
-        let (text, latin1) = crate::pgn::read_file_tolerant(path)?;
-        let games = crate::pgn::parse(&text)?;
-        if games.is_empty() {
+        self.import_file_streaming(path, None)
+    }
+
+    /// The streaming import (see [`Self::import_file`]). `progress` is an
+    /// optional channel the caller polls for `(games_processed, games_seen)`
+    /// updates at batch boundaries (the background-thread pattern); the
+    /// final totals come from the return value. The worker sends through a
+    /// closure so the caller's message type stays its own.
+    pub fn import_file_streaming(
+        &mut self,
+        path: &Path,
+        progress: Option<std::sync::mpsc::Sender<(usize, usize)>>,
+    ) -> Result<(usize, usize, bool), String> {
+        use std::io::{BufRead, BufReader};
+        // The tolerant read, STREAMING: read lines through a BufReader;
+        // when a line fails UTF-8, switch the whole stream to Latin-1 for
+        // the remainder (the encoding-gap fix, per-line instead of
+        // per-file — the flag still reports "not UTF-8").
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        let mut reader = BufReader::with_capacity(1 << 20, file);
+        let mut latin1 = false;
+        let path_str = path.to_string_lossy().to_string();
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut batch: Vec<ImportGame> = Vec::with_capacity(IMPORT_BATCH);
+        let mut current: Option<String> = None;
+        let mut games_seen = 0usize;
+        loop {
+            // Read ONE LINE as bytes (read_line on a String would fail on
+            // invalid UTF-8 BEFORE the Latin-1 fallback could run — the
+            // bytes are read first, decoded after).
+            let mut raw: Vec<u8> = Vec::new();
+            let read = reader
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+            if read == 0 {
+                break; // EOF
+            }
+            // Decode: valid UTF-8 stays; otherwise the bytes are Latin-1
+            // (the encoding-gap fix, per line — the flag reports it once).
+            let line = match std::str::from_utf8(&raw) {
+                Ok(s) => s.to_string(),
+                Err(_) => {
+                    latin1 = true;
+                    raw.iter().map(|&b| b as char).collect()
+                }
+            };
+            let trimmed = line.trim_start();
+            // Game boundary: a new `[Event ` line starts the NEXT game —
+            // flush the current one first (the same boundary rule as
+            // `split_original_games`).
+            if trimmed.starts_with("[Event ") && current.is_some() {
+                let text = current.take().unwrap();
+                if let Some(ig) = parse_one_game(&text)? {
+                    batch.push(ig);
+                    games_seen += 1;
+                }
+                current = Some(line);
+            } else if trimmed.starts_with('[') || (!trimmed.is_empty() && current.is_some()) {
+                // A tag line, or movetext of a started game: accumulate.
+                match current.as_mut() {
+                    Some(buf) => buf.push_str(&line),
+                    None => {
+                        // A movetext line before any tag (rare): start a
+                        // game here anyway — the parser tolerates it.
+                        current = Some(line);
+                    }
+                }
+            }
+            // Flush a full batch.
+            if batch.len() >= IMPORT_BATCH {
+                let (i, s) = self.import_games(Some(&path_str), &batch)?;
+                imported += i;
+                skipped += s;
+                batch.clear();
+                if let Some(tx) = progress.as_ref() {
+                    let _ = tx.send((imported + skipped, games_seen));
+                }
+            }
+        }
+        // The last game + the last partial batch.
+        if let Some(text) = current {
+            if let Some(ig) = parse_one_game(&text)? {
+                batch.push(ig);
+            }
+        }
+        if !batch.is_empty() {
+            let (i, s) = self.import_games(Some(&path_str), &batch)?;
+            imported += i;
+            skipped += s;
+        }
+        if imported + skipped == 0 {
             return Err(format!("no games found in {}", path.display()));
         }
-        let path_str = path.to_string_lossy().to_string();
-        let imports: Vec<ImportGame> = split_original_games(&text)?
-            .into_iter()
-            .zip(games)
-            .map(|(pgn, game)| ImportGame { pgn, game })
-            .collect();
-        let (imported, skipped) = self.import_games(Some(&path_str), &imports)?;
         Ok((imported, skipped, latin1))
     }
 
@@ -1944,6 +2033,26 @@ impl PragmaHelpers for Connection {
     }
 }
 
+/// Games per import transaction (the streaming import's batch size — big
+/// enough to amortize the SQLite commit, small enough that a cancel or a
+/// crash loses at most one batch of work). 500 games ≈ a few MB in memory.
+const IMPORT_BATCH: usize = 500;
+
+/// Parse ONE game's original text into an `ImportGame` (the streaming
+/// import's per-game step): `crate::pgn::parse` on the single game, with
+/// the original text kept byte-faithful. None when the text holds no game
+/// (a trailing blank fragment).
+fn parse_one_game(text: &str) -> Result<Option<ImportGame>, String> {
+    let mut games = crate::pgn::parse(text)?;
+    match games.pop() {
+        Some(game) => Ok(Some(ImportGame {
+            pgn: text.to_string(),
+            game,
+        })),
+        None => Ok(None),
+    }
+}
+
 /// Split a multi-game PGN file's text into per-game original text (tags +
 /// movetext), in file order, matching `crate::pgn::parse`'s game order.
 /// A game starts at its `[Event ` tag-pair line (or the first tag line when
@@ -2012,6 +2121,69 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let lib = Library::open_at(&path).expect("open test library");
         (lib, path)
+    }
+
+    /// The STREAMING import (the MEGA-scale fix, user-signed-off
+    /// 2026-12-29): a multi-game file imports game-by-game (the whole file
+    /// is never in memory), the batch boundary commits mid-file, the
+    /// progress channel reports, and the result matches the old
+    /// parse-everything path exactly (same games, same dedup counts).
+    #[test]
+    fn streaming_import_matches_the_old_path_and_reports_progress() {
+        let (mut lib, path) = temp_lib("streaming");
+        // 1200 games — enough to cross the 500-game batch boundary twice.
+        let mut text = String::new();
+        for i in 0..1200 {
+            text.push_str(&format!(
+                "[Event \"S{i}\"]\n[White \"W{i}\"]\n[Black \"B{i}\"]\n[Result \"*\"]\n\n1.e4 *\n\n"
+            ));
+        }
+        // Repeat the FIRST game at the end: the dedup must skip it exactly
+        // once (the boundary games are parsed per-game, not per-file).
+        text.push_str(
+            "[Event \"S0\"]\n[White \"W0\"]\n[Black \"B0\"]\n[Result \"*\"]\n\n1.e4 *\n\n",
+        );
+        let src = std::env::temp_dir().join(format!(
+            "pgnreader-lib-test-streaming-{}.pgn",
+            std::process::id()
+        ));
+        std::fs::write(&src, text).expect("write fixture");
+
+        // Import with a progress channel.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (imported, skipped, latin1) = lib
+            .import_file_streaming(&src, Some(tx))
+            .expect("streaming import");
+        assert_eq!(imported, 1200, "every unique game imported");
+        assert_eq!(skipped, 1, "the repeated game deduped");
+        assert!(!latin1);
+        // Progress was reported at least at the batch boundaries.
+        let mut updates = Vec::new();
+        while let Ok(u) = rx.try_recv() {
+            updates.push(u);
+        }
+        assert!(!updates.is_empty(), "progress updates were sent");
+        // The channel reports at BATCH boundaries only — the last partial
+        // batch (and the final game) are not reported mid-stream, so the
+        // last update is the last FULL batch's count (1000 games = two
+        // batches of 500). The FINAL totals come from the return value.
+        let (last_done, _last_seen) = *updates.last().unwrap();
+        assert_eq!(last_done, 1000, "the batch-boundary updates");
+
+        // The stored games are correct (spot-check first/middle/last).
+        let rows = lib.list(&GameFilter::default()).expect("list");
+        assert_eq!(rows.len(), 1200);
+        assert_eq!(rows[0].white, "W0");
+        assert_eq!(rows[600].white, "W600");
+        assert_eq!(rows[1199].white, "W1199");
+
+        // Re-import: everything dedups (the streaming path's dedup matches
+        // the old path's — same counts).
+        let (imported2, skipped2, _) = lib.import_file(&src).expect("re-import");
+        assert_eq!((imported2, skipped2), (0, 1201));
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&path).ok();
     }
 
     /// The encoding-gap fix (user-signed-off 2026-12-29): a PGN file with

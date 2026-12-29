@@ -831,6 +831,16 @@ pub struct App {
     /// the frame loop after the window closure — the board-borrow
     /// discipline). The ply comes from the hit itself.
     deep_search_jump_pending: Option<(i64, i64)>,
+    /// The streaming import's progress channel receiver (the MEGA-scale
+    /// fix): `Some` while a background import runs; the frame loop polls it
+    /// (`poll_import`). Headless-test metric: `import_running`.
+    import_rx: Option<std::sync::mpsc::Receiver<ImportProgress>>,
+    /// The import worker's liveness flag (Some = running; the channel is
+    /// the source of truth, the flag keeps the "already running" guard
+    /// cheap). Headless-test metric.
+    import_worker: Option<bool>,
+    /// When the current import started (the status line's elapsed timer).
+    import_started: std::time::Instant,
 
     pgn_text: String,
     load_error: Option<String>,
@@ -1008,6 +1018,9 @@ impl App {
             deep_search_hits: Vec::new(),
             deep_search_error: None,
             deep_search_jump_pending: None,
+            import_rx: None,
+            import_worker: None,
+            import_started: std::time::Instant::now(),
             pgn_text: String::new(),
             load_error: None,
             status: "Open a PGN file, drop one on the window, or paste PGN below.".to_string(),
@@ -1884,34 +1897,155 @@ impl App {
     }
 
     fn import_to_library(&mut self, path: &str) {
-        let result = match self.library() {
-            Some(mut lib) => lib.import_file(std::path::Path::new(path)),
-            None => Err("cannot resolve the library path".to_string()),
+        // The STREAMING import (the MEGA-scale fix, user-signed-off
+        // 2026-12-29): the file is read game-by-game on a WORKER THREAD
+        // (the old path slurped the whole file into memory and was
+        // OOM-killed on a 12.4 GB collection). The frame loop polls the
+        // progress channel; the UI stays responsive and a progress window
+        // shows the count. Small files finish before the first poll — the
+        // window simply never appears for them.
+        let Some(library_path) = self.library_path.clone() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
         };
+        if self.import_worker.is_some() {
+            self.status = "An import is already running.".to_string();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<ImportProgress>();
+        let path_owned = std::path::PathBuf::from(path);
+        std::thread::spawn(move || {
+            // The worker opens its OWN library handle (the App's is not
+            // Send across the thread boundary; the library path is). The
+            // library's progress channel carries (processed, seen) pairs;
+            // each is forwarded to the App as an ImportProgress::Tick.
+            let (lib_tx, lib_rx) = std::sync::mpsc::channel::<(usize, usize)>();
+            // Forwarder thread: library ticks -> App ticks (the library's
+            // channel type is fixed; the App's message type is its own).
+            // The worker keeps its OWN clone of `tx` for the final Done /
+            // Failed message (the forwarder takes the other clone).
+            let tx_worker = tx.clone();
+            std::thread::spawn(move || {
+                for (processed, seen) in lib_rx {
+                    if tx.send(ImportProgress::Tick(processed, seen)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let result = crate::library::Library::open_at(&library_path)
+                .and_then(|mut lib| lib.import_file_streaming(&path_owned, Some(lib_tx)))
+                .map(|(imported, skipped, latin1)| ImportProgress::Done {
+                    imported,
+                    skipped,
+                    latin1,
+                });
+            match result {
+                Ok(done) => {
+                    let _ = tx_worker.send(done);
+                }
+                Err(e) => {
+                    let _ = tx_worker.send(ImportProgress::Failed(e));
+                }
+            }
+        });
+        self.import_rx = Some(rx);
+        self.import_worker = Some(true);
+        self.import_started = std::time::Instant::now();
+        self.status = format!("Importing {} …", path);
+    }
+
+    /// Run the streaming import SYNCHRONOUSLY (the tests' path): the same
+    /// worker logic, but on the calling thread — the tests assert on the
+    /// result immediately, and a background thread would race them. The
+    /// production path (`import_to_library`) spawns the worker; this is
+    /// the deterministic twin.
+    fn import_to_library_sync(&mut self, path: &str) {
+        let Some(library_path) = self.library_path.clone() else {
+            self.load_error = Some("cannot resolve the library path".to_string());
+            return;
+        };
+        let result = crate::library::Library::open_at(&library_path)
+            .and_then(|mut lib| lib.import_file_streaming(std::path::Path::new(path), None));
         match result {
             Ok((imported, skipped, latin1)) => {
-                self.status = format!(
-                    "Library: {} game(s) added, {} duplicate(s) skipped.",
-                    imported, skipped
-                );
+                self.status =
+                    format!("Library: {imported} game(s) added, {skipped} duplicate(s) skipped.");
                 if latin1 {
-                    // The encoding-gap fix: the file was not valid UTF-8 and
-                    // was decoded as Latin-1 — say so (non-ASCII names may
-                    // show oddly).
                     self.status.push_str(
                         "  (file is not UTF-8 — decoded as Latin-1; \
                          non-ASCII names may show oddly)",
                     );
                 }
-                // Keep an open Library-mode panel in sync with the import
-                // (re-query with the CURRENT filter state).
                 if self.games_source == GamesSource::Library {
                     let state = self.library_filter.clone();
                     self.refresh_library_rows_filtered(&state);
                 }
             }
             Err(e) => {
-                self.load_error = Some(format!("Library import failed: {}", e));
+                self.load_error = Some(format!("Library import failed: {e}"));
+            }
+        }
+    }
+
+    /// Poll the streaming import's progress channel (the frame loop's hook,
+    /// the farm's pattern): update the status line while running, land the
+    /// result when the worker finishes. Headless-test metric:
+    /// `import_running`.
+    fn poll_import(&mut self) {
+        let Some(rx) = self.import_rx.as_ref() else {
+            return;
+        };
+        // Drain ALL pending updates (the channel may batch them).
+        let mut latest = None;
+        let mut finished = None;
+        loop {
+            match rx.try_recv() {
+                Ok(ImportProgress::Tick(done, seen)) => latest = Some((done, seen)),
+                Ok(ImportProgress::Done {
+                    imported,
+                    skipped,
+                    latin1,
+                }) => {
+                    finished = Some((imported, skipped, latin1));
+                }
+                Ok(ImportProgress::Failed(e)) => {
+                    finished = Some((0, 0, false));
+                    self.load_error = Some(format!("Library import failed: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker died without reporting — surface it.
+                    finished = Some((0, 0, false));
+                    self.load_error = Some(
+                        "Library import failed: the worker stopped without reporting.".to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some((done, seen)) = latest {
+            let elapsed = self.import_started.elapsed().as_secs_f64();
+            self.status = format!(
+                "Importing … {done} game(s) processed ({seen} seen, {elapsed:.0}s elapsed)"
+            );
+        }
+        if let Some((imported, skipped, latin1)) = finished {
+            self.import_rx = None;
+            self.import_worker = None;
+            if imported + skipped > 0 || self.load_error.is_none() {
+                self.status =
+                    format!("Library: {imported} game(s) added, {skipped} duplicate(s) skipped.");
+                if latin1 {
+                    self.status.push_str(
+                        "  (file is not UTF-8 — decoded as Latin-1; \
+                         non-ASCII names may show oddly)",
+                    );
+                }
+            }
+            // Keep an open Library-mode panel in sync with the import.
+            if self.games_source == GamesSource::Library {
+                let state = self.library_filter.clone();
+                self.refresh_library_rows_filtered(&state);
             }
         }
     }
@@ -1985,6 +2119,23 @@ impl App {
     }
 
     fn load_path(&mut self, path: &str) {
+        // The SIZE GUARD (the MEGA-scale fix, user-signed-off 2026-12-29):
+        // opening a GIGANTIC file as a GAME makes no sense (the reader
+        // holds every game in memory — the 12.4 GB collection OOM-killed
+        // the app through this path too). Above the threshold, point at
+        // "Add to library…" instead of attempting the slurp.
+        const LOAD_SIZE_LIMIT: u64 = 100 * 1024 * 1024; // 100 MB
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() > LOAD_SIZE_LIMIT {
+                self.load_error = Some(format!(
+                    "{} is {:.0} MB — too large to open as a game. \
+                     Use 📂 File → Add to library… to import it instead.",
+                    path,
+                    meta.len() as f64 / (1024.0 * 1024.0)
+                ));
+                return;
+            }
+        }
         // The tolerant read (Latin-1 fallback — the encoding-gap fix):
         // real-world PGN collections carry stray non-UTF-8 bytes; the
         // fallback loads them anyway and the status line says so.
@@ -2237,6 +2388,13 @@ impl App {
             // The game clock (wall-clock tick + flag fall; a no-op when no
             // clock is set).
             self.poll_play_clock(ctx);
+        }
+        // The streaming import's progress (the MEGA-scale fix): poll the
+        // worker's channel every frame while it runs (the farm's pattern —
+        // the UI never blocks on the import).
+        if self.import_rx.is_some() {
+            self.poll_import();
+            ctx.request_repaint();
         }
         // Build 3: the eval farm runs while its window is open (the engine
         // is dedicated — it never fights the analysis or play channels).
@@ -6138,6 +6296,23 @@ const PLAY_MOVETIME_MID_MS: u64 = 500;
 /// 8 s is ~10x the worst budget — a reply that late is not coming.
 const PLAY_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// One update from the streaming import's worker thread (the MEGA-scale
+/// fix): a batch-boundary TICK (games processed / seen so far) or the
+/// final DONE / FAILED. Sent over an mpsc channel; the frame loop polls it
+/// (`poll_import`) — the UI never blocks on the import.
+enum ImportProgress {
+    /// A batch committed: (games processed so far, games seen so far).
+    Tick(usize, usize),
+    /// The import finished: (imported, skipped, latin1_fallback).
+    Done {
+        imported: usize,
+        skipped: usize,
+        latin1: bool,
+    },
+    /// The import failed: the error message.
+    Failed(String),
+}
+
 /// Build 3 (the eval farm): the fixed search depth per position. 12 is the
 /// low end of the signed-off 12–14 band — stable enough for a meaningful
 /// eval, fast enough that a 10k-game mainline farm stays within days. The
@@ -7527,7 +7702,7 @@ mod tests {
         // Import a game into the test library through the App's own path.
         let src = std::env::temp_dir().join(format!("pgnreader-src-{}.pgn", std::process::id()));
         std::fs::write(&src, OPERA).expect("write fixture");
-        app.import_to_library(&src.to_string_lossy());
+        app.import_to_library_sync(&src.to_string_lossy());
         assert!(
             app.status.contains("1 game(s) added"),
             "import reported: {}",
@@ -7593,7 +7768,7 @@ mod tests {
         let b = "[Event \"F\"][White \"Gamma\" ][Black \"Delta\"][Result \"*\"]\n\n1.d4 *\n";
         let src = std::env::temp_dir().join(format!("pgnreader-filter-{}.pgn", std::process::id()));
         std::fs::write(&src, format!("{}{}", a, b)).expect("write fixture");
-        app.import_to_library(&src.to_string_lossy());
+        app.import_to_library_sync(&src.to_string_lossy());
         assert!(app.status.contains("2 game(s) added"), "{}", app.status);
 
         app.set_games_source(GamesSource::Library);
@@ -7658,7 +7833,7 @@ mod tests {
             .collect();
         let src = std::env::temp_dir().join(format!("pgnreader-page-{}.pgn", std::process::id()));
         std::fs::write(&src, text).expect("write fixture");
-        app.import_to_library(&src.to_string_lossy());
+        app.import_to_library_sync(&src.to_string_lossy());
         assert!(app.status.contains("30 game(s) added"), "{}", app.status);
 
         // A small window: the panel must NOT materialise all 30 rows. The
@@ -7778,7 +7953,7 @@ mod tests {
         );
         let src = std::env::temp_dir().join(format!("pgnreader-combos-{}.pgn", std::process::id()));
         std::fs::write(&src, text).expect("write fixture");
-        app.import_to_library(&src.to_string_lossy());
+        app.import_to_library_sync(&src.to_string_lossy());
         assert!(app.status.contains("4 game(s) added"), "{}", app.status);
 
         app.set_games_source(GamesSource::Library);
@@ -7883,7 +8058,7 @@ mod tests {
         );
         let src = std::env::temp_dir().join(format!("pgnreader-sort-{}.pgn", std::process::id()));
         std::fs::write(&src, text).expect("write fixture");
-        app.import_to_library(&src.to_string_lossy());
+        app.import_to_library_sync(&src.to_string_lossy());
         assert!(app.status.contains("3 game(s) added"), "{}", app.status);
 
         app.set_games_source(GamesSource::Library);
