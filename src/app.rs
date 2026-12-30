@@ -862,6 +862,41 @@ pub struct App {
     /// durable truth is the work lists' progress).
     index_done_this_run: usize,
 
+    // -- the library-wide move tree: the "📦 Build move tree" job ----------
+    /// The tree builder's progress channel receiver (the index job's
+    /// pattern): `Some` while a background build runs; the frame loop
+    /// polls it (`poll_tree_build`). Headless-test metric:
+    /// `tree_build_running`.
+    tree_build_rx: Option<std::sync::mpsc::Receiver<TreeBuildProgress>>,
+    /// The tree builder worker's liveness flag (the index worker's
+    /// pattern). Headless-test metric.
+    tree_build_worker: Option<bool>,
+    /// When the current tree build started (the status line's timer).
+    tree_build_started: Option<std::time::Instant>,
+    /// The "🌳 Library tree" window is open (headless-test metric:
+    /// `library_tree_open`).
+    library_tree_open: bool,
+    /// The builder job's last status line (shown in the window). The
+    /// library-tree window does NOT reuse `index_status` — a cosmetic
+    /// lesson from the "failed again" report: one job's status must
+    /// never read as another job's failure.
+    tree_build_status: String,
+    /// Games folded into the tree SINCE the build started (the window's
+    /// live counter; the durable truth is the resume marker).
+    tree_build_done_this_run: usize,
+    /// The tree window's current node: the SAN path walked so far (the
+    /// breadcrumb) — empty = the root (White's first moves). Each entry
+    /// is (san, node_id); clicking a child pushes, "Up"/breadcrumb pops.
+    tree_path: Vec<(String, i64)>,
+    /// The children of the current tree node (re-queried on navigation —
+    /// ONE indexed lookup per click, the v7 drill-down).
+    tree_edges: Vec<crate::library::TreeEdge>,
+    /// How many child rows the tree window shows before the "show all"
+    /// toggle (the top-N bound; the root of a 13.5M-game library has ~20
+    /// first moves, deep nodes far fewer — the cap is a guard, not the
+    /// common case).
+    tree_show_all: bool,
+
     pgn_text: String,
     load_error: Option<String>,
     status: String,
@@ -1046,6 +1081,15 @@ impl App {
             index_open: false,
             index_status: String::new(),
             index_done_this_run: 0,
+            tree_build_rx: None,
+            tree_build_worker: None,
+            tree_build_started: None,
+            library_tree_open: false,
+            tree_build_status: String::new(),
+            tree_build_done_this_run: 0,
+            tree_path: Vec::new(),
+            tree_edges: Vec::new(),
+            tree_show_all: false,
             import_started: std::time::Instant::now(),
             pgn_text: String::new(),
             load_error: None,
@@ -2374,6 +2418,378 @@ impl App {
         self.index_worker = None;
     }
 
+    // -- the library-wide move tree: the "📦 Build move tree" job ----------
+
+    /// Start the tree builder on a background worker (the index job's
+    /// pattern — own thread, own channel, the frame loop polls it). The
+    /// builder folds every game's MAINLINE into the v7 `move_tree` edges
+    /// table (user-signed-off 2026-12-30: "a tree of all games, like
+    /// lichess has"); durable + resumable via the marker (a restart picks
+    /// up where it stopped).
+    fn start_tree_build(&mut self) {
+        let Some(library_path) = self.library_path.clone() else {
+            self.tree_build_status = "cannot resolve the library path".to_string();
+            return;
+        };
+        if self.tree_build_worker.is_some() {
+            self.tree_build_status = "A tree build is already running.".to_string();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<TreeBuildProgress>();
+        std::thread::spawn(move || {
+            // The worker-crash fix from the start: the whole job runs
+            // inside catch_unwind — a panic is REPORTED, never a silent
+            // channel disconnect (the ~198k-game lesson).
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::tree_build_worker(&library_path, tx.clone())
+            }));
+            match result {
+                Ok(Ok(folded)) => {
+                    let _ = tx.send(TreeBuildProgress::Done { folded });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(TreeBuildProgress::Failed(e));
+                }
+                Err(payload) => {
+                    let _ = tx.send(TreeBuildProgress::Failed(format!(
+                        "the tree builder panicked: {}",
+                        panic_message(&*payload)
+                    )));
+                }
+            }
+        });
+        self.tree_build_rx = Some(rx);
+        self.tree_build_worker = Some(true);
+        self.tree_build_started = Some(std::time::Instant::now());
+        self.tree_build_done_this_run = 0;
+        self.tree_build_status = "Building the move tree …".to_string();
+    }
+
+    /// The tree builder's worker body (free function — runs on the worker
+    /// thread): walk the library in windows above the resume marker, fold
+    /// each window's games' mainlines into the tree (edges + marker commit
+    /// together — [`crate::library::Library::tree_fold_window`]), tick per
+    /// window. Progress is DURABLE per window; a dead receiver (the window
+    /// closed / Stop) stops the job quietly.
+    fn tree_build_worker(
+        library_path: &std::path::Path,
+        tx: std::sync::mpsc::Sender<TreeBuildProgress>,
+    ) -> Result<usize, String> {
+        let mut lib = crate::library::Library::open_at(library_path)?;
+        let mut done = 0usize;
+        loop {
+            let ids = lib.tree_games_after(0, TREE_BATCH)?;
+            if ids.is_empty() {
+                break;
+            }
+            let folded = lib.tree_fold_window(&ids)?;
+            done += folded;
+            if tx.send(TreeBuildProgress::Tick(done)).is_err() {
+                // The window closed — stop quietly (durable progress;
+                // a restart resumes from the marker).
+                return Ok(done);
+            }
+        }
+        Ok(done)
+    }
+
+    /// Poll the tree builder's progress channel (the frame loop's hook,
+    /// the index job's twin). Headless-test metric: `tree_build_running`.
+    fn poll_tree_build(&mut self) {
+        let Some(rx) = self.tree_build_rx.as_ref() else {
+            return;
+        };
+        let mut latest = None;
+        let mut finished = None;
+        loop {
+            match rx.try_recv() {
+                Ok(TreeBuildProgress::Tick(done)) => latest = Some(done),
+                Ok(TreeBuildProgress::Done { folded }) => {
+                    finished = Some(folded);
+                }
+                Ok(TreeBuildProgress::Failed(e)) => {
+                    finished = Some(0);
+                    self.tree_build_status = format!("Tree build failed: {e}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(0);
+                    self.tree_build_status =
+                        "Tree build failed: the worker stopped without reporting.".to_string();
+                    break;
+                }
+            }
+        }
+        if let Some(done) = latest {
+            self.tree_build_done_this_run = done;
+            let elapsed = self
+                .tree_build_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            self.status =
+                format!("Building the move tree … {done} game(s) folded ({elapsed:.0}s elapsed)");
+        }
+        if let Some(folded) = finished {
+            self.tree_build_rx = None;
+            self.tree_build_worker = None;
+            if folded > 0 {
+                self.tree_build_status =
+                    format!("Move tree complete — {folded} game(s) folded this run.");
+                self.status = format!("Move tree: {folded} game(s) folded this run.");
+            } else if !self.tree_build_status.starts_with("Tree build failed") {
+                self.tree_build_status = "Move tree is up to date.".to_string();
+            }
+            // The tree view may be open over a stale snapshot — refresh it.
+            self.refresh_tree_children();
+        }
+    }
+
+    /// Run the tree builder SYNCHRONOUSLY (the tests' path): the same
+    /// worker body on the calling thread — deterministic, no channel to
+    /// race (the `index_library_sync` pattern).
+    fn tree_build_sync(&mut self) {
+        let Some(library_path) = self.library_path.clone() else {
+            self.tree_build_status = "cannot resolve the library path".to_string();
+            return;
+        };
+        // The receiver STAYS ALIVE for the call: the worker treats a dead
+        // receiver as "the user stopped", and the channel is unbounded.
+        let (tx, rx) = std::sync::mpsc::channel::<TreeBuildProgress>();
+        match Self::tree_build_worker(&library_path, tx) {
+            Ok(folded) => {
+                self.tree_build_status =
+                    format!("Move tree complete — {folded} game(s) folded this run.");
+                self.status = format!("Move tree: {folded} game(s) folded this run.");
+            }
+            Err(e) => {
+                self.tree_build_status = format!("Tree build failed: {e}");
+            }
+        }
+        drop(rx);
+        self.refresh_tree_children();
+    }
+
+    /// The current tree node's id: the root (0) or the last path entry's
+    /// node. The drill-down's input.
+    fn tree_current_node(&self) -> i64 {
+        self.tree_path.last().map(|(_, id)| *id).unwrap_or(0)
+    }
+
+    /// Re-query the current node's children (one indexed lookup) into
+    /// `tree_edges` — called on navigation and on window open; the frame
+    /// loop does NOT re-query every frame.
+    fn refresh_tree_children(&mut self) {
+        let node = self.tree_current_node();
+        self.tree_edges = self
+            .library()
+            .and_then(|lib| lib.tree_children(node).ok())
+            .unwrap_or_default();
+    }
+
+    /// The "🌳 Library tree" window: the builder's progress + the
+    /// drill-down (root moves with counts -> click -> children; the
+    /// breadcrumb shows the line walked; "Up" pops). The tree is a
+    /// PRECOMPUTED structure (the v7 edges table) — every level is one
+    /// indexed lookup, never a walk over games (the hard constraint).
+    fn library_tree_window(&mut self, ctx: &egui::Context) {
+        if !self.library_tree_open {
+            return;
+        }
+        let mut close = false;
+        let mut start = false;
+        let mut stop = false;
+        let mut rebuild = false;
+        // (node to drill into, san to push) of the clicked row — applied
+        // AFTER the window closure (the library borrow ends first).
+        let mut drill: Option<(i64, String)> = None;
+        let (done, total) = self
+            .library()
+            .and_then(|lib| lib.tree_progress().ok())
+            .unwrap_or((0, 0));
+        let complete = total > 0 && done >= total;
+        egui::Window::new("Library tree")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 480.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                // -- the builder's state ---------------------------------
+                if self.tree_build_worker.is_some() {
+                    if total > 0 {
+                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add(egui::ProgressBar::new(frac).text(format!("{done} / {total}")));
+                    } else {
+                        ui.label(format!(
+                            "{} game(s) folded this run.",
+                            self.tree_build_done_this_run
+                        ));
+                    }
+                } else if total == 0 {
+                    ui.label(RichText::new("The library is empty — add games first.").weak());
+                } else if complete {
+                    ui.label(RichText::new("Move tree is up to date.").strong());
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 160, 60),
+                        format!("Move tree not built yet ({done} / {total} games folded)."),
+                    );
+                }
+                if !self.tree_build_status.is_empty() {
+                    ui.label(RichText::new(&self.tree_build_status).weak());
+                }
+                ui.horizontal(|ui| {
+                    let running = self.tree_build_worker.is_some();
+                    if ui
+                        .button(if running {
+                            "Restart"
+                        } else if complete {
+                            "Update"
+                        } else {
+                            "Build"
+                        })
+                        .on_hover_text(
+                            "Fold every game's mainline into the tree — durable and \n\
+                             resumable; a restart picks up where it stopped",
+                        )
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if running && ui.button("Stop").clicked() {
+                        stop = true;
+                    }
+                    if !running && ui.button("Rebuild from scratch").clicked() {
+                        rebuild = true;
+                    }
+                });
+                ui.separator();
+                // -- the drill-down ---------------------------------------
+                // The breadcrumb: the line walked so far (clickable pops).
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Root")
+                        .on_hover_text("Back to White's first moves")
+                        .clicked()
+                        && !self.tree_path.is_empty()
+                    {
+                        self.tree_path.clear();
+                        self.refresh_tree_children();
+                    }
+                    for (i, (san, _)) in self.tree_path.clone().iter().enumerate() {
+                        ui.label(RichText::new("›").weak());
+                        if ui
+                            .selectable_label(false, san)
+                            .on_hover_text("Click to pop back to here")
+                            .clicked()
+                        {
+                            self.tree_path.truncate(i);
+                            self.refresh_tree_children();
+                        }
+                    }
+                });
+                if self.tree_edges.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No moves below here (the tree is not built, or this \n\
+                             branch has no continuations).",
+                        )
+                        .weak(),
+                    );
+                } else {
+                    let shown = if self.tree_show_all {
+                        self.tree_edges.len()
+                    } else {
+                        self.tree_edges.len().min(TREE_TOP_N)
+                    };
+                    for edge in &self.tree_edges[..shown] {
+                        // "1.e4 — 3,204,117 games": the move number is
+                        // derived from the edge's ply (odd = White).
+                        let move_no = (edge.ply + 1) / 2;
+                        let dot = if edge.ply % 2 == 1 { "." } else { "..." };
+                        let label =
+                            format!("{move_no}{dot} {}  —  {:>12} games", edge.san, edge.games);
+                        if ui
+                            .selectable_label(false, label)
+                            .on_hover_text("Click to drill into this move")
+                            .clicked()
+                        {
+                            drill = Some((edge.node, edge.san.clone()));
+                        }
+                    }
+                    if self.tree_edges.len() > TREE_TOP_N
+                        && ui
+                            .button(if self.tree_show_all {
+                                "Show top 25".to_string()
+                            } else {
+                                format!("Show all {} moves", self.tree_edges.len())
+                            })
+                            .clicked()
+                    {
+                        self.tree_show_all = !self.tree_show_all;
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Mainlines only (variations are a later phase). \n\
+                         Counts = games whose mainline went this way.",
+                    )
+                    .weak(),
+                );
+            });
+        if let Some((node, san)) = drill {
+            self.tree_path.push((san, node));
+            self.refresh_tree_children();
+        }
+        if start {
+            if self.tree_build_worker.is_some() {
+                self.stop_tree_build();
+            }
+            self.start_tree_build();
+        }
+        if stop {
+            self.stop_tree_build();
+            self.tree_build_status = "Tree build stopped — progress is durable.".to_string();
+        }
+        if rebuild {
+            if let Some(mut lib) = self.library() {
+                match lib.clear_move_tree() {
+                    Ok(_) => {
+                        self.tree_path.clear();
+                        self.tree_show_all = false;
+                        self.refresh_tree_children();
+                        self.tree_build_status =
+                            "Tree cleared — press Build to fold every game again.".to_string();
+                    }
+                    Err(e) => {
+                        self.tree_build_status = format!("Tree rebuild failed: {e}");
+                    }
+                }
+            }
+            self.start_tree_build();
+        }
+        if close {
+            // Closing the window stops the build (the worker's channel
+            // dies with it; durable progress is kept) — the same rule as
+            // the index window.
+            self.stop_tree_build();
+            self.library_tree_open = false;
+        }
+    }
+
+    /// Stop the tree builder (the window's Stop/Close): drop the channel —
+    /// the worker notices the dead receiver at its next tick and stops;
+    /// the committed windows' progress is durable.
+    fn stop_tree_build(&mut self) {
+        self.tree_build_rx = None;
+        self.tree_build_worker = None;
+    }
+
     /// "📚 Import as course…": import a PGN file as a spaced-repetition
     /// COURSE — the games go into the library AND every game's mainline is
     /// scheduled as a quiz line (see `Library::import_as_course`). The
@@ -2726,6 +3142,12 @@ impl App {
             self.poll_index_library();
             ctx.request_repaint();
         }
+        // The "📦 Build move tree" job's progress (the library-wide move
+        // tree): poll the worker's channel every frame while it runs.
+        if self.tree_build_rx.is_some() {
+            self.poll_tree_build();
+            ctx.request_repaint();
+        }
         // Build 3: the eval farm runs while its window is open (the engine
         // is dedicated — it never fights the analysis or play channels).
         if self.farm_open {
@@ -3006,6 +3428,9 @@ impl App {
         // The Index-library window (the import/indexing split: the
         // deferred position + FTS indexes get built here).
         self.index_library_window(ctx);
+        // The Library-tree window (the library-wide move tree: the
+        // builder's progress + the drill-down over the v7 edges table).
+        self.library_tree_window(ctx);
         // Sound cues last: board interaction (inside `central`) may have set
         // a pending cue on the board.
         self.poll_sound();
@@ -3087,6 +3512,7 @@ impl App {
                 let mut farm_clicked = false;
                 let mut deep_search_clicked = false;
                 let mut index_clicked = false;
+                let mut library_tree_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -3179,6 +3605,17 @@ impl App {
                             ui.close_menu();
                         }
                         if ui
+                            .button("🌳 Library tree…")
+                            .on_hover_text(
+                                "The tree of all games (lichess-style): browse the library \n\
+                                 by the moves actually played — drill down move by move",
+                            )
+                            .clicked()
+                        {
+                            library_tree_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
                             .button("🔬 Analyze library…")
                             .on_hover_text(
                                 "Deep analysis: engine evals for every mainline position \n\
@@ -3252,6 +3689,14 @@ impl App {
                 }
                 if index_clicked {
                     self.index_open = true;
+                }
+                if library_tree_clicked {
+                    // Open over the ROOT with a fresh query (the edges may
+                    // have changed since the last visit — a build may have
+                    // landed while the window was closed).
+                    self.tree_path.clear();
+                    self.refresh_tree_children();
+                    self.library_tree_open = true;
                 }
                 // Engine-play mode (phase 4 full): start a game against the
                 // engine, or leave the current one.
@@ -6678,6 +7123,31 @@ enum IndexProgress {
     /// The indexing failed: the error message (a worker panic lands here
     /// too — the catch_unwind wrapper reports it instead of a silent
     /// channel disconnect).
+    Failed(String),
+}
+
+/// Games per tree-builder window (the "📦 Build move tree" job's batch
+/// size — the index job's discipline: big enough to amortize the per-game
+/// replay, small enough that a stop loses one window at most).
+const TREE_BATCH: usize = 500;
+
+/// How many child rows the "🌳 Library tree" window shows before the
+/// "show all" toggle. The root of a real library has ~20 first moves;
+/// deep nodes have far fewer — the cap is a guard against a pathological
+/// node, not the common case.
+const TREE_TOP_N: usize = 25;
+
+/// One update from the tree builder's worker thread (the library-wide
+/// move tree, user-signed-off 2026-12-30): a batch-boundary TICK (games
+/// folded so far) or the final DONE / FAILED. The index job's pattern —
+/// own thread, own channel, the frame loop polls it.
+enum TreeBuildProgress {
+    /// A window committed: (games folded so far this run).
+    Tick(usize),
+    /// The build finished: (games folded this run).
+    Done { folded: usize },
+    /// The build failed: the error message (a worker panic lands here
+    /// too — the catch_unwind wrapper reports it).
     Failed(String),
 }
 
@@ -11896,6 +12366,106 @@ mod tests {
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         app.index_open = false;
         std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The library-wide move tree (user-signed-off 2026-12-30): the
+    /// App-side wiring of the "📦 Build move tree" job — the synchronous
+    /// twin folds the library, the drill-down state walks the tree (the
+    /// window renders over it without panicking), and the resume marker
+    /// makes a second run a no-op. The library-level semantics are
+    /// covered by `library::tests::move_tree_builder_counts_resume_and_drilldown`.
+    #[test]
+    fn library_tree_builds_and_drills_down() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "library_tree");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // A small opening-sharing corpus (the same shape as the library
+        // test's): e4 x3 (two via ...Nf3, one via ...d4), d4 x1, c4 x1.
+        let games = [
+            "1.e4 e5 2.Nf3 Nc6 *",
+            "1.e4 e5 2.Nf3 Nf6 *",
+            "1.e4 e5 2.d4 *",
+            "1.d4 d5 *",
+            "1.c4 *",
+        ];
+        for (i, line) in games.iter().enumerate() {
+            let pgn = format!(
+                "[Event \"LT{i}\"]\n[White \"W{i}\"]\n[Black \"B{i}\"]\n[Result \"*\"]\n\n{line}\n"
+            );
+            let mut lib = crate::library::Library::open_at(&lib_path).expect("opens");
+            lib.store_game(&pgn, "test").expect("store");
+        }
+
+        // The window opens over an UNBUILT tree: no panic, no edges.
+        app.library_tree_open = true;
+        app.refresh_tree_children();
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        assert!(app.tree_edges.is_empty(), "nothing built yet");
+
+        // The synchronous build twin (the production path spawns the same
+        // worker body on a thread).
+        app.tree_build_sync();
+        assert!(
+            app.tree_build_status.contains("Move tree complete"),
+            "{}",
+            app.tree_build_status
+        );
+        assert!(app.status.contains("folded this run"), "{}", app.status);
+
+        // The root answers: e4 x3 on top, then c4/d4 (ties by san ASC).
+        assert_eq!(
+            app.tree_edges
+                .iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("e4", 3), ("c4", 1), ("d4", 1)]
+        );
+
+        // Drill down: push the e4 edge (the window's click path is the
+        // same state change), re-query, and walk to a leaf.
+        let e4 = app.tree_edges[0].clone();
+        app.tree_path.push((e4.san.clone(), e4.node));
+        app.refresh_tree_children();
+        assert_eq!(
+            app.tree_edges
+                .iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("e5", 3)]
+        );
+        let e5 = app.tree_edges[0].clone();
+        app.tree_path.push((e5.san.clone(), e5.node));
+        app.refresh_tree_children();
+        assert_eq!(
+            app.tree_edges
+                .iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("Nf3", 2), ("d4", 1)]
+        );
+        // The breadcrumb's node is the drill-down's input.
+        assert_eq!(app.tree_current_node(), e5.node);
+
+        // The window renders over the drilled state without panicking.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+
+        // A second run is a no-op (the resume marker skips everything).
+        app.tree_build_sync();
+        assert!(
+            app.tree_build_status.contains("0 game(s) folded"),
+            "{}",
+            app.tree_build_status
+        );
+
+        // Close.
+        app.library_tree_open = false;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
         std::fs::remove_file(&lib_path).ok();
     }
 

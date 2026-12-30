@@ -65,6 +65,32 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless move-tree builder (the library-wide move tree, user-signed-off
+    // 2026-12-30): runs the SAME job the "📦 Build move tree" window runs
+    // over an EXPLICIT DB path with printed progress. Durable + resumable:
+    // a restart picks up where it stopped (the resume marker skips what is
+    // already folded). No config is read or written (the DB path is the
+    // argument) — the isolated discipline.
+    if let Some(pos) = args.iter().position(|a| a == "--build-move-tree") {
+        let db = args.get(pos + 1).cloned();
+        let pgn = args.get(pos + 2).cloned();
+        match db {
+            Some(db) => {
+                if let Some(pgn) = pgn {
+                    // Optional PGN argument: import it into the DB first
+                    // (the headless end-to-end path — import + build).
+                    import_pgn_for_tree(std::path::Path::new(&db), std::path::Path::new(&pgn));
+                }
+                build_move_tree_job(std::path::Path::new(&db));
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --build-move-tree <db> [pgn]");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // The window caption carries the crate version AND the short commit sha
     // of the build (baked in at compile time by build.rs), so it is always
     // clear WHICH build is running — a stale-binary hang report is a real
@@ -157,6 +183,64 @@ fn index_library_job(db: &std::path::Path) {
     // The job is complete: clear the marker — the position search goes live.
     lib.finish_deferred().expect("finish");
     println!("INDEX COMPLETE — position search and header search are both live.");
+}
+
+/// Import one PGN file into the DB before the headless tree build
+/// (`--build-move-tree <db> <pgn>` — the end-to-end path). Dedup makes a
+/// re-run a counted no-op, exactly like the app's import.
+fn import_pgn_for_tree(db: &std::path::Path, pgn: &std::path::Path) {
+    let (imported, skipped, _latin1) = library::Library::open_at(db)
+        .expect("open library")
+        .import_file(pgn)
+        .expect("import");
+    println!("IMPORT: {imported} game(s) added, {skipped} duplicate(s) skipped.");
+}
+
+/// The headless move-tree builder (`--build-move-tree <db>`) — the
+/// library-wide move tree (user-signed-off 2026-12-30, "a tree of all
+/// games, like lichess has").
+///
+/// Runs the SAME job the app's "📦 Build move tree" worker runs: fold
+/// every game's MAINLINE into the v7 `move_tree` edges table in windows,
+/// with printed progress. Durable and resumable (the resume marker skips
+/// what is already folded — a restart picks up where it stopped). The DB
+/// path is the argument; no config is read or written.
+fn build_move_tree_job(db: &std::path::Path) {
+    println!("== pgnreader build-move-tree ==");
+    println!("db: {}", db.display());
+    let t0 = std::time::Instant::now();
+    let mut lib = library::Library::open_at(db).expect("open library");
+    let (done0, total) = lib.tree_progress().expect("tree progress");
+    println!("{total} games in the library, {done0} already folded into the tree.");
+    if done0 >= total && total > 0 {
+        println!("The tree is complete — nothing to do (delete the move_tree rows to rebuild).");
+        return;
+    }
+    let mut done = 0usize;
+    loop {
+        let ids = lib.tree_games_after(0, 500).expect("work list");
+        if ids.is_empty() {
+            break;
+        }
+        let folded = lib.tree_fold_window(&ids).expect("fold window");
+        done += folded;
+        let elapsed = t0.elapsed().as_secs_f64();
+        let rate = done as f64 / elapsed.max(1e-9);
+        println!(
+            "  {}/{total} games ({rate:.0}/s, {elapsed:.0}s elapsed)",
+            done0 + done
+        );
+    }
+    println!(
+        "TREE COMPLETE: {done} games folded in {:.0}s.",
+        t0.elapsed().as_secs_f64()
+    );
+    // Verification: the root answers.
+    let root = lib.tree_children(0).expect("root");
+    println!("VERIFY: root has {} first move(s)", root.len());
+    for edge in root.iter().take(5) {
+        println!("  {} — {} games", edge.san, edge.games);
+    }
 }
 
 /// The headless perf harness (`--perf-import <pgn> <db>`).
