@@ -810,15 +810,29 @@ pub fn encode_game_blob(
     // move. The reader attaches each under the root anchor (the last
     // child of `current`), so back-to-back groups work: each END_MARKER
     // pops to the root and the next START re-anchors there.
+    //
+    // EACH root variation emits on its OWN CLONE of the start state —
+    // NEVER on the mainline's `pos`/`lists`/`side`: a root variation
+    // replays from the START and leaves the position wherever it ends
+    // (side included); sharing the state made the mainline's first move
+    // parse against the variation's END position (`1. d4 ( 1. Nh3 )
+    // 1... Nf6` parsed `d4` as a Black move — "illegal san", the MEGA
+    // import's first failure). The reference's model is the same:
+    // mainlineInfo walks `FirstMove->next` — the mainline ALWAYS starts
+    // from the start position; root variations are sibling branches.
     for rv in &game.root_variations {
+        let mut rv_pos = pos.clone();
+        let mut rv_lists = *lists;
+        let mut rv_counts = *counts;
+        let mut rv_side = side;
         out.push(ENCODE_START_MARKER);
         stats.n_vars += 1;
         emit_line(
             rv,
-            pos,
-            lists,
-            counts,
-            &mut side,
+            &mut rv_pos,
+            &mut rv_lists,
+            &mut rv_counts,
+            &mut rv_side,
             &mut out,
             &mut comments,
             &mut stats,
@@ -1507,6 +1521,69 @@ mod tests {
             assert_eq!(get("Black"), g.black(), "game {n} black");
             assert_eq!(get("Result"), g.result_str(), "game {n} result");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A ROOT VARIATION must not corrupt the mainline (the MEGA import's
+    /// first failure, game "Zhou, Guoyu vs Wu, Xinliang": `1. d4 (
+    /// 1. Nh3 ) 1... Nf6 ...`). The root variation replays from the
+    /// start on its OWN state clone; the mainline always starts from the
+    /// start position (the reference's mainlineInfo walks
+    /// `FirstMove->next`). Before the fix the shared state left the
+    /// position at the variation's END (Black to move) and the mainline's
+    /// `d4` failed as "illegal san". The game below is the REAL one from
+    ///    the Lumbras PGN (the 3rd Rooky Mini-Open 2026), mainline
+    ///    verified legal move-for-move (77 plies).
+    #[test]
+    fn root_variation_does_not_corrupt_the_mainline() {
+        let text = "[Event \"3rd The Rooky Mini-Open 2026\"]\n\
+                    [Site \"Forum Park Hotel Bangkok\"]\n[Date \"2026.04.06\"]\n\
+                    [Round \"6\"]\n[White \"Zhou, Guoyu\"]\n[Black \"Wu, Xinliang\"]\n\
+                    [Result \"1-0\"]\n\n\
+                    1. d4 ( 1. Nh3 ) 1... Nf6 2. c4 e6 3. Nf3 b6 4. Nc3 Bb4 5. e3 O-O \
+                    6. Bd3 Bb7 7. O-O d5 8. a3 Bd6 9. Re1 c5 10. dxc5 bxc5 11. b3 Re8 \
+                    12. Bb2 Nbd7 13. Rc1 Rc8 14. h3 Bb8 15. cxd5 exd5 16. b4 Qe7 \
+                    17. bxc5 Nxc5 18. Bb1 Nce4 19. Ne2 Bc7 20. Qa4 Bb6 21. Bd4 Nc5 \
+                    22. Qb4 Nfe4 23. Nf4 Ba5 24. Qxa5 Nb3 25. Qb5 Rxc1 26. Qxb3 Nd2 \
+                    27. Nxd2 Rxe1+ 28. Kh2 Rc1 29. Qd3 g6 30. Bb2 Rc6 31. Nxd5 Qd6+ \
+                    32. g3 Rd8 33. Qd4 f6 34. Ne4 Qxd5 35. Ba2 Qxa2 36. Qxd8+ Kg7 \
+                    37. Bxf6+ Rxf6 38. Qxf6+ Kg8 39. Qd8+ 1-0\n\n";
+        let games = crate::pgn::parse(text).expect("parse");
+        assert_eq!(games.len(), 1);
+        assert_eq!(
+            games[0].root_variations.len(),
+            1,
+            "premise: one root variation"
+        );
+
+        let dir = std::env::temp_dir().join(format!("si5-rootvar-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("rv").to_string_lossy().to_string();
+
+        {
+            let mut w = Si5Writer::open(&stem).expect("open writer");
+            w.write_game(&games[0])
+                .unwrap_or_else(|e| panic!("write: {e}"));
+            w.finish().expect("finish");
+        }
+
+        let mut r = crate::si5::Si5Reader::open(&stem).expect("open reader");
+        let d = r.read_game(0).expect("read game 0");
+        let sans = d.mainline_sans();
+        let expected: Vec<&str> = games[0].movetext.iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(sans, expected, "mainline survives a root variation");
+        // The variation's first move (Nh3) must be present in the tree
+        // as a root-anchored branch (the reader attaches it under the
+        // root anchor).
+        let root_children: Vec<&String> = d.arena[0]
+            .children
+            .iter()
+            .map(|c| &d.arena[*c].san)
+            .collect();
+        assert!(
+            root_children.iter().any(|s| s.as_str() == "Nh3"),
+            "the root variation's first move is attached at the root: {root_children:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

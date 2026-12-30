@@ -255,6 +255,17 @@ pub fn import_pgn_to_si5(
             since_checkpoint = 0;
             // The checkpoint: the resume point is the START of the
             // game being accumulated (it is not stored yet).
+            //
+            // The NAMEBASE is flushed HERE too: an interrupted run must
+            // leave a RESUMABLE store. The namebase is the only buffered
+            // part (the index/.sg5 are append-through), and a resume
+            // re-interns the .sn5's records — without this flush, a crash
+            // leaves the sidecar claiming games whose names were never
+            // written, and the resume fails with "cannot open <stem>.sn5"
+            // (the MEGA import's second failure). `flush_namebase` appends
+            // only the records since the last flush, so repeated checkpoints
+            // never duplicate.
+            writer.flush_namebase().map_err(Si5ImportError::Io)?;
             let prog = ImportProgress {
                 games: stored,
                 sg5_bytes: stored_bytes,
