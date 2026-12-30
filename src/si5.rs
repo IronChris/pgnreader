@@ -499,9 +499,8 @@ impl Si5Reader {
                             "SI5 TRACE: BadPiece ply {move_index} side {side_idx} piece {piece_num} >= count {}",
                             counts[side_idx]
                         );
-                        for (j, (sq, role)) in lists[side_idx][..counts[side_idx]]
-                            .iter()
-                            .enumerate()
+                        for (j, (sq, role)) in
+                            lists[side_idx][..counts[side_idx]].iter().enumerate()
                         {
                             eprintln!("  [{j}] {role:?} on {sq:?}");
                         }
