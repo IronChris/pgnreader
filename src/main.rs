@@ -9,6 +9,7 @@ mod engine;
 mod library;
 mod pgn;
 mod serializer;
+mod si5;
 mod sound;
 mod tree;
 mod tutor;
