@@ -304,8 +304,16 @@ pub fn import_pgn_to_si5(
         )?;
     }
 
-    // The final checkpoint + the namebase flush (the namebase is
-    // written LAST — the index's ids point into it).
+    // The final checkpoint: the NAMEBASE IS FLUSHED FIRST, the sidecar
+    // (the resume authority) SECOND — the sidecar may only ever point at
+    // state that is fully on disk. The old order (sidecar, then finish)
+    // left a crash window: a death between the two wrote a sidecar
+    // claiming games whose names were never flushed, and the resume then
+    // choked on a TRUNCATED .sn5 (the MEGA import's third failure — the
+    // previous run died mid-`finish()` and left a 1,453-byte .sn5 ending
+    // mid-name). `finish()` flushes the namebase; a second flush after it
+    // is a no-op (no records remain).
+    writer.finish().map_err(Si5ImportError::Write)?;
     let prog = ImportProgress {
         games: stored,
         sg5_bytes: stored_bytes,
@@ -313,7 +321,6 @@ pub fn import_pgn_to_si5(
         hashes,
     };
     prog.save(&sidecar).map_err(Si5ImportError::Io)?;
-    writer.finish().map_err(Si5ImportError::Write)?;
     Ok(stats)
 }
 
