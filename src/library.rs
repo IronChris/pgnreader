@@ -4010,6 +4010,134 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// The move tree's MEGA-scale smoke (the library-wide move tree,
+    /// user-signed-off 2026-12-30): 10k synthetic games with SHARED
+    /// openings fold into the tree fast, the counts partition the library
+    /// exactly, and the drill-down stays instant. Wall-clock bound (never
+    /// frame counts — the 10k pattern); the bound is generous because CI
+    /// runners are slow — the point is that the builder stays in the
+    /// SECONDS at 10k, not minutes.
+    #[test]
+    fn ten_k_games_fold_into_the_move_tree_fast() {
+        let (mut lib, path) = temp_lib("perf_tree10k");
+        // 8 opening lines shared across 10k games (a deterministic spread,
+        // the same discipline as the 10k import smoke).
+        let openings = [
+            "1.e4 e5 2.Nf3 Nc6 3.Bb5 *",
+            "1.e4 e5 2.Nf3 Nf6 *",
+            "1.e4 c5 2.Nf3 d6 *",
+            "1.d4 d5 2.c4 *",
+            "1.c4 e5 *",
+            "1.e4 e5 2.d4 *",
+            "1.Nf3 d5 2.g3 *",
+            "1.d4 Nf6 2.c4 e6 *",
+        ];
+        let start = std::time::Instant::now();
+        let imports: Vec<ImportGame> = (0..10_000)
+            .map(|i| {
+                let pgn = format!(
+                    "[Event \"TreePerf {i}\"]\n[White \"W{i}\"]\n[Black \"B{i}\"]\n\
+                     [Result \"*\"]\n\n{}\n",
+                    openings[i % openings.len()]
+                );
+                let game = crate::pgn::parse(&pgn).unwrap().remove(0);
+                ImportGame { pgn, game }
+            })
+            .collect();
+        let (imported, _) = lib.import_games(None, &imports).expect("import 10k");
+        assert_eq!(imported, 10_000);
+
+        // Fold the whole library in 500-game windows (the builder job's
+        // exact path — the same call the worker makes per window).
+        let mut folded = 0usize;
+        loop {
+            let ids = lib.tree_games_after(0, 500).expect("work list");
+            if ids.is_empty() {
+                break;
+            }
+            folded += lib.tree_fold_window(&ids).expect("fold window");
+        }
+        let build_secs = start.elapsed().as_secs_f64();
+        assert_eq!(folded, 10_000, "every game folded");
+        assert!(lib.tree_is_complete().expect("complete"));
+
+        // The root partitions the library: 8 first moves (e4, d4, c4,
+        // Nf3), counts summing to 10k, e4 on top.
+        let root = lib.tree_children(0).expect("root");
+        let total: i64 = root.iter().map(|e| e.games).sum();
+        assert_eq!(total, 10_000, "the root partitions the library");
+        assert_eq!(root[0].san, "e4", "the most-played first move leads");
+        assert!(
+            root[0].games > 2_000,
+            "e4 carries the majority: {}",
+            root[0].games
+        );
+
+        // One drill-down level is instant (the indexed lookup).
+        let t0 = std::time::Instant::now();
+        let kids = lib.tree_children(root[0].node).expect("drill");
+        let drill_secs = t0.elapsed().as_secs_f64();
+        assert!(!kids.is_empty(), "the branch has continuations");
+
+        assert!(
+            build_secs < 120.0,
+            "10k games folded into the tree in {build_secs:.1}s — too slow to be a smoke"
+        );
+        assert!(drill_secs < 1.0, "a drill-down level took {drill_secs:.1}s");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The REAL 166-game course file (skip-if-missing, the established
+    /// pattern): the tree builds over its deep variations, the root's
+    /// counts sum to the game count, and every root edge drills down —
+    /// the realistic fixture the synthetic corpora approximate.
+    #[test]
+    fn move_tree_builds_over_the_course_file() {
+        let course = "/Users/chris.pykagmail.com/Downloads/Mastering_the_Isolated_Pawn_A_Universal_System_for_White_GM_Ioannis.pgn";
+        if !std::path::Path::new(course).exists() {
+            eprintln!("SKIP: course PGN not present at {}", course);
+            return;
+        }
+        let (mut lib, path) = temp_lib("course_tree");
+        lib.import_file(std::path::Path::new(course))
+            .expect("import course file");
+        let total = lib.game_count().expect("count");
+        assert!(total >= 160, "the course file has ~166 games: {total}");
+
+        // The builder job's exact loop.
+        loop {
+            let ids = lib.tree_games_after(0, 500).expect("work list");
+            if ids.is_empty() {
+                break;
+            }
+            lib.tree_fold_window(&ids).expect("fold window");
+        }
+        assert!(lib.tree_is_complete().expect("complete"));
+
+        // The root partitions the library (every game made at least one
+        // move — an IQP course opens 1.d4 or 1.e4 essentially always).
+        let root = lib.tree_children(0).expect("root");
+        assert!(!root.is_empty(), "the tree has a root");
+        let sum: i64 = root.iter().map(|e| e.games).sum();
+        assert_eq!(sum, total as i64, "the root's counts sum to the library");
+
+        // Every root edge drills down without error (the course's games
+        // share opening lines, so most branches are non-empty).
+        for edge in &root {
+            let kids = lib.tree_children(edge.node).expect("drill");
+            // A root edge's children's counts can never exceed the edge's.
+            let kid_sum: i64 = kids.iter().map(|e| e.games).sum();
+            assert!(
+                kid_sum <= edge.games,
+                "{}'s children ({kid_sum}) exceed the edge ({})",
+                edge.san,
+                edge.games
+            );
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn normalize_date_handles_pgn_forms() {
         assert_eq!(normalize_date("2021.11.23").as_deref(), Some("2021.11.23"));

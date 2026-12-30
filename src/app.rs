@@ -2355,20 +2355,34 @@ impl App {
                     .weak(),
                 );
                 if deferred {
-                    ui.colored_label(egui::Color32::from_rgb(220, 160, 60), "Indexes are deferred — \nsearch results may be incomplete until this runs.");
+                    // COSMETIC (the "failed again" review, 2026-12-30): the
+                    // old wording ("Indexes are deferred — search results
+                    // may be incomplete…") read as a FAILURE report at a
+                    // glance. The state is NORMAL after an import (the
+                    // import defers the indexes BY DESIGN) — the text now
+                    // leads with the action and says so, and the Build
+                    // button below is the one-click fix.
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 160, 60),
+                        "Search indexes are being built on demand (this is normal \n\
+                         after an import). Press Build below — word- and \n\
+                         position-search fill in as the job runs.",
+                    );
                 } else {
                     ui.label(RichText::new("Indexes are up to date.").strong());
                 }
                 if self.index_worker.is_some() {
                     if total > 0 {
-                        let frac =
-                            (self.index_done_this_run as f32 / total as f32).clamp(0.0, 1.0);
+                        let frac = (self.index_done_this_run as f32 / total as f32).clamp(0.0, 1.0);
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .text(format!("{} / {total}", self.index_done_this_run)),
                         );
                     } else {
-                        ui.label(format!("{} game(s) indexed this run.", self.index_done_this_run));
+                        ui.label(format!(
+                            "{} game(s) indexed this run.",
+                            self.index_done_this_run
+                        ));
                     }
                 }
                 if !self.index_status.is_empty() {
@@ -2376,7 +2390,14 @@ impl App {
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(if self.index_worker.is_some() { "Restart" } else { "Start" }).clicked() {
+                    if ui
+                        .button(if self.index_worker.is_some() {
+                            "Restart"
+                        } else {
+                            "Start"
+                        })
+                        .clicked()
+                    {
                         start = true;
                     }
                     if self.index_worker.is_some() && ui.button("Stop").clicked() {
