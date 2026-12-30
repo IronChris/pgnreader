@@ -565,6 +565,7 @@ fn encode_move_bytes(
     role: Role,
     side: Color,
     promo: Option<Role>,
+    castle: bool,
 ) -> Result<Vec<u8>, Si5WriteError> {
     if piece_num > 15 {
         return Err(Si5WriteError::BadPiece(piece_num));
@@ -576,17 +577,13 @@ fn encode_move_bytes(
             if diff == 0 {
                 return Err(Si5WriteError::Board("null king move".into()));
             }
-            if diff.abs() == 2 {
-                // Castling: the reference passes `from + isCastle()` —
-                // kingside 10, queenside 9. A plain king step NEVER has
-                // |diff| == 2 (the steps are +-1, +-7, +-8, +-9), so the
-                // diff alone discriminates — the `to` for a castle is the
-                // ROOK's square (the caller passes it), which is why an
-                // O-O-O from e1 gives diff -4 against the ROOK but the
-                // caller's `from + isCastle()` convention gives -2. The
-                // caller (emit_line) passes the KING's target for a
-                // castle, so detect by the rank + the diff's magnitude.
-                if diff == 2 {
+            // Castling: the reference passes `from + isCastle()` —
+            // kingside 10, queenside 9. The CALLER passes the flag (the
+            // diff alone cannot discriminate: a 2-FILE king step, Ke1-g1
+            // after the f-file clears, is |diff| == 2 on the same rank —
+            // the old guess encoded it as a castle, the g02 failure).
+            if castle {
+                if diff > 0 {
                     10
                 } else {
                     9
@@ -928,7 +925,7 @@ fn emit_line(
             list_index(lists, counts, side_idx, from)?
         };
         out.extend_from_slice(&encode_move_bytes(
-            piece_num, from, to, role, *side, promo_role,
+            piece_num, from, to, role, *side, promo_role, castle,
         )?);
         wire_line.push((from, to));
 
@@ -1065,7 +1062,16 @@ pub fn apply_move_to_lists(
             {
                 // The rook's NEW square: the position's castling target
                 // (kingside f-file, queenside d-file — the reader's rule).
-                let new_sq = Square::new(if rook_file.to_u32() > king.to_u32() {
+                // The side test compares FILES, not a file against a
+                // square: `rook_file > king.file()` — comparing the rook's
+                // FILE (0-7) against the king's SQUARE (0-63) sent every
+                // kingside castle down the queenside branch (the rook
+                // "moved" to king+1 = its own square; the g02 trace: after
+                // 9...O-O the black list still held (H8, Rook) and ply 61's
+                // Rd8 found no piece on f8). Queenside worked by accident
+                // (file 0 < any square -> the +1 branch is correct there),
+                // which is why the O-O-O round-trip tests passed.
+                let new_sq = Square::new(if rook.file() > king.file() {
                     king_sq.to_u32() - 1
                 } else {
                     king_sq.to_u32() + 1
@@ -1384,6 +1390,18 @@ impl Si5Writer {
         f.write_all(self.namebase.records())?;
         self.namebase.flush();
         Ok(())
+    }
+
+    /// The namebase file's CURRENT size on disk (the resume path uses
+    /// it to truncate the re-interned records back off: the re-intern
+    /// re-adds the existing names to the intern tables AND their
+    /// records to the buffer — `records()` would re-write them; the
+    /// driver instead truncates the .sn5 to this size before the new
+    /// records are appended, so the file ends up exactly-once).
+    pub fn namebase_disk_len(&self) -> std::io::Result<u64> {
+        Ok(std::fs::metadata(format!("{}.sn5", self.stem))
+            .map(|m| m.len())
+            .unwrap_or(0))
     }
 
     /// Flush everything (the games + index are append-through; the

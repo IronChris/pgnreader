@@ -10,6 +10,7 @@ mod library;
 mod pgn;
 mod serializer;
 mod si5;
+mod si5_import;
 mod si5_writer;
 mod sound;
 mod tree;
@@ -24,6 +25,27 @@ fn main() -> eframe::Result<()> {
     // Headless self-test: perft + PGN replay + (optional) engine check.
     if args.iter().any(|a| a == "--selftest") {
         return selftest();
+    }
+
+    // Headless SI5 import (the Phase 2 streaming driver): PGN file ->
+    // three-file SI5 database at an explicit stem. Resumable (the
+    // <stem>.si5import sidecar) + dedup by content hash. No config is
+    // read or written (the stem is the argument) — the isolated
+    // discipline.
+    //   --import-si5 <pgn> <stem>
+    if let Some(pos) = args.iter().position(|a| a == "--import-si5") {
+        let pgn = args.get(pos + 1).cloned();
+        let stem = args.get(pos + 2).cloned();
+        match (pgn, stem) {
+            (Some(pgn), Some(stem)) => {
+                import_si5_job(std::path::Path::new(&pgn), &stem);
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --import-si5 <pgn> <stem>");
+                std::process::exit(2);
+            }
+        }
     }
 
     // Headless perf harness (the MEGA-scale import measurement): the fast
@@ -251,6 +273,51 @@ fn build_move_tree_job(db: &std::path::Path) {
 /// worker runs) over a PGN file, with timings and a verification that the
 /// built indexes answer. The DB path is the argument — no config is read
 /// or written (the isolated discipline the MEGA-scale perf work requires).
+/// The headless SI5 import job (--import-si5): the Phase 2 streaming
+/// driver over an explicit stem, with printed progress at batch
+/// boundaries. No config is touched (the stem is the argument).
+fn import_si5_job(pgn: &std::path::Path, stem: &str) {
+    println!("== pgnreader --import-si5 ==");
+    println!("file: {}", pgn.display());
+    println!("stem: {stem}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The progress printer on a thread (the driver sends at batch
+    // boundaries; the main thread runs the import).
+    let handle = std::thread::spawn(move || {
+        let mut last = 0usize;
+        while let Ok((processed, seen)) = rx.recv() {
+            if processed != last {
+                println!("  ... {processed} stored / {seen} seen");
+                last = processed;
+            }
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let tx_for_import = Some(tx);
+    let result = si5_import::import_pgn_to_si5(pgn, stem, tx_for_import);
+    let _ = handle.join();
+    match result {
+        Ok(stats) => {
+            let secs = t0.elapsed().as_secs_f64();
+            println!(
+                "IMPORT: {} stored, {} dup-skipped, {} unparsed, resumed from {} (latin1={}), \
+         {:.1}s => {:.0} games/s",
+                stats.imported,
+                stats.skipped_dup,
+                stats.skipped_unparsed,
+                stats.resumed_from,
+                stats.latin1,
+                secs,
+                stats.imported as f64 / secs.max(1e-9)
+            );
+        }
+        Err(e) => {
+            eprintln!("IMPORT FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {
     let _ = std::fs::remove_file(db);
     println!("== pgnreader perf-import ==");
