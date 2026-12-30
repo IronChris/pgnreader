@@ -908,7 +908,18 @@ fn emit_line(
         let sh = shakmaty::san::San::from_ascii(m.san.as_bytes())
             .map_err(|e| Si5WriteError::Board(format!("SAN {:?}: {e}", m.san)))?
             .to_move(pos)
-            .map_err(|e| Si5WriteError::Board(format!("SAN {:?}: {e}", m.san)))?;
+            .map_err(|e| {
+                // The failure context travels IN the error (the driver
+                // logs it when it skips a corrupt game): the position at
+                // the offending move — a bare "illegal san" without it is
+                // undiagnosable (the MEGA import's corrupt-game hunt).
+                Si5WriteError::Board(format!(
+                    "SAN {:?}: {e} at {} ({:?} to move)",
+                    m.san,
+                    shakmaty::fen::Fen::from_position(pos, shakmaty::EnPassantMode::Always),
+                    side
+                ))
+            })?;
         let (from, to, role, promo_role, castle) = match sh {
             shakmaty::Move::Normal {
                 role,

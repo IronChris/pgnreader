@@ -300,11 +300,12 @@ fn import_si5_job(pgn: &std::path::Path, stem: &str) {
         Ok(stats) => {
             let secs = t0.elapsed().as_secs_f64();
             println!(
-                "IMPORT: {} stored, {} dup-skipped, {} unparsed, resumed from {} (latin1={}), \
-         {:.1}s => {:.0} games/s",
+                "IMPORT: {} stored, {} dup-skipped, {} unparsed, {} corrupt-skipped, \
+         resumed from {} (latin1={}), {:.1}s => {:.0} games/s",
                 stats.imported,
                 stats.skipped_dup,
                 stats.skipped_unparsed,
+                stats.skipped_corrupt,
                 stats.resumed_from,
                 stats.latin1,
                 secs,

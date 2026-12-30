@@ -122,6 +122,14 @@ pub struct ImportStats {
     pub imported: u64,
     pub skipped_dup: u64,
     pub skipped_unparsed: u64,
+    /// Games the SOURCE PGN itself cannot replay (a SAN illegal in its
+    /// own game — a corrupt corpus game, e.g. Lumbras' "Orel vs Ait
+    /// Benbrahim" whose nested variation contains a rook move for a
+    /// side with no rooks). The driver SKIPS them (the import survives
+    /// a dirty corpus; python-chess refuses the same games) and the
+    /// CLI prints each skip's reason. NOT a dedup skip — the game is
+    /// not stored and its hash is not recorded.
+    pub skipped_corrupt: u64,
     pub resumed_from: u64,
     pub latin1: bool,
 }
@@ -330,7 +338,26 @@ fn handle_game(
     match games.pop() {
         Some(game) => {
             let before = writer.game_count();
-            writer.write_game(&game).map_err(Si5ImportError::Write)?;
+            match writer.write_game(&game) {
+                Ok(_) => {}
+                Err(Si5WriteError::Board(e)) => {
+                    // A CORRUPT SOURCE GAME (the MEGA import's second
+                    // failure class): the PGN's own movetext cannot be
+                    // replayed — the error carries the position at the
+                    // offending move. Skip the game, log the reason, keep
+                    // going. Every OTHER writer error (Io/BadPiece/Range)
+                    // is a bug or a resource problem and stays FATAL.
+                    stats.skipped_corrupt += 1;
+                    eprintln!(
+                        "SKIP corrupt game ({} vs {}, {}): {e}",
+                        game.white(),
+                        game.black(),
+                        game.tag("Date").unwrap_or("?")
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(Si5ImportError::Write(e)),
+            }
             let after = writer.game_count();
             if after > before {
                 seen.insert(sha.clone());
@@ -497,6 +524,87 @@ mod tests {
         // The database still has exactly the first run's games.
         let r = crate::si5::Si5Reader::open(&stem).expect("open reader");
         assert_eq!(r.game_count(), games.len() as u64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A CORRUPT SOURCE GAME is SKIPPED, not fatal (the MEGA import's
+    /// second failure class): a game whose own movetext cannot be
+    /// replayed (an illegal SAN in its own game — the Lumbras corpus
+    /// contains such games; python-chess refuses the same ones) must
+    /// not kill the import. The game after it MUST still be stored, and
+    /// the skip must be counted.
+    #[test]
+    fn driver_skips_a_corrupt_game_and_continues() {
+        // Game 0: well-formed. Game 1: the REAL corrupt Lumbras game
+        // (Orel vs Ait Benbrahim — its nested variation contains a rook
+        // move for a side with no rooks; "Rc4" is illegal in its own
+        // position). Game 2: well-formed again.
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2025.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W1\"]\n[Black \"B1\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Nf3 Nf6 3. Bc4 Nc6 4. d3 h6 5. O-O Be7 6. Re1 b6 \
+                    7. h3 Bb7 8. Nc3 d6 9. Bf4 Bc8 10. Nd5 Nxd5 11. Bxd5 Rb8 \
+                    1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2025.09.22\"]\n[Round \"3\"]\n\
+                    [White \"Orel, Erol\"]\n[Black \"Ait Benbrahim, Mohamed\"]\n\
+                    [Result \"1-0\"]\n\n\
+                    1. c4 g6 2. g3 Bg7 3. Bg2 Nf6 4. Nc3 c6 5. Nf3 Na6 6. d4 d6 \
+                    7. O-O O-O 8. Re1 h6 9. Rb1 Bf5 10. e4 Bg4 11. Be3 Qc8 \
+                    12. Qd2 Kh7 13. b4 Nc7 14. a4 Bh3 15. Qd3 d5 16. Nd2 Bxg2 \
+                    17. Kxg2 Ng4 18. e5 f5 19. h3 Nxe3+ 20. Qxe3 dxc4 21. Nxc4 \
+                    Nd5 22. Nxd5 cxd5 23. Na3 Qd7 24. Nb5 a6 25. Nc3 Rac8 \
+                    26. Rec1 Rc4 27. b5 Rfc8 28. bxa6 bxa6 29. Rb6 Qa7 30. a5 \
+                    h5 31. Qg5 R8c6 32. Rxc6 Rxc6 33. Qd2 e6 34. Ne2 ( 34. Nb5 \
+                    Qd7 35. Rxc6 Qxc6 36. Nd6 Qc7 37. Qb4 Bh6 38. f4 Rc4 \
+                    ( 38... Rxc1 39. Qxc1 ) 39... Rxc4 40. dxc4 Qb4 41. Qa8+ \
+                    Kg1 ( 41... Kf2 42. Qd5 Qc5 43. Kg8 Qc8+ 44. Bf8 Qxa6 ) \
+                    45. Qc8 Qc5 46. Qd8 Qa7+ 47. Bg7 Qxa6 48. Qd5 Qb6 49. Qf3 \
+                    Qb2 50. Bf8 a6 51. Qe3+ ( 51. Bb4 Qxb4 52. Qxe2 Qb7+ \
+                    53. Kh6 a7 54. Qe3+ Kg2 55. Qe2+ Kh1 56. h4 Qg2 57. Qe1+ \
+                    Kh2 58. hxg3+ Qxg3 59. Qd2+ Kg1 60. Qc1+ Kg2 61. Qb2+ Qf2 \
+                    62. Qb7+ d5 63. Qxd5+ Kh2 64. Qb7 Qc5 65. Qb2+ Kh1 66. Qb7+ \
+                    Kg1 67. Qb1+ Kg2 68. Qe4+ Kf2 69. Qc2+ Kg3 70. Qd3+ Kh4 \
+                    71. Qd8+ Kg3 72. Qd3+ Kf2 73. Qc2+ Ke1 74. Qb1+ Ke2 75. Qb2+ \
+                    Kd1 76. Qb3+ Kc1 77. Qc3+ Kb1 78. Qd3+ Kc1 79. Qc3+ Kd1 \
+                    80. Qb3+ Kd2 81. Qb2+ Ke3 82. Qc3+ Kf2 83. Qc2+ ) 83... Kh2 \
+                    84. Qf2+ Kh1 85. c3 Qb7+ 86. Kh6 Nxc3 87. Qe1+ Kh2 88. Qf2+ \
+                    Qg2 89. Qxd4 Nb5 90. Qb6 a7 91. Qxb5 a8=Q 92. Bg7 Qd8 \
+                    93. Qc4 Qg5+ 94. Kh7 g4 95. Bh6 Qe7+ 96. Bg7 Qf3 97. Qa2+ \
+                    Kg3 98. Qd2 gxh5 99. Qe1+ Kg2 100. Qd2+ Qf2 101. Qd5+ Kh2 \
+                    102. g5 Qxg5 103. Qb7 Qfg2 104. Qd7 h6 ) 1-0\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2025.01.02\"]\n[Round \"-\"]\n\
+                    [White \"W2\"]\n[Black \"B2\"]\n[Result \"1/2-1/2\"]\n\n\
+                    1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Nf3 Be7 5. Bg5 O-O \
+                    1/2-1/2\n\n";
+
+        let dir = std::env::temp_dir().join(format!("si5-corrupt-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        let stats = import_pgn_to_si5(&pgn, &stem, None).expect("import survives a corrupt game");
+        assert_eq!(stats.imported, 2, "the two good games stored");
+        assert_eq!(stats.skipped_corrupt, 1, "the corrupt game skipped");
+
+        // The store holds exactly the two good games, in order.
+        let mut r = crate::si5::Si5Reader::open(&stem).expect("open reader");
+        assert_eq!(r.game_count(), 2);
+        let d0 = r.read_game(0).expect("read 0");
+        assert_eq!(
+            d0.tags
+                .iter()
+                .find(|(k, _)| k == "White")
+                .map(|(_, v)| v.as_str()),
+            Some("W1")
+        );
+        let d1 = r.read_game(1).expect("read 1");
+        assert_eq!(
+            d1.tags
+                .iter()
+                .find(|(k, _)| k == "White")
+                .map(|(_, v)| v.as_str()),
+            Some("W2")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
