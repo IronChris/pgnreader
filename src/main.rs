@@ -44,6 +44,27 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless index job (the user-signed-off overnight run, 2026-12-30):
+    // runs the SAME job the "📊 Index library" window runs (headers first,
+    // then positions) over an EXPLICIT DB path with printed progress.
+    //   --index-library <db>
+    // This is the one sanctioned way to run the job on the user's real
+    // library from outside the app (their explicit word for this run);
+    // no script or test may ever do it.
+    if let Some(pos) = args.iter().position(|a| a == "--index-library") {
+        let db = args.get(pos + 1).cloned();
+        match db {
+            Some(db) => {
+                index_library_job(std::path::Path::new(&db));
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --index-library <db>");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // The window caption carries the crate version AND the short commit sha
     // of the build (baked in at compile time by build.rs), so it is always
     // clear WHICH build is running — a stale-binary hang report is a real
@@ -73,6 +94,69 @@ fn app_title() -> String {
         env!("CARGO_PKG_VERSION"),
         sha
     )
+}
+
+/// The headless index job (`--index-library <db>`) — the user-signed-off
+/// overnight run on the real library (2026-12-30).
+///
+/// Runs the SAME two phases the app's "📊 Index library" worker runs —
+/// HEADERS FIRST (the FTS rebuild, seconds–minutes), then the positions
+/// (the board replay, hours–days at MEGA scale) — with printed progress
+/// every window. Durable and resumable: a restart picks up where it
+/// stopped (the work lists skip what is already indexed). The DB path is
+/// the argument; no config is read or written.
+fn index_library_job(db: &std::path::Path) {
+    println!("== pgnreader index-library ==");
+    println!("db: {}", db.display());
+    let t0 = std::time::Instant::now();
+    let mut lib = library::Library::open_at(db).expect("open library");
+    let total = lib.game_count().expect("count");
+    println!("{total} games in the library.");
+
+    // Phase 1 — the FTS5 header index (headers-first: live in minutes).
+    println!("PHASE 1: rebuilding the header (FTS) index …");
+    lib.fts_rebuild_all().expect("fts rebuild");
+    lib.mark_headers_indexed_pub().expect("headers marker");
+    println!(
+        "PHASE 1 DONE in {:.1}s — word-search is LIVE now.",
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Phase 2 — the position index (the heavy replay; resumable).
+    let t1 = std::time::Instant::now();
+    println!("PHASE 2: position index (board replay) — progress every 5k games …");
+    let mut done = 0usize;
+    let mut after = 0i64;
+    loop {
+        let ids = lib.unindexed_ids_after(after, 500).expect("work list");
+        if ids.is_empty() {
+            break;
+        }
+        after = *ids.last().expect("non-empty");
+        for id in &ids {
+            let p = lib.pgn_of(*id).expect("pgn").unwrap_or_default();
+            if !p.is_empty() && !lib.has_positions_for(*id).expect("check") {
+                lib.index_positions_for(*id, &p).expect("index positions");
+            }
+            done += 1;
+        }
+        if done % 5000 < 500 {
+            let elapsed = t1.elapsed().as_secs_f64();
+            let rate = done as f64 / elapsed.max(1e-9);
+            println!(
+                "  {done}/{total} games ({rate:.0}/s, {:.0}s elapsed)",
+                elapsed
+            );
+        }
+    }
+    println!(
+        "PHASE 2 DONE: {done} games in {:.0}s.",
+        t1.elapsed().as_secs_f64()
+    );
+
+    // The job is complete: clear the marker — the position search goes live.
+    lib.finish_deferred().expect("finish");
+    println!("INDEX COMPLETE — position search and header search are both live.");
 }
 
 /// The headless perf harness (`--perf-import <pgn> <db>`).

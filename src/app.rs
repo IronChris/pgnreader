@@ -2178,10 +2178,23 @@ impl App {
         let mut lib = crate::library::Library::open_at(library_path)?;
         let mut done = 0usize;
         let mut positions = 0usize;
-        let mut fts = 0usize;
-        // Phase 1: the position index (the heavy half — the board replay).
-        // Keyset walk over the game ids; games that already carry position
-        // rows are skipped (resume-after-interruption is free).
+        // PHASE 1 — the FTS5 header index FIRST (HEADERS-FIRST indexing,
+        // user-signed-off 2026-12-30: "so the library is usable by
+        // morning"): one batched rebuild (an external-content FTS5 table
+        // cannot report per-row missing entries, and the rebuild indexes
+        // every game idempotently). Seconds–minutes even at MEGA scale —
+        // word-search is LIVE before the heavy work starts. The
+        // intermediate marker (1002) goes live with it: word-search
+        // answers, the position search stays off until phase 2 finishes.
+        let total = lib.game_count()?;
+        lib.fts_rebuild_all()?;
+        let fts = total;
+        lib.mark_headers_indexed_pub()?;
+        let _ = tx.send(IndexProgress::Tick(done));
+        // PHASE 2 — the position index (the heavy half — the board replay;
+        // hours–days at MEGA scale). Keyset walk over the game ids; games
+        // that already carry position rows are skipped (resume-after-
+        // interruption is free — a restart of the job picks up here).
         let mut after = 0i64;
         loop {
             let ids = lib.unindexed_ids_after(after, INDEX_BATCH)?;
@@ -2198,19 +2211,13 @@ impl App {
                 done += 1;
             }
             if tx.send(IndexProgress::Tick(done)).is_err() {
-                // The window closed — stop quietly (durable progress).
+                // The window closed — stop quietly (durable progress; the
+                // headers stay live, the positions resume next run).
                 return Ok((positions, fts));
             }
         }
-        // Phase 2: the FTS5 header index (the cheap half — one batched
-        // rebuild; an external-content FTS5 table cannot report per-row
-        // missing entries, and the rebuild indexes every game idempotently).
-        let total = lib.game_count()?;
-        lib.fts_rebuild_all()?;
-        fts = total;
-        let _ = tx.send(IndexProgress::Tick(done));
-        // The indexes are complete: clear the deferred marker so the FTS
-        // routing and the position search answer from the fresh indexes.
+        // The indexes are complete: clear the marker so the position search
+        // answers from the fresh indexes (the FTS routing was already live).
         lib.finish_deferred()?;
         Ok((positions, fts))
     }

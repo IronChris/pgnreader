@@ -41,6 +41,17 @@ const SCHEMA_VERSION: i64 = 5;
 /// `open_at`'s "newer than this build" guard, so the marker is safe.
 const DEFERRED_MARKER: i64 = 1001;
 
+/// The intermediate "headers indexed, positions pending" marker
+/// (`PRAGMA user_version = 1002`). HEADERS-FIRST indexing (user-signed-off
+/// 2026-12-30: "do headers-first indexing so the library is usable by
+/// morning"): the index job builds the FTS index FIRST (seconds–minutes
+/// at MEGA scale), then sets this marker — word-search goes LIVE while
+/// the position replay grinds on for hours. The position search stays
+/// OFF until the job fully completes (marker clears to the schema
+/// version). `open_at` treats it like the deferred marker: no migration
+/// work on open.
+const HEADERS_INDEXED_MARKER: i64 = 1002;
+
 const SCHEMA_V1: &str = r#"
 CREATE TABLE games (
     id          INTEGER PRIMARY KEY,
@@ -501,14 +512,14 @@ impl Library {
         let version: i64 = conn
             .pragma_update_only("user_version")
             .map_err(|e| format!("library: reading schema version: {}", e))?;
-        // The internal "deferred indexes" marker (the import/indexing split):
-        // while it is set, the migration block is SKIPPED — an open must
-        // never do heavy index work (the old first-open FTS/positions
-        // backfills were the exact MEGA-scale trap the split removes).
-        // `indexes_deferred` reports it; the "📊 Index library" job and the
-        // query guards act on it. A marker value above the real schema
+        // The internal markers (the import/indexing split): while one is
+        // set, the migration block is SKIPPED — an open must never do heavy
+        // index work (the old first-open FTS/positions backfills were the
+        // exact MEGA-scale trap the split removes). `indexes_deferred` /
+        // `headers_indexed` report them; the "📊 Index library" job and the
+        // query guards act on them. A marker value above the real schema
         // version is never a "newer build" error.
-        if version == DEFERRED_MARKER {
+        if version == DEFERRED_MARKER || version == HEADERS_INDEXED_MARKER {
             return Ok(Library { conn });
         }
         if version == 0 {
@@ -662,7 +673,10 @@ impl Library {
                 .map_err(|e| format!("library: creating evals table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
-        } else if version > SCHEMA_VERSION && version != DEFERRED_MARKER {
+        } else if version > SCHEMA_VERSION
+            && version != DEFERRED_MARKER
+            && version != HEADERS_INDEXED_MARKER
+        {
             return Err(format!(
                 "library schema version {} is newer than this build ({})",
                 version, SCHEMA_VERSION
@@ -1106,6 +1120,11 @@ impl Library {
             // answering word-queries over a partial index would silently
             // miss games; the LIKE path stays correct over `games`).
             let matched = fts_match_query(t).and_then(|q| {
+                // The FTS index answers when it is COMPLETE: not deferred
+                // (1001) and not mid-position-replay (1002 — headers-first
+                // indexing leaves the FTS index DONE while positions grind
+                // on; word-search is exactly what the user wants live by
+                // morning). Only the fully-deferred marker falls back.
                 if !self.fts_ready() || self.indexes_deferred() {
                     return None;
                 }
@@ -1520,6 +1539,13 @@ impl Library {
             .is_some()
     }
 
+    /// The current internal marker value (`PRAGMA user_version`).
+    fn marker(&self) -> i64 {
+        self.conn
+            .pragma_update_only("user_version")
+            .unwrap_or(SCHEMA_VERSION)
+    }
+
     /// Whether the derived indexes are DEFERRED (the import/indexing split):
     /// an import just stored games without building the position / FTS5
     /// indexes, so they are stale (or missing) until the "📊 Index library"
@@ -1527,22 +1553,44 @@ impl Library {
     /// OFF (they would answer over a partial index) and the queries fall
     /// back to the LIKE path / "no results".
     pub fn indexes_deferred(&self) -> bool {
-        self.conn
-            .pragma_update_only("user_version")
-            .map(|v| v == DEFERRED_MARKER)
-            .unwrap_or(false)
+        self.marker() == DEFERRED_MARKER
+    }
+
+    /// Whether the HEADERS index is live but the positions are still
+    /// pending (the intermediate marker of HEADERS-FIRST indexing,
+    /// user-signed-off 2026-12-30): word-search ANSWERS (the FTS index is
+    /// complete); the position search stays off until the job finishes.
+    pub fn headers_indexed(&self) -> bool {
+        self.marker() == HEADERS_INDEXED_MARKER
     }
 
     /// Set the deferred marker (internal; idempotent). Called after every
-    /// import batch and after `store_game` — the derived indexes are stale
-    /// by definition once a game lands without them.
+    /// import batch — the derived indexes are stale by definition once a
+    /// game lands without them. NOTE: an ALREADY-HEADERS-INDEXED library
+    /// (marker 1002) is NOT downgraded to fully-deferred by a new import
+    /// in the same session's job cycle — the word-search index stays live
+    /// (the new games are missing from it until the next job run, the same
+    /// staleness any incremental index carries); only a fully-deferred
+    /// library takes the marker.
     fn mark_deferred(&mut self) -> Result<(), String> {
-        if self.indexes_deferred() {
+        if self.marker() != SCHEMA_VERSION {
+            // Already marked (deferred OR headers-indexed): leave it.
             return Ok(());
         }
         self.conn
             .pragma_update_only_set("user_version", DEFERRED_MARKER)
             .map_err(|e| format!("library: setting the deferred marker: {}", e))
+    }
+
+    /// Set the intermediate marker (PUBLIC — the app's index worker calls
+    /// it after its FTS phase): the FTS index is complete, the positions
+    /// are still being built (HEADERS-FIRST indexing, user-signed-off
+    /// 2026-12-30). Word-search goes live; the position search stays off
+    /// until [`Self::finish_deferred`] clears the marker.
+    pub fn mark_headers_indexed_pub(&mut self) -> Result<(), String> {
+        self.conn
+            .pragma_update_only_set("user_version", HEADERS_INDEXED_MARKER)
+            .map_err(|e| format!("library: setting the headers-indexed marker: {}", e))
     }
 
     /// Clear the deferred marker (internal): the indexes are complete.
@@ -1669,10 +1717,11 @@ impl Library {
         let Some(sha) = position_fen_sha(fen) else {
             return Err(format!("not a FEN (or missing its identity fields): {fen}"));
         };
-        if !self.positions_ready() || self.indexes_deferred() {
-            // No index (hand-made/downgraded DB), or the indexes are
-            // DEFERRED (a fresh import — the "📊 Index library" job has not
-            // run): no results, never a wrong answer over a partial index.
+        if !self.positions_ready() || self.indexes_deferred() || self.headers_indexed() {
+            // No index (hand-made/downgraded DB), the indexes are DEFERRED
+            // (a fresh import), or the job is MID-RUN with positions still
+            // pending (headers-first indexing, marker 1002): no results,
+            // never a wrong answer over a partial index.
             return Ok(Vec::new());
         }
         let mut stmt = self
@@ -3940,9 +3989,31 @@ mod tests {
             "the position search stays off while deferred"
         );
 
-        // (3) The indexing job: the position phase (work list + per-game
-        // replay) and the FTS phase (missing-entry work list), then the
-        // marker clears.
+        // (3) The indexing job — HEADERS-FIRST (user-signed-off 2026-12-30):
+        // the FTS phase runs FIRST (one batched rebuild) and the
+        // intermediate marker goes live (word-search answers, the position
+        // search stays off), THEN the position phase (work list + per-game
+        // replay), then the marker clears.
+        lib.fts_rebuild_all().expect("fts phase");
+        lib.mark_headers_indexed_pub().expect("headers marker");
+        assert!(lib.headers_indexed(), "the intermediate marker is set");
+        assert!(
+            lib.find_by_position(start_fen)
+                .expect("pos query")
+                .is_empty(),
+            "the position search stays off while positions are pending"
+        );
+        let fts_mid = lib
+            .list(&GameFilter {
+                text: Some("carlsen".to_string()),
+                ..Default::default()
+            })
+            .expect("fts query mid-run");
+        assert_eq!(
+            fts_mid.len(),
+            1,
+            "word-search is LIVE mid-run (headers first)"
+        );
         let mut after = 0i64;
         loop {
             let ids = lib
@@ -3963,9 +4034,9 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM positions", [], |r| r.get(0))
             .expect("positions count");
         assert!(n_positions > 0, "the job replayed the games");
-        lib.fts_rebuild_all().expect("fts phase");
         lib.finish_deferred().expect("finish");
         assert!(!lib.indexes_deferred(), "the job clears the marker");
+        assert!(!lib.headers_indexed(), "the intermediate marker clears too");
 
         // (4) The guards are live again: FTS routing answers, and the
         // position search finds the start position in both games.
