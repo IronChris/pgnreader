@@ -167,6 +167,38 @@ CREATE INDEX IF NOT EXISTS idx_positions_game ON positions(game_id);
 CREATE INDEX IF NOT EXISTS idx_games_sha ON games(content_sha);
 "#;
 
+/// The v7 addition (the LIBRARY-WIDE MOVE TREE — user-signed-off
+/// 2026-12-30, "a tree of all games, like lichess has"): the
+/// `move_tree` edges table — ONE row per (parent node, move) EDGE of the
+/// library-wide move tree, with the number of games that continued with
+/// that move. ADDITIVE ONLY — `games` is untouched; a fresh database
+/// starts EMPTY and the resumable "📦 Build move tree" job fills it
+/// (nothing to backfill on open — an empty tree means "not built yet",
+/// exactly like an empty `evals` table means "nothing analyzed yet").
+///
+/// ID SCHEME (the drill-down's one cheap query per click): node ids are
+/// DERIVED FROM THE MOVE SEQUENCE — the root is 0; the child of node `n`
+/// reached by SAN `s` is a 64-bit hash of `(n, s)` (see
+/// [`Library::tree_child_id`]) — no sequence table, no autoincrement bookkeeping.
+/// So a branch is just a path: the UI walks the SANs, hashes each step to
+/// the child's id, and reads that node's children with ONE indexed
+/// lookup — and the same line always lands on the same node. `ply` is the depth of the
+/// edge's TARGET (the root's edges are ply 1). `games` is the count of
+/// games whose MAINLINE continued through this edge (v1: mainline only —
+/// variations are a later phase, per the sign-off). A node's
+/// "games through here" is the MAX of its children's counts (a game
+/// continues through exactly one child), so the root's children sum to
+/// the number of games that made at least one move.
+const SCHEMA_V7_MOVE_TREE: &str = r#"
+CREATE TABLE IF NOT EXISTS move_tree (
+    node  INTEGER NOT NULL,
+    ply   INTEGER NOT NULL,
+    san   TEXT NOT NULL,
+    games INTEGER NOT NULL,
+    PRIMARY KEY(node, san)
+);
+"#;
+
 /// The v6 addition (Build 3 of the database upgrade — user-signed-off
 /// 2026-12-29, option A): the `evals` table — one row per ANALYZED
 /// position of a game's MAINLINE, carrying the engine's evaluation at a
@@ -433,6 +465,19 @@ pub struct GameFilter {
     pub offset: usize,
 }
 
+/// One edge of the library-wide move tree (schema v7): the move `san`
+/// played by `games` games whose mainline continued through the tree
+/// node `parent` (the id the caller queried); `node` is
+/// [`Library::tree_child_id`] of the edge's TARGET (the id the UI drills
+/// into), `ply` the depth of the target (the root's edges are ply 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEdge {
+    pub node: i64,
+    pub ply: i64,
+    pub san: String,
+    pub games: i64,
+}
+
 /// A parsed game plus the original text it came from — what
 /// [`Library::import_games`] stores.
 #[derive(Debug, Clone)]
@@ -553,6 +598,11 @@ impl Library {
             // database starts with nothing analyzed, which is correct).
             conn.execute_batch(SCHEMA_V6_EVALS)
                 .map_err(|e| format!("library: creating evals table: {}", e))?;
+            // v7: the `move_tree` edges table (additive — IF NOT EXISTS; a
+            // fresh database starts with an empty tree — the builder job
+            // fills it, nothing to backfill).
+            conn.execute_batch(SCHEMA_V7_MOVE_TREE)
+                .map_err(|e| format!("library: creating move_tree table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version == 1
@@ -671,6 +721,12 @@ impl Library {
             // which is exactly right — the farm fills it on demand.
             conn.execute_batch(SCHEMA_V6_EVALS)
                 .map_err(|e| format!("library: creating evals table: {}", e))?;
+            // v7: the `move_tree` edges table (additive — IF NOT EXISTS).
+            // NOTHING to backfill on open: the tree is built by the
+            // resumable "📦 Build move tree" job (the index job's pattern)
+            // — an open must never do heavy work (the MEGA-scale lesson).
+            conn.execute_batch(SCHEMA_V7_MOVE_TREE)
+                .map_err(|e| format!("library: creating move_tree table: {}", e))?;
             conn.pragma_update_only_set("user_version", SCHEMA_VERSION)
                 .map_err(|e| format!("library: writing schema version: {}", e))?;
         } else if version > SCHEMA_VERSION
@@ -1248,6 +1304,337 @@ impl Library {
         self.conn
             .query_row("SELECT COUNT(*) FROM games", [], |row| row.get(0))
             .map_err(|e| format!("library: count: {}", e))
+    }
+
+    // -- the library-wide move tree (schema v7) ---------------------------
+
+    /// The id of the CHILD node reached from node `parent` by SAN `san`:
+    /// a 64-bit hash of `(parent, san)` (FNV-1a, the same discipline as
+    /// `content_sha256` — stable across runs and processes, no new
+    /// dependency). The ROOT is id 0. Collisions are theoretically
+    /// possible at ~2^32 distinct edges (the birthday bound on 64 bits);
+    /// a collision would merge two edges' counts — an accepted, recorded
+    /// trade-off for a schema-free id derivation (the alternative — a
+    /// path/sequence table — costs a write per node at MEGA scale).
+    pub fn tree_child_id(parent: i64, san: &str) -> i64 {
+        // FNV-1a over the parent id (big-endian bytes) + the SAN bytes.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in parent.to_be_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // A separator so (1, "ab") and (12, "b") can never hash alike.
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        for b in san.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // Keep it positive: SQLite integers are signed 64-bit.
+        (h & 0x7fff_ffff_ffff_ffff) as i64
+    }
+
+    /// The builder job's write path: fold ONE game's mainline into the
+    /// tree — every edge the mainline walks gets +1 game (INSERT ... ON
+    /// CONFLICT DO UPDATE). Replays the game through the board (the same
+    /// path every other consumer uses) and walks the PGN MAINLINE chain
+    /// (variations are NOT counted — v1 scope, per the sign-off). A game
+    /// that cannot be replayed is skipped silently (the games table stays
+    /// the source of truth — the same rule as the position indexer).
+    /// `games` counts games that played this edge's move AT THIS NODE, so
+    /// the root's children partition the library by first move and every
+    /// level down partitions its parent.
+    pub fn accumulate_mainline_in_tree(&mut self, pgn: &str) -> Result<(), String> {
+        let mut parsed =
+            crate::pgn::parse(pgn).map_err(|e| format!("library: tree parse: {}", e))?;
+        let Some(game) = parsed.pop() else {
+            return Ok(());
+        };
+        let board = match crate::board::BoardState::from_game(&game) {
+            Ok(b) => b,
+            Err(_) => return Ok(()), // skip unparseable games silently
+        };
+        // The mainline as node indices (root first). Each step
+        // (parent -> child) is one edge: the child's SAN, the child's
+        // derived id, and the ply of the target. `mainline_chain` is a
+        // stored fact (parent-walking), never the longest-subtree
+        // heuristic. The parent id is the SAME derivation applied one
+        // step earlier — recomputed from the chain walk below, so the
+        // id never depends on node indices (which differ per replay).
+        let chain = board.mainline_chain();
+        let mut parent_id: i64 = 0; // the root
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("library: tree transaction: {}", e))?;
+        for &node in &chain {
+            let child = &board.nodes[node];
+            let Some(san) = child.san.as_ref() else {
+                continue; // the root (or a defensive gap): no move yet
+            };
+            let child_id = Self::tree_child_id(parent_id, san);
+            tx.execute(
+                "INSERT INTO move_tree (node, ply, san, games) VALUES (?1, ?2, ?3, 1) \
+                 ON CONFLICT(node, san) DO UPDATE SET games = games + 1",
+                rusqlite::params![parent_id, child.ply as i64, san],
+            )
+            .map_err(|e| format!("library: tree upsert: {}", e))?;
+            parent_id = child_id;
+        }
+        tx.commit()
+            .map_err(|e| format!("library: tree commit: {}", e))
+    }
+
+    /// Whether the v7 `move_tree` table exists (it does for every library
+    /// opened through `open_at`; the guard keeps a hand-made or downgraded
+    /// database working without it — the tree UI then reports "not
+    /// available" rather than failing).
+    fn move_tree_ready(&self) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'move_tree' LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    /// The builder job's RESUME MARKER: the highest game id folded into
+    /// the tree so far (0 = nothing built). Stored in its own internal
+    /// table — NOT in `user_version` (that marker belongs to the
+    /// index-job protocol; the tree build must never touch it, or a
+    /// concurrent index run would misread the state).
+    fn tree_resume_id(&self) -> Result<i64, String> {
+        if !self.move_tree_ready() {
+            return Ok(0);
+        }
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS move_tree_meta (
+                     key   TEXT PRIMARY KEY,
+                     value INTEGER NOT NULL
+                 )",
+            )
+            .map_err(|e| format!("library: move_tree_meta create: {}", e))?;
+        let id: i64 = self
+            .conn
+            .query_row(
+                "SELECT value FROM move_tree_meta WHERE key = 'built_through'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: tree resume read: {}", e))?
+            .unwrap_or(0);
+        Ok(id)
+    }
+
+    /// Advance the resume marker (the builder job's per-window commit:
+    /// the marker moves ONLY together with the edges of that window —
+    /// [`Self::tree_fold_window`] commits both in ONE transaction, so a
+    /// crash mid-window re-walks that window at worst and the counts of
+    /// those games double at worst; the marker never runs AHEAD of the
+    /// edges).
+    fn set_tree_resume_id(&self, conn: &Connection, id: i64) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO move_tree_meta (key, value) VALUES ('built_through', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = ?1",
+            rusqlite::params![id],
+        )
+        .map_err(|e| format!("library: tree resume write: {}", e))?;
+        Ok(())
+    }
+
+    /// The builder job's work list: game ids above the resume marker, one
+    /// window at a time (the index job's keyset pattern — stable while
+    /// rows are only appended). The job folds each game's mainline into
+    /// the tree and commits the window's edges + the new marker together
+    /// (see [`Self::tree_fold_window`]).
+    pub fn tree_games_after(&self, after_id: i64, limit: usize) -> Result<Vec<i64>, String> {
+        let after = after_id.max(self.tree_resume_id()?);
+        self.unindexed_ids_after(after, limit)
+    }
+
+    /// Fold ONE window of games into the tree in ONE transaction and
+    /// advance the resume marker in the SAME transaction — the durability
+    /// unit of the builder job. Returns the number of games folded (a
+    /// game that cannot be replayed still counts as "processed" — it is
+    /// skipped, never retried). Unparseable PGN text is skipped too.
+    pub fn tree_fold_window(&mut self, ids: &[i64]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        if !self.move_tree_ready() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("library: tree window tx: {}", e))?;
+        let mut folded = 0usize;
+        for id in ids {
+            let pgn: Option<String> = tx
+                .query_row(
+                    "SELECT pgn FROM games WHERE id = ?1",
+                    rusqlite::params![id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("library: tree window pgn: {}", e))?;
+            let Some(pgn) = pgn else {
+                folded += 1;
+                continue;
+            };
+            self.accumulate_mainline_in_tree_tx(&tx, &pgn)?;
+            folded += 1;
+        }
+        let last = *ids.last().expect("non-empty window");
+        self.set_tree_resume_id(&tx, last)?;
+        tx.commit()
+            .map_err(|e| format!("library: tree window commit: {}", e))?;
+        Ok(folded)
+    }
+
+    /// [`Self::accumulate_mainline_in_tree`]'s transaction-bound twin
+    /// (the window path folds many games into ONE transaction).
+    fn accumulate_mainline_in_tree_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        pgn: &str,
+    ) -> Result<(), String> {
+        let mut parsed =
+            crate::pgn::parse(pgn).map_err(|e| format!("library: tree parse: {}", e))?;
+        let Some(game) = parsed.pop() else {
+            return Ok(());
+        };
+        let board = match crate::board::BoardState::from_game(&game) {
+            Ok(b) => b,
+            Err(_) => return Ok(()),
+        };
+        let chain = board.mainline_chain();
+        let mut parent_id: i64 = 0;
+        for &node in &chain {
+            let child = &board.nodes[node];
+            let Some(san) = child.san.as_ref() else {
+                continue;
+            };
+            let child_id = Self::tree_child_id(parent_id, san);
+            tx.execute(
+                "INSERT INTO move_tree (node, ply, san, games) VALUES (?1, ?2, ?3, 1) \
+                 ON CONFLICT(node, san) DO UPDATE SET games = games + 1",
+                rusqlite::params![parent_id, child.ply as i64, san],
+            )
+            .map_err(|e| format!("library: tree upsert: {}", e))?;
+            parent_id = child_id;
+        }
+        Ok(())
+    }
+
+    /// The tree's progress: `(games folded into the tree so far, total
+    /// games)` — the builder window's denominator/numerator. `(0, 0)`
+    /// on an empty library; `(x, x)` when the build is complete.
+    pub fn tree_progress(&self) -> Result<(usize, usize), String> {
+        let total = self.game_count()?;
+        let done = self.tree_resume_id()?.max(0) as usize;
+        // The marker is a game ID, not a count — with contiguous ids
+        // (the import only appends) it IS the count of games folded;
+        // clamp for safety against a hand-edited database.
+        Ok((done.min(total), total))
+    }
+
+    /// Whether the builder has folded every game in the library (the
+    /// tree's "complete" state — the window shows it as such; a library
+    /// that grew since keeps `false` until the next build pass).
+    pub fn tree_is_complete(&self) -> Result<bool, String> {
+        let (done, total) = self.tree_progress()?;
+        Ok(total > 0 && done >= total)
+    }
+
+    /// The drill-down query: the CHILDREN of tree node `node` (the root
+    /// is 0), sorted by game count DESCENDING — one indexed lookup per
+    /// click (the v7 PK is `(node, san)`, so SQLite reads the node's
+    /// rows straight from the index). Each edge carries the target's
+    /// derived id, so the UI can drill one level deeper with the same
+    /// query. An empty library / unbuilt tree answers empty — never an
+    /// error (the window shows "tree not built" from [`Self::tree_progress`]).
+    pub fn tree_children(&self, node: i64) -> Result<Vec<TreeEdge>, String> {
+        if !self.move_tree_ready() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT san, games, ply FROM move_tree WHERE node = ?1 \
+                 ORDER BY games DESC, san ASC",
+            )
+            .map_err(|e| format!("library: tree children: {}", e))?;
+        let rows = stmt
+            .query_map(rusqlite::params![node], |row| {
+                let san: String = row.get(0)?;
+                let games: i64 = row.get(1)?;
+                let ply: i64 = row.get(2)?;
+                Ok(TreeEdge {
+                    node: Self::tree_child_id(node, &san),
+                    ply,
+                    san,
+                    games,
+                })
+            })
+            .map_err(|e| format!("library: tree children rows: {}", e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("library: tree children rows: {}", e))?;
+        Ok(rows)
+    }
+
+    /// The number of games that reached tree node `node` — the MAX of its
+    /// children's counts (a game continues through exactly one child; a
+    /// LEAF node's own incoming edge carries its count). `0` for a node
+    /// with no rows (an unbuilt or exhausted branch); the root's "games
+    /// through here" is the sum over its children (every game with at
+    /// least one move goes through exactly one first move).
+    pub fn tree_node_games(&self, node: i64) -> Result<i64, String> {
+        if !self.move_tree_ready() {
+            return Ok(0);
+        }
+        // Games THROUGH a node = the largest child count (the games that
+        // went deeper) OR the incoming edge's count when the node is a
+        // leaf. One query covers both: the max over the node's own rows
+        // (its outgoing edges) and the row that points AT it (its
+        // incoming edge — found by scanning for it as a child san of any
+        // parent, which without a reverse index is a full scan — so v1
+        // takes the cheap half: the outgoing max, and the UI shows the
+        // incoming count from the edge it clicked).
+        let max_out: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(games) FROM move_tree WHERE node = ?1",
+                rusqlite::params![node],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("library: tree node games: {}", e))?;
+        Ok(max_out.unwrap_or(0))
+    }
+
+    /// Wipe the whole tree (the builder's "Rebuild" path — the counts are
+    /// derived data; the games are untouched). Returns the number of edge
+    /// rows removed. Also resets the resume marker, so the next build
+    /// starts from game 1.
+    pub fn clear_move_tree(&mut self) -> Result<usize, String> {
+        if !self.move_tree_ready() {
+            return Ok(0);
+        }
+        let removed = self
+            .conn
+            .execute("DELETE FROM move_tree", [])
+            .map_err(|e| format!("library: clear move_tree: {}", e))?;
+        self.conn
+            .execute("DELETE FROM move_tree_meta WHERE key = 'built_through'", [])
+            .map_err(|e| format!("library: clear move_tree meta: {}", e))?;
+        Ok(removed)
     }
 
     // -- trainer lines (schema v3): spaced repetition over main lines -----
@@ -4057,6 +4444,190 @@ mod tests {
         }
         lib.fts_rebuild_all().expect("re-run the fts phase");
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The v7 `move_tree` (the library-wide move tree, user-signed-off
+    /// 2026-12-30): a synthetic corpus sharing openings exercises the
+    /// builder's determinism, the edge counts, the resume marker, the
+    /// drill-down queries and the rebuild path.
+    #[test]
+    fn move_tree_builder_counts_resume_and_drilldown() {
+        let (mut lib, path) = temp_lib("move_tree");
+
+        // The synthetic corpus: 5 games sharing openings.
+        //   3x  1.e4 e5 2.Nf3 (mainline continues)
+        //   1x  1.e4 e5 2.d4
+        //   1x  1.d4 d5
+        //   1x  1.c4 (a lone first move)
+        // Plus one game with a VARIATION (the mainline is the only thing
+        // counted — v1 scope): 1.e4 e5 2.Nf3 Nc6 (3.Bb5 a6) 4.Ba4 — the
+        // sideline must not add counts anywhere.
+        let games = [
+            "1.e4 e5 2.Nf3 Nc6 3.Bb5 *",
+            "1.e4 e5 2.Nf3 Nf6 *",
+            "1.e4 e5 2.Nf3 d6 *",
+            "1.e4 e5 2.d4 exd4 *",
+            "1.d4 d5 2.c4 *",
+            "1.c4 e5 *",
+            // The variation game (mainline: e4 e5 Nf3 Nc6 Ba4):
+            "1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 (3...Nf6 4.Ba4) 4.Ba4 *",
+        ];
+        for (i, line) in games.iter().enumerate() {
+            let pgn = format!(
+                "[Event \"T{i}\"]\n[White \"W{i}\"]\n[Black \"B{i}\"]\n[Result \"*\"]\n\n{line}\n"
+            );
+            lib.store_game(&pgn, "test").expect("store");
+        }
+        assert_eq!(lib.game_count().expect("count"), games.len());
+
+        // Fresh tree: nothing built.
+        assert_eq!(lib.tree_progress().expect("progress"), (0, games.len()));
+        assert!(lib.tree_children(0).expect("root").is_empty());
+
+        // Fold ONE game directly (the per-game path): the root gains e4.
+        let stored = lib.pgn_of(1).expect("pgn").expect("exists");
+        lib.accumulate_mainline_in_tree(&stored).expect("fold one");
+        let root = lib.tree_children(0).expect("root");
+        assert_eq!(root.len(), 1, "one first move so far");
+        assert_eq!(root[0].san, "e4");
+        assert_eq!(root[0].games, 1);
+        assert_eq!(root[0].ply, 1);
+
+        // The window path (ids 1..=7), one window of 3: durable per
+        // window, resumable via the marker. NOTE: the direct fold above
+        // did NOT advance the marker (only a committed window does — the
+        // marker's meaning is "every game up to here was folded IN A
+        // WINDOW"), so game 1 is folded AGAIN here; its e4-edge count
+        // below reflects that (6 = 5 games + the direct fold).
+        let w1 = lib.tree_games_after(0, 3).expect("window 1");
+        assert_eq!(w1, vec![1, 2, 3], "the work list starts at the marker");
+        lib.tree_fold_window(&w1).expect("fold window 1");
+        assert_eq!(
+            lib.tree_progress().expect("progress"),
+            (3, games.len()),
+            "the marker advanced with the window"
+        );
+        let w2 = lib.tree_games_after(0, 3).expect("window 2");
+        assert_eq!(w2, vec![4, 5, 6], "the next window continues the keyset");
+        lib.tree_fold_window(&w2).expect("fold window 2");
+        let w3 = lib.tree_games_after(0, 3).expect("window 3");
+        assert_eq!(w3, vec![7], "the last game");
+        lib.tree_fold_window(&w3).expect("fold window 3");
+        assert!(lib.tree_is_complete().expect("complete"));
+
+        // The root now partitions the library: e4 x6 (5 games + the
+        // direct fold above), d4 x1, c4 x1.
+        let root = lib.tree_children(0).expect("root");
+        let counts: Vec<(&str, i64)> = root.iter().map(|e| (e.san.as_str(), e.games)).collect();
+        assert_eq!(
+            counts,
+            vec![("e4", 6), ("c4", 1), ("d4", 1)],
+            "ties sort by san ASC"
+        );
+
+        // Drill down: e4 -> {e5: 6} -> {Nf3: 5, d4: 1} -> {Nc6: 3,
+        // Nf6: 1, d6: 1}. Nc6's 3 = game 1 + the variation game's
+        // MAINLINE (…Nc6 Ba4 — its sideline adds nothing anywhere) +
+        // game 1 counted twice by the direct fold + window fold above.
+        let e4 = root.iter().find(|e| e.san == "e4").expect("e4 edge");
+        let e5 = lib.tree_children(e4.node).expect("after e4");
+        assert_eq!(
+            e5.iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("e5", 6)]
+        );
+        let ply3 = lib.tree_children(e5[0].node).expect("after e4 e5");
+        assert_eq!(
+            ply3.iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("Nf3", 5), ("d4", 1)]
+        );
+        let nf3 = ply3.iter().find(|e| e.san == "Nf3").expect("Nf3 edge");
+        let ply4 = lib.tree_children(nf3.node).expect("after 1.e4 e5 2.Nf3");
+        assert_eq!(
+            ply4.iter()
+                .map(|e| (e.san.as_str(), e.games))
+                .collect::<Vec<_>>(),
+            vec![("Nc6", 3), ("Nf6", 1), ("d6", 1)],
+            "the Nf3 continuations, count DESC then san ASC"
+        );
+        // Ply values: the root's edges are ply 1, one deeper each level.
+        assert_eq!(e4.ply, 1);
+        assert_eq!(e5[0].ply, 2);
+        assert_eq!(ply3[0].ply, 3);
+
+        // The node ids are pure derivations — the same line always lands
+        // on the same node, and different lines never collide here.
+        assert_eq!(Library::tree_child_id(0, "e4"), e4.node);
+        assert_ne!(
+            Library::tree_child_id(0, "e4"),
+            Library::tree_child_id(0, "d4")
+        );
+        assert_ne!(
+            Library::tree_child_id(0, "e4"),
+            Library::tree_child_id(1, "e4")
+        );
+
+        // An unknown node answers empty (a branch that never happened).
+        assert!(lib.tree_children(12345).expect("unknown").is_empty());
+
+        // Rebuild: clear wipes the edges AND the marker; the tree is
+        // empty until it is folded again.
+        let removed = lib.clear_move_tree().expect("clear");
+        assert!(removed > 0, "edges were removed");
+        assert_eq!(lib.tree_progress().expect("progress"), (0, games.len()));
+        assert!(lib.tree_children(0).expect("root").is_empty());
+        // The games are untouched (derived data only).
+        assert_eq!(lib.game_count().expect("count"), games.len());
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The v7 migration is ADDITIVE and idempotent: a v6-era database
+    /// (the `evals` era — `move_tree` missing) gains the table on open
+    /// WITHOUT its games changing, and re-opening changes nothing.
+    #[test]
+    fn move_tree_v7_migration_is_additive_and_idempotent() {
+        let path =
+            std::env::temp_dir().join(format!("pgnreader-lib-test-mt7-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // Build a pre-v7 database the OLD way: schema v1 + the games row,
+        // version marker 5 (the SCHEMA_VERSION the v7 bump keeps — the
+        // table add is additive under the same marker, like v6).
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(SCHEMA_V1).expect("v1 schema");
+            conn.execute_batch(SCHEMA_V3).expect("v3 lines");
+            conn.execute_batch(SCHEMA_V4_FTS_CREATE).expect("v4 fts");
+            conn.execute_batch(SCHEMA_V5_POSITIONS)
+                .expect("v5 positions");
+            conn.execute_batch(SCHEMA_V6_EVALS).expect("v6 evals");
+            conn.execute(
+                "INSERT INTO games (id, pgn, imported_at, white, black, result) \
+                 VALUES (1, '[Event \"M\"][White \"A\"][Black \"B\"][Result \"*\"]\\n\\n1.e4 e5 *', \
+                        '2026-01-01T00:00:00Z', 'A', 'B', '*')",
+                [],
+            )
+            .expect("insert game");
+            conn.pragma_update_only_set("user_version", 5)
+                .expect("set version");
+        }
+        {
+            let lib = Library::open_at(&path).expect("migrate");
+            // The table now exists; the game is untouched.
+            assert!(lib.move_tree_ready(), "the v7 table was added on open");
+            assert_eq!(lib.count().expect("count"), 1);
+            assert!(lib.tree_children(0).expect("root").is_empty());
+        }
+        // Re-open: idempotent (IF NOT EXISTS everywhere; no backfill).
+        {
+            let lib = Library::open_at(&path).expect("re-open");
+            assert!(lib.move_tree_ready());
+            assert_eq!(lib.count().expect("count"), 1);
+        }
         std::fs::remove_file(&path).ok();
     }
 }
