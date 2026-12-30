@@ -1105,11 +1105,11 @@ mod tests {
         put(3, 0x9ABC); // siteID
         put(4, (1 << 31) | 0x77); // chess960=1, roundID
         put(5, (2500 << 20) | ((2026u32 << 9) | (12 << 5) | 30)); // elo|date
-        put(6, (2400 << 20) | 0); // blackElo
-        put(7, (84 << 22) | 0); // halfMoves=84
-        put(8, (300 << 15) | 0); // length=300, offset high=0
+        put(6, 2400 << 20); // blackElo
+        put(7, 84 << 22); // halfMoves=84
+        put(8, 300 << 15); // length=300, offset high=0
         put(9, 12345); // offset low
-        put(11, (0 << 16) | 0xB903); // result=0, eco
+        put(11, 0xB903); // result=0, eco
         let e = Si5Entry::decode(&buf);
         assert_eq!(e.white_id, 0x0ABC_DEF0);
         assert_eq!(e.comment_count, 3);
