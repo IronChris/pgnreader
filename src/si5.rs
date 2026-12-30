@@ -114,7 +114,7 @@ pub struct Si5Entry {
 }
 
 impl Si5Entry {
-    fn decode(buf: &[u8; 56]) -> Self {
+    pub(crate) fn decode(buf: &[u8; 56]) -> Self {
         let w = |i: usize| {
             u32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]])
         };
@@ -211,7 +211,8 @@ pub struct Si5Reader {
 
 /// The common-tag table (bytebuf.h `commonTags`): a tag length > 240 in
 /// the blob's tag section encodes `len - 241` as an index into this.
-const COMMON_TAGS: [&str; 10] = [
+/// `pub(crate)` so the writer (si5_writer.rs) emits the same ids.
+pub(crate) const COMMON_TAGS: [&str; 10] = [
     "WhiteCountry", // 241
     "BlackCountry", // 242
     "Annotator",    // 243
@@ -224,7 +225,10 @@ const COMMON_TAGS: [&str; 10] = [
     "SetUp",        // 250
 ];
 
-const MAX_TAG_LEN: u8 = 240;
+/// The longest inline tag NAME the blob format stores (bytebuf.h
+/// `MAX_TAG_LEN`); longer names go through the common-tag table.
+/// `pub(crate)` so the writer (si5_writer.rs) applies the same rule.
+pub(crate) const MAX_TAG_LEN: u8 = 240;
 
 impl Si5Reader {
     /// Open the database from its stem (without extension).
@@ -442,11 +446,46 @@ impl Si5Reader {
         // anchor index) and resumes at the anchor on END_MARKER.
         let mut nodes: Vec<TreeNode> = vec![TreeNode::default()]; // 0 = root
         let mut current = 0usize;
-        // The variation stack: (the node to return to, the anchor index
-        // the variation's first move hangs off).
-        let mut stack: Vec<(usize, usize)> = Vec::new();
+        // Each node's parent (the arena carries children only; the
+        // variation walk needs the anchor's ORIGIN — M's parent — to
+        // attach the variation's first move under, PGN-style).
+        let mut node_parent: Vec<Option<usize>> = vec![None];
+        // The state snapshots (the reference's MoveBackup/MoveForward,
+        // materialised): the FULL game state — position (as a Setup),
+        // side, simulated lists, counts — BEFORE each played move. A
+        // variation following M replays from M's ORIGIN (the wire shape
+        // is the reference's movetree.h varChild chain: `M START v1...
+        // END START v2... END` — the variation hangs off the move it
+        // REPLACES): START unwinds the snapshots down to the anchor's
+        // parent and rewinds the position there; END restores the
+        // post-M state (the mainline resumes at M's landing —
+        // MoveExitVariation + MoveForward). The stack is O(game depth),
+        // the same cost the reference pays (its CurrentPos is a full
+        // Position copy per MoveBackup).
+        #[derive(Clone)]
+        struct Snap {
+            setup: shakmaty::Setup,
+            side: Color,
+            lists: [[(Square, Role); 16]; 2],
+            counts: [usize; 2],
+        }
+        let mut snapshots: Vec<Snap> = Vec::new();
+        // The variation stack: (the anchor's parent node, the anchor
+        // node M, the snapshot depth at M's origin, the POST-M state).
+        // START restores the snapshot at the depth (M's origin); END
+        // restores the post-M state (the mainline resumes at M's
+        // landing — MoveExitVariation + MoveForward).
+        let mut var_stack: Vec<(usize, usize, usize, Snap)> = Vec::new();
         let mut comment_marks: Vec<usize> = Vec::new();
         let mut move_index = 0usize;
+        // The mainline chain, recorded DURING the walk (the reference's
+        // nextMoveInPGN): a depth-0 move's mainline successor is the
+        // next depth-0 move; after a depth-0 variation's END_MARKER the
+        // mainline resumes at the anchor M, so the next depth-0 move
+        // links from M. `mainline_prev` is the node the next depth-0
+        // move links from (None = the root).
+        let mut mainline: Vec<Option<usize>> = vec![None];
+        let mut mainline_prev: Option<usize> = None;
 
         loop {
             let b = *blob.get(cur).ok_or(Si5Error::Truncated)?;
@@ -467,20 +506,64 @@ impl Si5Reader {
                         comment_marks.push(move_index);
                     }
                     13 => {
-                        // start variation: save (the node to return to,
-                        // the anchor the variation hangs off); `current`
-                        // moves to the anchor so the variation's first
-                        // move attaches there as an extra child. The
-                        // anchor is the LAST CHILD of the current node
-                        // (the move the variation replaces) — a usize.
-                        let anchor = nodes[current].children.last().copied().unwrap_or(current);
-                        stack.push((current, anchor));
-                        current = anchor;
+                        // start variation (the reference's
+                        // AddVariation + the movetree.h varChild chain):
+                        // the anchor is the move just played (M =
+                        // `current`); the variation replays from M's
+                        // ORIGIN and its first move attaches under M's
+                        // PARENT as an extra child (PGN semantics: the
+                        // variation REPLACES M — board.rs extend_line's
+                        // attach rule; the reference's graph: "1.d4
+                        // (1.e4 ...) 1...d5" files 1.e4 under d4's
+                        // origin). The position rewinds to M's origin —
+                        // the snapshot pushed before M — and the
+                        // simulated lists are rebuilt from the rewound
+                        // board (the lists are a pure function of the
+                        // position; a rebuild is exact and cheap).
+                        let m_node = current;
+                        let parent = node_parent[m_node].unwrap_or(0);
+                        // snapshots[depth] is M's PRE-move state (the
+                        // snapshot pushed before M was played) — the
+                        // variation's origin.
+                        let depth = snapshots.len().saturating_sub(1);
+                        // The POST-M state: the walk's state right now
+                        // (M was just played; the dive has not started).
+                        let post_m = Snap {
+                            setup: pos.to_setup(shakmaty::EnPassantMode::Legal),
+                            side,
+                            lists,
+                            counts,
+                        };
+                        var_stack.push((parent, m_node, depth, post_m));
+                        if let Some(snap) = snapshots.get(depth) {
+                            pos.clone_from(&Chess::from_setup_unchecked(
+                                snap.setup.clone(),
+                                castling,
+                            ));
+                            side = snap.side;
+                            lists.clone_from(&snap.lists);
+                            counts.clone_from(&snap.counts);
+                        }
+                        current = parent;
                     }
                     14 => {
-                        // end variation: pop back to the saved node.
-                        if let Some((parent, _)) = stack.pop() {
-                            current = parent;
+                        // end variation (MoveExitVariation +
+                        // MoveForward): the mainline resumes at M's
+                        // landing — the post-M state captured at START
+                        // (the dive left the state somewhere inside the
+                        // variation; the mainline does not follow).
+                        if let Some((_, m_node, _depth, post_m)) = var_stack.pop() {
+                            pos.clone_from(&Chess::from_setup_unchecked(
+                                post_m.setup.clone(),
+                                castling,
+                            ));
+                            side = post_m.side;
+                            lists.clone_from(&post_m.lists);
+                            counts.clone_from(&post_m.counts);
+                            current = m_node;
+                            if var_stack.is_empty() {
+                                mainline_prev = Some(m_node);
+                            }
                         }
                     }
                     15 => break, // end of game
@@ -597,6 +680,16 @@ impl Si5Reader {
             // from_move_and_play_unchecked` omits the suffix entirely —
             // the PGN source carries `+`/`#` (the tutor-SAN lesson).
             let mut san = shakmaty::san::San::from_move(&pos, m).to_string();
+            // The PRE-move snapshot (the variation walk restores it on
+            // a START_MARKER after this move — M's ORIGIN: the position
+            // BEFORE M, so the variation's first move parses against
+            // the position M was played FROM).
+            snapshots.push(Snap {
+                setup: pos.to_setup(shakmaty::EnPassantMode::Legal),
+                side,
+                lists,
+                counts,
+            });
             pos.play_unchecked(m);
             if pos.is_checkmate() {
                 san.push('#');
@@ -669,7 +762,16 @@ impl Si5Reader {
             // first move hangs off the anchor as an extra child, PGN-style).
             let node_idx = nodes.len();
             nodes.push(node);
+            node_parent.push(Some(current));
+            mainline.push(None);
             nodes[current].children.push(node_idx);
+            // The mainline chain (depth 0 only — the walk records it):
+            // this move's mainline predecessor links to it.
+            if var_stack.is_empty() {
+                let prev = mainline_prev.unwrap_or(0);
+                mainline[prev] = Some(node_idx);
+                mainline_prev = Some(node_idx);
+            }
             current = node_idx;
             move_index += 1;
         }
@@ -712,6 +814,7 @@ impl Si5Reader {
         Ok(DecodedGame {
             tags,
             start_fen,
+            mainline,
             arena: nodes,
             comments,
             entry,
@@ -732,13 +835,30 @@ pub struct DecodedGame {
     pub arena: Vec<TreeNode>,
     pub comments: Vec<String>,
     pub entry: Si5Entry,
+    /// The MAINLINE chain recorded during the decode: for every arena
+    /// node, the index of its mainline successor (`None` at the end).
+    /// The wire shape `M START <var> ... END` attaches a variation's
+    /// first move as an EXTRA child of M's origin, so the first-child
+    /// heuristic clobbers the mainline on games WITH variations — the
+    /// decode records the true chain instead (the reference's
+    /// `nextMoveInPGN` walk: after an END_MARKER the mainline resumes
+    /// at the parent's `next`).
+    pub mainline: Vec<Option<usize>>,
 }
 
 impl DecodedGame {
-    /// The MAINLINE SANs in order: from the root, follow the FIRST child
-    /// at every node (the mainline is the first continuation at each
-    /// branch; variations are the later children). For a game without
-    /// variations this is the whole game.
+    /// The MAINLINE SANs in order: from the root, follow the mainline
+    /// child at every node. For a game WITHOUT variations the mainline
+    /// child is the FIRST child (the wire order puts the mainline move
+    /// before any variation's first move). WITH variations the wire
+    /// shape is `M START <var-first-move> ... END M'` — the variation's
+    /// first move is attached under M's origin as an EXTRA child, so
+    /// the mainline continues with M's NEXT sibling... which the arena
+    /// does not carry. The reader therefore records the mainline chain
+    /// during the decode itself (`DecodedGame::mainline`), and this
+    /// method walks that chain; the first-child fallback remains for
+    /// games decoded without the chain (none today — the field is
+    /// always filled).
     pub fn mainline_sans(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut idx = 0usize;
@@ -747,8 +867,14 @@ impl DecodedGame {
             if !node.san.is_empty() {
                 out.push(node.san.clone());
             }
-            match node.children.first() {
-                Some(&next) => idx = next,
+            match self
+                .mainline
+                .get(idx)
+                .copied()
+                .flatten()
+                .or(node.children.first().copied())
+            {
+                Some(next) => idx = next,
                 None => break,
             }
         }
@@ -794,8 +920,14 @@ impl std::error::Error for Si5Error {}
 /// rest in FEN scan order (rank 8 first, fyle ascending) — the
 /// reference's setup order (position.cpp StdStart + AddPiece's king
 /// swap, and bytebuf.h decodeStartBoard's comment for non-standard
-/// starts).
-fn init_lists(lists: &mut [[(Square, Role); 16]; 2], counts: &mut [usize; 2], board: &Board) {
+/// starts). `pub(crate)` so the writer (si5_writer.rs) maintains the
+/// SAME lists the reference's encoder does — the move bytes carry list
+/// indices.
+pub(crate) fn init_lists(
+    lists: &mut [[(Square, Role); 16]; 2],
+    counts: &mut [usize; 2],
+    board: &Board,
+) {
     for (side_idx, side) in [Color::White, Color::Black].into_iter().enumerate() {
         let mut king: Option<Square> = None;
         let mut rest: Vec<(Square, Role)> = Vec::new();

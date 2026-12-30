@@ -10,6 +10,7 @@ mod library;
 mod pgn;
 mod serializer;
 mod si5;
+mod si5_writer;
 mod sound;
 mod tree;
 mod tutor;
