@@ -199,6 +199,33 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless POSITION SEARCH over an SI5 store (Phase 3c): find the games
+    // whose MAINLINE passes through a queried position. SI5 has NO position
+    // index (the SCID model — Scid replays on demand), so this IS replay:
+    // the matsig pre-filter pass over the raw index, then the shakmaty
+    // replay over the survivors. The store is READ-ONLY; no config is read
+    // or written (the stem is the argument) — the isolated discipline.
+    //   --find-position <stem> <fen> [filter-spec]
+    // The optional filter-spec (the 3a filters, comma-separated key=value:
+    // result=1, eco=B9, from=2010, to=2010.12.31, var=1, cmt=1) selects the
+    // replay SUBSET (option 2 — seconds); without it the WHOLE store is
+    // scanned (option 1 — ~5.4 min at 13.5M games).
+    if let Some(pos) = args.iter().position(|a| a == "--find-position") {
+        let stem = args.get(pos + 1).cloned();
+        let fen = args.get(pos + 2).cloned();
+        let filter_spec = args.get(pos + 3).cloned();
+        match (stem, fen) {
+            (Some(stem), Some(fen)) => {
+                find_position_job(&stem, &fen, filter_spec.as_deref());
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --find-position <stem> <fen> [filter-spec]");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless index job (the user-signed-off overnight run, 2026-12-30):
     // runs the SAME job the "📊 Index library" window runs (headers first,
     // then positions) over an EXPLICIT DB path with printed progress.
@@ -1149,6 +1176,187 @@ fn scan_si5_job(stem: &str, limit: Option<u64>) {
     // A decode error is a RECORDED result, not a job failure: the exit
     // code stays 0 and the report is the deliverable (the fixture is
     // READ-ONLY; nothing is fixed).
+}
+
+/// The headless position search (Phase 3c): `--find-position <stem> <fen>
+/// [filter-spec]`. The store is READ-ONLY; no config is touched. The
+/// filter-spec (the 3a filters, comma-separated key=value: result=1,
+/// eco=B9, from=2010, to=2010.12.31, var=1, cmt=1) selects the replay
+/// SUBSET (option 2 — seconds); without it the WHOLE store is scanned
+/// (option 1 — ~5.4 min at 13.5M games).
+fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
+    println!("== pgnreader --find-position ==");
+    println!("stem: {stem}");
+    println!("fen:  {fen}");
+
+    // The query (the Build-2 normalization + the material signature).
+    let query = match si5_position::PositionQuery::new(fen) {
+        Some(q) => q,
+        None => {
+            eprintln!("FIND POSITION FAILED: the FEN does not parse / lacks the identity fields");
+            std::process::exit(1);
+        }
+    };
+    println!("key:  {}", query.key());
+
+    // The store + the optional filter subset.
+    let mut store = match si5_library::Si5Store::open(stem) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("FIND POSITION FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let total = store.count();
+    let filter = match filter_spec {
+        Some(spec) => parse_filter_spec(spec),
+        None => si5_library::Si5Filter::default(),
+    };
+    let indices = store.matching_indices(&filter);
+    println!("games: {total} (replay set: {})", indices.len());
+    if indices.len() as u64 != total {
+        println!(
+            "filter: {filter_spec:?} -> {} of {total} games",
+            indices.len()
+        );
+    }
+
+    // The raw index bytes (the matsig pre-filter reads them directly — the
+    // reader's Si5Entry decodes away finalMatSig + the flags).
+    let index_bytes = match si5_position::read_index_bytes(stem) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("FIND POSITION FAILED: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // The scan: the matsig pre-filter + the replay over the survivors, with
+    // a printed progress tick (the job pattern's headless twin).
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FIND POSITION FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let query_ref = &query;
+    let mut report = si5_position::PositionSearchReport::default();
+    let mut done = 0u64;
+    let set_len = indices.len() as u64;
+    for &n in &indices {
+        // The matsig pre-filter (the raw index record — no blob read).
+        let off = n as usize * 56;
+        let Some(rec) = index_bytes.get(off..off + 56) else {
+            report.index_errors += 1;
+            done += 1;
+            continue;
+        };
+        let mut bytes = [0u8; 56];
+        bytes.copy_from_slice(rec);
+        let raw = si5_position::RawIndex { bytes };
+        if !raw.matsig_reachable(query_ref.matsig()) {
+            report.rejected_by_matsig += 1;
+            done += 1;
+            continue;
+        }
+        // The replay (the blob read + the shakmaty replay).
+        match si5_position::replay_mainline(&mut reader, n, query_ref) {
+            Ok(Some(ply)) => {
+                report.hits.push(si5_position::PositionHit { game: n, ply });
+                report.matched += 1;
+            }
+            Ok(None) => report.no_match += 1,
+            Err(_) => report.corrupt += 1, // the corpus's own damage — skip
+        }
+        done += 1;
+        if done.is_multiple_of(50_000) {
+            let el = t0.elapsed().as_secs_f64();
+            println!(
+                "  progress: {done}/{set_len} games, {el:.1}s, {} hits, {} rejected by matsig",
+                report.hits.len(),
+                report.rejected_by_matsig
+            );
+        }
+    }
+    let el = t0.elapsed().as_secs_f64();
+
+    // The report.
+    println!();
+    println!("== results ==");
+    println!("hits: {}", report.hits.len());
+    for h in report.hits.iter().take(50) {
+        let row = store.row(h.game).ok();
+        let players = row
+            .as_ref()
+            .map(|r| format!("{} vs {}", r.white, r.black))
+            .unwrap_or_else(|| "?".into());
+        println!("  game {} ply {} — {players}", h.game, h.ply);
+    }
+    if report.hits.len() > 50 {
+        println!("  ... and {} more", report.hits.len() - 50);
+    }
+    println!();
+    println!("scanned: {done} of {set_len} games in {el:.1}s");
+    println!(
+        "  matched: {} | no match: {} | rejected by matsig: {} | corrupt: {} | index errors: {}",
+        report.matched,
+        report.no_match,
+        report.rejected_by_matsig,
+        report.corrupt,
+        report.index_errors
+    );
+    if done > 0 {
+        println!("  rate: {:.0} games/s", done as f64 / el.max(1e-9));
+    }
+    // A decode error is a RECORDED result, not a job failure: the exit code
+    // stays 0 and the report is the deliverable (the store is READ-ONLY).
+}
+
+/// Parse the filter-spec (the 3a filters, comma-separated key=value: the
+/// same keys the App's filter row sets — result / eco / from / to / var /
+/// cmt). An unknown key is ignored (the spec is a convenience, not a
+/// contract); a malformed value is ignored too.
+fn parse_filter_spec(spec: &str) -> si5_library::Si5Filter {
+    let mut f = si5_library::Si5Filter::default();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "result" => f.result = val.parse::<u8>().ok(),
+            "eco" => f.eco_prefix = Some(val.to_string()),
+            "from" => f.date_from = Some(pack_date_spec(val)),
+            "to" => f.date_to = Some(pack_date_spec(val)),
+            "var" => f.has_variations = Some(val == "1" || val.eq_ignore_ascii_case("true")),
+            "cmt" => f.has_comments = Some(val == "1" || val.eq_ignore_ascii_case("true")),
+            _ => {}
+        }
+    }
+    f
+}
+
+/// The packed date (year<<9 | month<<5 | day) from "YYYY" / "YYYY.MM" /
+/// "YYYY.MM.DD" (the same shape the App's UI maps to; si5_library's
+/// date bounds are the packed form).
+fn pack_date_spec(s: &str) -> u32 {
+    let mut it = s.splitn(3, '.');
+    let num = |p: Option<&str>| -> u32 {
+        p.and_then(|x| x.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(0xFF_FFFF)
+    };
+    let y = num(it.next());
+    let m = num(it.next());
+    let d = num(it.next());
+    (y << 9) | (m << 5) | d
 }
 
 fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {

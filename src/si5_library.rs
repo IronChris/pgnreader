@@ -170,6 +170,27 @@ impl Si5Store {
         self.n
     }
 
+    /// The indices of every game matching the filter (an index scan — no
+    /// blob reads; seconds at corpus scale). The position search's
+    /// filtered-subset path (Phase 3c option 2) feeds these to the replay:
+    /// the 3a filters select the replay set, and a filtered subset is
+    /// thousands of games = seconds. An empty filter returns `0..n`.
+    pub fn matching_indices(&mut self, f: &Si5Filter) -> Vec<u64> {
+        if f.is_empty() {
+            return (0..self.n).collect();
+        }
+        let mut out = Vec::new();
+        for n in 0..self.n {
+            if let Ok(entry) = self.reader.entry(n) {
+                let eco = eco_string(entry.eco);
+                if f.matches(&entry, eco.as_deref()) {
+                    out.push(n);
+                }
+            }
+        }
+        out
+    }
+
     /// One row by index (the namebase resolves the ids; NO blob read).
     pub fn row(&mut self, n: u64) -> Result<Si5Row, String> {
         let entry = self
@@ -706,6 +727,35 @@ mod tests {
         f.result = Some(9); // no such result
         assert_eq!(store.filter_count(&f), 0);
         assert!(store.page_filtered(&f, 0, 10).is_empty());
+
+        // matching_indices (the position search's filtered-subset path):
+        // an empty filter returns 0..n; a result filter returns exactly the
+        // games with that result (the same set filter_count counts).
+        let mut store2 = Si5Store::open(&stem).expect("reopen");
+        let all = store2.matching_indices(&Si5Filter::default());
+        assert_eq!(all.len(), games.len());
+        assert_eq!(all.first(), Some(&0));
+        assert_eq!(all.last(), Some(&(games.len() as u64 - 1)));
+        // A result filter: the indices match the rows' results.
+        let rf = Si5Filter {
+            result: Some(1),
+            ..Default::default()
+        };
+        let idx = store2.matching_indices(&rf);
+        assert_eq!(idx.len() as u64, store2.filter_count(&rf));
+        for &n in &idx {
+            let row = store2.row(n).expect("row");
+            assert_eq!(
+                row.result, "1-0",
+                "the result filter matches only white wins"
+            );
+        }
+        // A filter that matches nothing returns empty.
+        let nf = Si5Filter {
+            result: Some(9),
+            ..Default::default()
+        };
+        assert!(store2.matching_indices(&nf).is_empty());
 
         // The name search: a known player resolves.
         let white0 = games[0].white().to_string();
