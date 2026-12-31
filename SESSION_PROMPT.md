@@ -73,9 +73,19 @@ the user's word — do NOT re-offer unprompted):
   return) recovers it FULLY — 62.6s / 215,272 games/s, marginally faster
   than v1, hit set identical. Tests 215 -> 218. Full record: handoff.md's
   v2 entries.**
-- **The persisted position sidecar** (BURIED by this session's sign-off —
-  every measurement argues against it: 33-116 GB for a whole-corpus scan
-  that is now 60-157s with the pre-filter).
+- ~~The persisted position sidecar~~ — **DONE 2026-12-31 ~21:20 (the user
+  un-buried it: "33 gb is to much, go with the subset" + the all-leans
+  sign-off). The SUBSET position sidecar landed as four commits
+  (`63474f5` core, `74fb1b2` CLI, `b1cb907` App, `0dfbfab` docs): a
+  persisted position index over a FILTERED SUBSET (`<stem>.<name>.
+  si5posindex`), built once per named filter, queried by binary search in
+  MILLISECONDS. The whole-corpus 33 GB version stays BURIED. THE REAL-STORE
+  MEASUREMENT: the eco=B9 subset (312,940 games) -> 24,508,840 positions in
+  31.8s, sidecar 1.6 GB, query 1.e4 -> 311,303 hits in 0.002s (~1000x faster
+  than the replay scan's ~2.9s). THE SIZE FINDING (recorded honestly): the
+  design's 100 MB - 1 GB band was OPTIMISTIC — a whole ECO letter runs ~1.6
+  GB; the band holds for SMALLER subsets (a date decade ~120 MB). Tests 218
+  -> 225. Full record: docs/si5-posindex-sidecar.md + handoff.md.**
 - ~~The pseudo-but-illegal-ep position-search finding~~ — **CLOSED AS MOOT
   2026-12-31 ~19:10: RETRACTED — it was the agent's bad FENs, not a bug.
   A probe against shakmaty 0.31 shows a non-representable ep square is
