@@ -12,6 +12,7 @@ mod serializer;
 mod si5;
 mod si5_import;
 mod si5_library;
+mod si5_wordindex;
 mod si5_writer;
 mod sound;
 mod tree;
@@ -116,6 +117,27 @@ fn main() -> eframe::Result<()> {
             }
             None => {
                 eprintln!("usage: --verify-si5 <stem> [pgn] [count]");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Headless word-search index build (Phase 3b): the FAST build over a
+    // store's namebase text (Event / Site / White / Black / Round — no blob
+    // read), written to the `<stem>.si5wordindex` sidecar. The store is
+    // READ-ONLY (the index is a separate derived sidecar; the SI5 triple is
+    // never touched). No config is read or written (the stem is the
+    // argument) — the isolated discipline.
+    //   --build-wordindex <stem>
+    if let Some(pos) = args.iter().position(|a| a == "--build-wordindex") {
+        let stem = args.get(pos + 1).cloned();
+        match stem {
+            Some(stem) => {
+                build_wordindex_job(&stem);
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --build-wordindex <stem>");
                 std::process::exit(2);
             }
         }
@@ -410,6 +432,59 @@ fn import_si5_job(pgn: &std::path::Path, stem: &str) {
         }
         Err(e) => {
             eprintln!("IMPORT FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The headless word-search index build (`--build-wordindex <stem>`):
+/// the FAST build (the namebase text only — no blob read) over the store,
+/// written to the `<stem>.si5wordindex` sidecar. The store is READ-ONLY
+/// (the index is a separate derived sidecar; the SI5 triple is never
+/// touched). Prints the progress + the term/posting counts. Exit 0 = built,
+/// 1 = failed.
+fn build_wordindex_job(stem: &str) {
+    println!("== pgnreader --build-wordindex ==");
+    println!("stem: {stem}");
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("BUILD FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let n = reader.game_count();
+    println!("games: {n}");
+    let (tx, rx) = std::sync::mpsc::channel::<u64>();
+    // The progress printer on a thread (the build job's pattern).
+    let handle = std::thread::spawn(move || {
+        let mut last = 0u64;
+        while let Ok(done) = rx.recv() {
+            if done != last {
+                println!("  ... {done}/{n} games indexed");
+                last = done;
+            }
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let result = si5_wordindex::build_fast(&mut reader, stem, Some(tx));
+    let _ = handle.join();
+    match result {
+        Ok(idx) => {
+            let secs = t0.elapsed().as_secs_f64();
+            let postings: u64 = idx.terms.values().map(|v| v.len() as u64).sum();
+            println!(
+                "WORDINDEX: {} terms, {} postings, built for {} games in {:.1}s => {:.0} games/s",
+                idx.terms.len(),
+                postings,
+                idx.built_for_games,
+                secs,
+                idx.built_for_games as f64 / secs.max(1e-9)
+            );
+            println!("sidecar: {}", si5_wordindex::wordindex_path(stem).display());
+        }
+        Err(e) => {
+            eprintln!("BUILD FAILED: {e}");
             std::process::exit(1);
         }
     }
