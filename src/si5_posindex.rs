@@ -204,14 +204,22 @@ pub fn build_posindex(
     let mut all: Vec<PosEntry> = Vec::new();
     let total = subset.len() as u64;
     let mut done = 0u64;
+    // The corrupt-game skip (the replay engine's discipline — the corpus
+    // carries ~0.05% damage): a game that cannot be decoded / replayed is
+    // SKIPPED + COUNTED, never fatal — one corrupt game must not abort a
+    // corpus-scale build (the real-store measurement caught this: an
+    // eco=B9 build died on game 204076's "piece index 0 not on the board").
+    let mut corrupt = 0u64;
     for &game in subset {
-        let d = reader
-            .read_game(game)
-            .map_err(|e| format!("read {game}: {e}"))?;
-        let mut positions: Vec<(String, u32)> = Vec::new();
-        emit_all_positions(&d, &mut positions);
-        for (key, ply) in positions {
-            all.push(PosEntry { key, game, ply });
+        match reader.read_game(game) {
+            Ok(d) => {
+                let mut positions: Vec<(String, u32)> = Vec::new();
+                emit_all_positions(&d, &mut positions);
+                for (key, ply) in positions {
+                    all.push(PosEntry { key, game, ply });
+                }
+            }
+            Err(_) => corrupt += 1, // the corpus's own damage — skip + count
         }
         done += 1;
         if let Some(p) = progress {
@@ -222,6 +230,9 @@ pub fn build_posindex(
     }
     if let Some(p) = progress {
         p(done, total);
+    }
+    if corrupt > 0 {
+        eprintln!("posindex: skipped {corrupt} corrupt game(s) (the corpus's own damage)");
     }
     // The sort: (key, game, ply) — the query's binary-search order.
     all.sort_by(|a, b| {
@@ -443,6 +454,63 @@ mod tests {
             "an absent position hits nothing"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The corrupt-game skip (the real-store measurement caught it: a build
+    /// over a subset containing a corrupt game must SKIP + COUNT it, never
+    /// abort — the replay engine's discipline). A synthetic store with a
+    /// corrupt game (a smashed blob) still builds the GOOD games' positions.
+    #[test]
+    fn build_skips_corrupt_games() {
+        // Two good games (the build must collect their positions).
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 *\n\n\
+                    [Event \"T2\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. d4 d5 2. c4 *\n\n";
+        let dir = unique_test_dir("corrupt-skip");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        // Smash game 1's blob (the .sg5 at its offset) to make it corrupt —
+        // the same discipline as the patch test's blob smash (hit the
+        // TAG-LENGTH byte at the blob's start; the blob begins with the
+        // 0-terminated extra-tag section, NOT moves).
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let entry = reader.entry(1).expect("entry 1");
+        let off = entry.offset as usize;
+        // The .sg5: overwrite the first bytes of game 1's blob with 0xFF (the
+        // extra-tag length becomes huge -> the decode fails).
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("{stem}.sg5"))
+                .expect("open sg5");
+            f.seek(SeekFrom::Start(off as u64)).expect("seek");
+            f.write_all(&[0xFF; 16]).expect("smash");
+        }
+        drop(reader);
+        // The build must NOT abort: it skips the corrupt game 1 and builds
+        // game 0's positions.
+        let mut reader = Si5Reader::open(&stem).expect("open2");
+        let mut store = Si5Store::open(&stem).expect("store");
+        let filter = Si5Filter::default();
+        let subset = store.matching_indices(&filter);
+        let idx = build_posindex(&mut reader, store.count(), &filter, &subset, None, 0)
+            .expect("the build survives a corrupt game");
+        // Game 0's positions are present (1.e4 at ply 1); game 1's are not.
+        let e4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        let hits = idx.query_fen(e4);
+        assert!(
+            hits.contains(&(0, 1)),
+            "game 0's position survived the corrupt skip: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|(g, _)| *g == 1),
+            "the corrupt game 1 contributed nothing"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
