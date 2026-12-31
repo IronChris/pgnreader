@@ -1209,7 +1209,7 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
     };
     let total = store.count();
     let filter = match filter_spec {
-        Some(spec) => parse_filter_spec(spec),
+        Some(spec) => si5_library::parse_filter_spec(spec),
         None => si5_library::Si5Filter::default(),
     };
     let indices = store.matching_indices(&filter);
@@ -1312,51 +1312,6 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
     }
     // A decode error is a RECORDED result, not a job failure: the exit code
     // stays 0 and the report is the deliverable (the store is READ-ONLY).
-}
-
-/// Parse the filter-spec (the 3a filters, comma-separated key=value: the
-/// same keys the App's filter row sets — result / eco / from / to / var /
-/// cmt). An unknown key is ignored (the spec is a convenience, not a
-/// contract); a malformed value is ignored too.
-fn parse_filter_spec(spec: &str) -> si5_library::Si5Filter {
-    let mut f = si5_library::Si5Filter::default();
-    for part in spec.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let Some((key, val)) = part.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        match key {
-            "result" => f.result = val.parse::<u8>().ok(),
-            "eco" => f.eco_prefix = Some(val.to_string()),
-            "from" => f.date_from = Some(pack_date_spec(val)),
-            "to" => f.date_to = Some(pack_date_spec(val)),
-            "var" => f.has_variations = Some(val == "1" || val.eq_ignore_ascii_case("true")),
-            "cmt" => f.has_comments = Some(val == "1" || val.eq_ignore_ascii_case("true")),
-            _ => {}
-        }
-    }
-    f
-}
-
-/// The packed date (year<<9 | month<<5 | day) from "YYYY" / "YYYY.MM" /
-/// "YYYY.MM.DD" (the same shape the App's UI maps to; si5_library's
-/// date bounds are the packed form).
-fn pack_date_spec(s: &str) -> u32 {
-    let mut it = s.splitn(3, '.');
-    let num = |p: Option<&str>| -> u32 {
-        p.and_then(|x| x.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(0xFF_FFFF)
-    };
-    let y = num(it.next());
-    let m = num(it.next());
-    let d = num(it.next());
-    (y << 9) | (m << 5) | d
 }
 
 fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {

@@ -557,6 +557,47 @@ pub struct App {
     si5_wordindex_done: u64,
     /// The word-index build's mode this run ("fast" / "full").
     si5_wordindex_mode: String,
+    /// The SI5 position-search job's progress channel (Phase 3c, commit 3:
+    /// "🔍 Position search… (SI5 corpus)" — the tree/index job pattern: own
+    /// thread, own channel, the frame-loop poll, `catch_unwind`). `None`
+    /// when no search runs. The scan is the matsig pre-filter + the replay
+    /// over the survivors; a filtered subset is seconds, the whole store is
+    /// ~5.4 min at 13.5M games (the progress window makes the wait
+    /// bearable; results stream in).
+    si5_pos_rx: Option<std::sync::mpsc::Receiver<PositionSearchMsg>>,
+    /// Whether a position-search worker is running (the status metric).
+    si5_pos_worker: Option<bool>,
+    /// The position search's start instant (the elapsed readout).
+    si5_pos_started: Option<std::time::Instant>,
+    /// The position search's games-done count this run (the progress
+    /// window's readout).
+    si5_pos_done: u64,
+    /// The position search's replay-set size this run (the progress
+    /// window's denominator).
+    si5_pos_total: u64,
+    /// The "🔍 Position search… (SI5 corpus)" window is open.
+    si5_pos_open: bool,
+    /// The SI5 position search's FEN box.
+    si5_pos_fen: String,
+    /// The SI5 position search's filter-spec box (the 3a filters,
+    /// comma-separated key=value — the same keys the SI5 filter row sets;
+    /// empty = scan the whole store).
+    si5_pos_filter: String,
+    /// The SI5 position search's hits (game index + ply + the row's
+    /// players/result for the list), filled when a search completes.
+    si5_pos_hits: Vec<crate::si5_position::PositionHit>,
+    /// The SI5 position search's hit rows (the player/result labels, parallel
+    /// to `si5_pos_hits` — resolved from the store when the search ends).
+    si5_pos_hit_rows: Vec<crate::si5_library::Si5Row>,
+    /// The SI5 position search's error (a bad FEN / an open failure).
+    si5_pos_error: Option<String>,
+    /// The SI5 position search's report counters (the completed scan's
+    /// matched / no-match / rejected / corrupt — the status readout).
+    si5_pos_report: Option<crate::si5_position::PositionSearchReport>,
+    /// A pending SI5 position-search hit jump: (the game index, the ply) —
+    /// consumed by the frame loop after the window closure (the board
+    /// borrow discipline — the same pattern as `position_jump_pending`).
+    si5_pos_jump_pending: Option<(u64, u32)>,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1100,6 +1141,19 @@ impl App {
             si5_wordindex_started: None,
             si5_wordindex_done: 0,
             si5_wordindex_mode: String::new(),
+            si5_pos_rx: None,
+            si5_pos_worker: None,
+            si5_pos_started: None,
+            si5_pos_done: 0,
+            si5_pos_total: 0,
+            si5_pos_open: false,
+            si5_pos_fen: String::new(),
+            si5_pos_filter: String::new(),
+            si5_pos_hits: Vec::new(),
+            si5_pos_hit_rows: Vec::new(),
+            si5_pos_error: None,
+            si5_pos_report: None,
+            si5_pos_jump_pending: None,
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -3287,6 +3341,12 @@ impl App {
             self.poll_si5_wordindex_build();
             ctx.request_repaint();
         }
+        // The SI5 position-search job's progress (Phase 3c, commit 3): poll
+        // the worker's channel every frame while it runs (the same pattern).
+        if self.si5_pos_rx.is_some() {
+            self.poll_si5_position_search();
+            ctx.request_repaint();
+        }
         // The "📊 Index library" job's progress (the import/indexing
         // split): poll the worker's channel every frame while it runs.
         if self.index_rx.is_some() {
@@ -3605,6 +3665,9 @@ impl App {
         self.trainer_stats_window(ctx);
         // The Find-position window (Build 2 of the database upgrade).
         self.position_search_window(ctx);
+        // The SI5 position-search window (Phase 3c: the corpus position
+        // search — the replay over the SI5 store, the job pattern).
+        self.si5_position_search_window(ctx);
         // The Analyze-library window (Build 3: the eval farm).
         self.farm_window(ctx);
         // The Deep-search window (Build 3: the eval threshold query).
@@ -3694,6 +3757,7 @@ impl App {
                 let mut si5_export_clicked = false;
                 let mut si5_wordindex_fast_clicked = false;
                 let mut si5_wordindex_full_clicked = false;
+                let mut si5_pos_search_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
@@ -3794,6 +3858,27 @@ impl App {
                             .clicked()
                         {
                             si5_wordindex_full_clicked = true;
+                            ui.close_menu();
+                        }
+                        // Phase 3c (the sign-off's answer 2): the SI5 corpus
+                        // position search — a DEDICATED window (Build 2's
+                        // shape: the FEN box + the current-position pre-fill
+                        // + the filter row + the progress readout). The search
+                        // IS replay (SI5 has no position index): a filtered
+                        // subset is seconds, the whole store ~5.4 min at
+                        // 13.5M games (the progress readout makes it
+                        // bearable).
+                        if ui
+                            .button("🔍 Position search… (SI5 corpus)")
+                            .on_hover_text(
+                                "Find corpus games whose mainline reaches a position \n\
+                                 (paste a FEN or use the current board position). The search \n\
+                                 IS replay — a filtered subset is seconds; the whole store is \n\
+                                 minutes at corpus scale.",
+                            )
+                            .clicked()
+                        {
+                            si5_pos_search_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -3947,6 +4032,15 @@ impl App {
                 }
                 if si5_wordindex_full_clicked {
                     self.start_si5_wordindex_build(true);
+                }
+                if si5_pos_search_clicked {
+                    // Pre-fill the box with the CURRENT board position when
+                    // one is loaded (the common case: "where else did this
+                    // position occur?"); an empty box otherwise.
+                    if let Some(board) = self.board.as_ref() {
+                        self.si5_pos_fen = board.fen();
+                    }
+                    self.si5_pos_open = true;
                 }
                 if stats_clicked {
                     self.trainer_stats_open = true;
@@ -4389,6 +4483,155 @@ impl App {
         // borrow inside `show` cannot conflict.
         if let Some((game_id, fen)) = self.position_jump_pending.take() {
             self.load_and_jump_to_position(game_id, &fen);
+        }
+    }
+
+    /// The "🔍 Position search… (SI5 corpus)" window (Phase 3c, commit 3):
+    /// exact-position search over the OPEN SI5 corpus store. SI5 has NO
+    /// position index (the SCID model), so the search IS replay — the matsig
+    /// pre-filter + the shakmaty replay over the survivors, on a worker
+    /// thread (the job pattern). The FEN box is pre-filled with the CURRENT
+    /// board position when the menu entry opens it; the filter-spec box
+    /// (the 3a filters, comma-separated key=value) selects the replay SUBSET
+    /// (seconds) — an empty spec scans the WHOLE store (~5.4 min at 13.5M
+    /// games, the progress readout makes the wait bearable). A result row
+    /// loads that game and jumps the board to the matched ply (the jump is
+    /// consumed by the frame loop after the window closure — the board
+    /// borrow discipline, the Build-2 pattern).
+    fn si5_position_search_window(&mut self, ctx: &egui::Context) {
+        if !self.si5_pos_open {
+            return;
+        }
+        let mut close = false;
+        let mut do_search = false;
+        let mut use_current = false;
+        let mut jump: Option<(u64, u32)> = None;
+        egui::Window::new("Position search (SI5 corpus)")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if self.si5_store.is_none() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 80, 60),
+                        "No SI5 store open — open one first (📂 File → 📚 Open SI5 library…).",
+                    );
+                } else {
+                    ui.label("Corpus games whose mainline reaches this position:");
+                    let resp = egui::TextEdit::singleline(&mut self.si5_pos_fen)
+                        .hint_text("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+                        .desired_width(420.0)
+                        .show(ui);
+                    // Enter in the box runs the search (the natural gesture).
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) && resp.response.has_focus() {
+                        do_search = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Use current position")
+                            .on_hover_text("Fill the box with the board's current FEN")
+                            .clicked()
+                        {
+                            use_current = true;
+                        }
+                        if ui.button("Search").clicked() {
+                            do_search = true;
+                        }
+                    });
+                    // The filter-spec box (the 3a filters — the same keys the
+                    // SI5 filter row sets). Empty = scan the whole store.
+                    let filter_resp = egui::TextEdit::singleline(&mut self.si5_pos_filter)
+                        .hint_text("filter (optional): result=1, eco=B9, from=2010, to=2010.12.31, var=1, cmt=1")
+                        .desired_width(420.0)
+                        .show(ui);
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) && filter_resp.response.has_focus() {
+                        do_search = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Filter (optional — empty scans everything): ");
+                    });
+                    if let Some(err) = &self.si5_pos_error {
+                        ui.colored_label(egui::Color32::from_rgb(220, 80, 60), err);
+                    }
+                    // The progress readout while a search runs.
+                    if self.si5_pos_worker.is_some() {
+                        ui.add_space(4.0);
+                        ui.spinner();
+                        ui.label(format!(
+                            "Scanning {} / {} game(s) …",
+                            self.si5_pos_done, self.si5_pos_total
+                        ));
+                    }
+                    // The results.
+                    if !self.si5_pos_hits.is_empty() {
+                        ui.add_space(6.0);
+                        ui.strong(format!(
+                            "{} game(s) reach this position:",
+                            self.si5_pos_hits.len()
+                        ));
+                        if let Some(r) = &self.si5_pos_report {
+                            ui.label(format!(
+                                "scanned {} | matched {} | no match {} | rejected by matsig {} | corrupt {}",
+                                r.matched + r.no_match + r.corrupt,
+                                r.matched,
+                                r.no_match,
+                                r.rejected_by_matsig,
+                                r.corrupt
+                            ));
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (hit, row) in
+                                    self.si5_pos_hits.iter().zip(self.si5_pos_hit_rows.iter())
+                                {
+                                    let label = format!(
+                                        "{} – {} {}  (ply {})",
+                                        row.white, row.black, row.result, hit.ply
+                                    );
+                                    if ui
+                                        .button(label)
+                                        .on_hover_text("Load this game and jump to the position")
+                                        .clicked()
+                                    {
+                                        jump = Some((hit.game, hit.ply));
+                                        close = true;
+                                    }
+                                }
+                            });
+                    } else if let Some(r) = &self.si5_pos_report {
+                        ui.add_space(6.0);
+                        ui.label(format!(
+                            "No game reaches this position (scanned {}; {} rejected by matsig, {} corrupt).",
+                            r.matched + r.no_match + r.corrupt, r.rejected_by_matsig, r.corrupt
+                        ));
+                    }
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if use_current {
+            if let Some(board) = self.board.as_ref() {
+                self.si5_pos_fen = board.fen();
+            } else {
+                self.si5_pos_error = Some("No board loaded — open a game first.".to_string());
+            }
+        }
+        if do_search {
+            self.start_si5_position_search();
+        }
+        if let Some((game_index, ply)) = jump {
+            self.si5_pos_jump_pending = Some((game_index, ply));
+        }
+        if close {
+            self.si5_pos_open = false;
+        }
+        // The jump is consumed HERE (after the window closure) so the board
+        // borrow inside `show` cannot conflict.
+        if let Some((game_index, ply)) = self.si5_pos_jump_pending.take() {
+            self.load_and_jump_si5_to_ply(game_index, ply);
         }
     }
 
@@ -6437,6 +6680,353 @@ impl App {
         }
     }
 
+    // -- Phase 3c: the SI5 position-search job ("🔍 Position search…") ----
+
+    /// Start the SI5 position search (Phase 3c, commit 3): the matsig
+    /// pre-filter + the replay over the survivors, on a worker thread (the
+    /// tree/index job pattern — own thread, own channel, the frame-loop
+    /// poll, `catch_unwind`). The filter-spec (the 3a filters,
+    /// comma-separated key=value) selects the replay SUBSET (option 2 —
+    /// seconds); an empty spec scans the WHOLE store (option 1 — ~5.4 min
+    /// at 13.5M games, the progress window makes the wait bearable). The
+    /// store is READ-ONLY; no config is touched.
+    fn start_si5_position_search(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Position search: no SI5 store open.".to_string();
+            return;
+        };
+        if self.si5_pos_worker.is_some() {
+            self.status = "A position search is already running.".to_string();
+            return;
+        }
+        let fen = self.si5_pos_fen.trim().to_string();
+        if fen.is_empty() {
+            self.si5_pos_error = Some("Paste a FEN (or use the current position).".to_string());
+            return;
+        }
+        let query = match crate::si5_position::PositionQuery::new(&fen) {
+            Some(q) => q,
+            None => {
+                self.si5_pos_error =
+                    Some("The FEN does not parse / lacks the identity fields.".to_string());
+                return;
+            }
+        };
+        // The filter spec -> the replay subset (the 3a filters). An empty
+        // spec = the whole store.
+        let filter_spec = self.si5_pos_filter.trim().to_string();
+        let filter = if filter_spec.is_empty() {
+            crate::si5_library::Si5Filter::default()
+        } else {
+            crate::si5_library::parse_filter_spec(&filter_spec)
+        };
+        // The replay set: the filtered indices (the index scan — seconds at
+        // corpus scale). Resolved HERE (the App thread) so the worker only
+        // carries the scan itself.
+        let indices = match self.si5_store.as_mut() {
+            Some(store) => store.matching_indices(&filter),
+            None => Vec::new(),
+        };
+        if indices.is_empty() {
+            self.si5_pos_error = Some("The filter matches no games.".to_string());
+            return;
+        }
+        self.si5_pos_error = None;
+        self.si5_pos_hits.clear();
+        self.si5_pos_hit_rows.clear();
+        self.si5_pos_report = None;
+
+        // ONE channel the App polls: the worker's ticks relay through as
+        // PositionSearchMsg::Tick; the result lands as Done/Failed.
+        let (tx, rx) = std::sync::mpsc::channel::<PositionSearchMsg>();
+        let stem_owned = stem.clone();
+        let indices_owned = indices.clone();
+        // The worker: the scan runs here (its ticks go to tx, its result to
+        // tx as Done). `catch_unwind` so a panic is REPORTED, never a
+        // silent channel disconnect (the worker-crash fix).
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reader = match crate::si5::Si5Reader::open(&stem_owned) {
+                    Ok(r) => r,
+                    Err(e) => return Err(format!("open {stem_owned}: {e}")),
+                };
+                let index_bytes = match crate::si5_position::read_index_bytes(&stem_owned) {
+                    Ok(b) => b,
+                    Err(e) => return Err(e),
+                };
+                let mut report = crate::si5_position::PositionSearchReport::default();
+                let mut done = 0u64;
+                for &n in &indices_owned {
+                    // The matsig pre-filter (the raw index record — no blob).
+                    let off = n as usize * 56;
+                    let Some(rec) = index_bytes.get(off..off + 56) else {
+                        report.index_errors += 1;
+                        done += 1;
+                        continue;
+                    };
+                    let mut bytes = [0u8; 56];
+                    bytes.copy_from_slice(rec);
+                    let raw = crate::si5_position::RawIndex { bytes };
+                    if !raw.matsig_reachable(query.matsig()) {
+                        report.rejected_by_matsig += 1;
+                        done += 1;
+                        continue;
+                    }
+                    // The replay (the blob read + the shakmaty replay).
+                    match crate::si5_position::replay_mainline(&mut reader, n, &query) {
+                        Ok(Some(ply)) => {
+                            report
+                                .hits
+                                .push(crate::si5_position::PositionHit { game: n, ply });
+                            report.matched += 1;
+                        }
+                        Ok(None) => report.no_match += 1,
+                        Err(_) => report.corrupt += 1, // the corpus's own damage
+                    }
+                    done += 1;
+                    if done.is_multiple_of(20_000)
+                        && tx.send(PositionSearchMsg::Tick(done)).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(report)
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(payload) => Err(format!(
+                    "the position-search worker panicked: {}",
+                    panic_message(&*payload)
+                )),
+            };
+            match out {
+                Ok(report) => {
+                    let _ = tx.send(PositionSearchMsg::Done(report));
+                }
+                Err(e) => {
+                    let _ = tx.send(PositionSearchMsg::Failed(e));
+                }
+            }
+        });
+        self.si5_pos_rx = Some(rx);
+        self.si5_pos_worker = Some(true);
+        self.si5_pos_started = Some(std::time::Instant::now());
+        self.si5_pos_done = 0;
+        self.si5_pos_total = indices.len() as u64;
+        self.status = format!("Position search: scanning {} game(s) …", self.si5_pos_total);
+    }
+
+    /// Run the SI5 position search SYNCHRONOUSLY (the tests' path): the same
+    /// scan on the calling thread — deterministic, no channel to race (the
+    /// `build_si5_wordindex_sync` pattern). Fills the hits + the report.
+    fn run_si5_position_search_sync(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Position search: no SI5 store open.".to_string();
+            return;
+        };
+        let fen = self.si5_pos_fen.trim().to_string();
+        if fen.is_empty() {
+            self.si5_pos_error = Some("Paste a FEN (or use the current position).".to_string());
+            return;
+        }
+        let query = match crate::si5_position::PositionQuery::new(&fen) {
+            Some(q) => q,
+            None => {
+                self.si5_pos_error =
+                    Some("The FEN does not parse / lacks the identity fields.".to_string());
+                return;
+            }
+        };
+        let filter_spec = self.si5_pos_filter.trim().to_string();
+        let filter = if filter_spec.is_empty() {
+            crate::si5_library::Si5Filter::default()
+        } else {
+            crate::si5_library::parse_filter_spec(&filter_spec)
+        };
+        let indices = match self.si5_store.as_mut() {
+            Some(store) => store.matching_indices(&filter),
+            None => Vec::new(),
+        };
+        if indices.is_empty() {
+            self.si5_pos_error = Some("The filter matches no games.".to_string());
+            return;
+        }
+        let mut reader = match crate::si5::Si5Reader::open(&stem) {
+            Ok(r) => r,
+            Err(e) => {
+                self.si5_pos_error = Some(format!("open {stem}: {e}"));
+                return;
+            }
+        };
+        let index_bytes = match crate::si5_position::read_index_bytes(&stem) {
+            Ok(b) => b,
+            Err(e) => {
+                self.si5_pos_error = Some(e);
+                return;
+            }
+        };
+        let mut report = crate::si5_position::PositionSearchReport::default();
+        for &n in &indices {
+            let off = n as usize * 56;
+            let Some(rec) = index_bytes.get(off..off + 56) else {
+                report.index_errors += 1;
+                continue;
+            };
+            let mut bytes = [0u8; 56];
+            bytes.copy_from_slice(rec);
+            let raw = crate::si5_position::RawIndex { bytes };
+            if !raw.matsig_reachable(query.matsig()) {
+                report.rejected_by_matsig += 1;
+                continue;
+            }
+            match crate::si5_position::replay_mainline(&mut reader, n, &query) {
+                Ok(Some(ply)) => {
+                    report
+                        .hits
+                        .push(crate::si5_position::PositionHit { game: n, ply });
+                    report.matched += 1;
+                }
+                Ok(None) => report.no_match += 1,
+                Err(_) => report.corrupt += 1,
+            }
+        }
+        self.si5_pos_error = None;
+        self.finish_si5_position_search(report);
+    }
+
+    /// Land a completed position search: resolve the hit ROWS (the player/
+    /// result labels — from the open store), store the hits + the report,
+    /// and set the status. (The worker carries only the indices + plies; the
+    /// rows are resolved here on the App thread.)
+    fn finish_si5_position_search(&mut self, report: crate::si5_position::PositionSearchReport) {
+        let hit_count = report.hits.len();
+        // Resolve the rows (the store is open — the same store the search ran
+        // over). A row that fails to resolve renders as "?".
+        let mut rows = Vec::with_capacity(hit_count);
+        if let Some(store) = self.si5_store.as_mut() {
+            for h in &report.hits {
+                rows.push(store.row(h.game).unwrap_or(crate::si5_library::Si5Row {
+                    index: h.game,
+                    white: "?".into(),
+                    black: "?".into(),
+                    result: "*".into(),
+                    event: "?".into(),
+                    site: "?".into(),
+                    round: "?".into(),
+                    date: None,
+                    eco: None,
+                    half_moves: 0,
+                    has_comments: false,
+                    has_variations: false,
+                }));
+            }
+        }
+        self.si5_pos_hits = report.hits.clone();
+        self.si5_pos_hit_rows = rows;
+        self.si5_pos_report = Some(report);
+        self.si5_pos_rx = None;
+        self.si5_pos_worker = None;
+        let elapsed = self
+            .si5_pos_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        self.status = format!("Position search: {hit_count} hit(s) ({elapsed:.0}s).");
+    }
+
+    /// Poll the position-search worker's channel (the frame loop calls it
+    /// while a search runs — the farm's pattern; the UI never blocks).
+    fn poll_si5_position_search(&mut self) {
+        let Some(rx) = self.si5_pos_rx.as_ref() else {
+            return;
+        };
+        let mut finished: Option<Result<crate::si5_position::PositionSearchReport, String>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(PositionSearchMsg::Tick(done)) => {
+                    self.si5_pos_done = done;
+                }
+                Ok(PositionSearchMsg::Done(report)) => {
+                    finished = Some(Ok(report));
+                }
+                Ok(PositionSearchMsg::Failed(e)) => {
+                    finished = Some(Err(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("the worker stopped without reporting.".to_string()));
+                    break;
+                }
+            }
+        }
+        let elapsed = self
+            .si5_pos_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        match finished {
+            None => {
+                self.status = format!(
+                    "Position search: {} / {} game(s) ({elapsed:.0}s elapsed)",
+                    self.si5_pos_done, self.si5_pos_total
+                );
+            }
+            Some(Ok(report)) => {
+                self.finish_si5_position_search(report);
+            }
+            Some(Err(e)) => {
+                self.si5_pos_rx = None;
+                self.si5_pos_worker = None;
+                self.si5_pos_error = Some(e);
+                self.status = "Position search failed.".to_string();
+            }
+        }
+    }
+
+    /// Load an SI5 game by index and jump the board to the given ply (the
+    /// position-search hit's load-and-jump — the 3a row-click path + the
+    /// Build-2 jump machinery). The jump is consumed by the frame loop after
+    /// the window closure (the board borrow discipline).
+    fn load_and_jump_si5_to_ply(&mut self, game_index: u64, ply: u32) {
+        let Some(store) = self.si5_store.as_mut() else {
+            self.load_error = Some("Position search: no SI5 store open.".to_string());
+            return;
+        };
+        match store.read_game(game_index) {
+            Ok(decoded) => {
+                let game = crate::si5_library::decoded_to_pgn_game(&decoded);
+                self.games = vec![game];
+                self.game_index = 0;
+                self.si5_selected_index = Some(game_index);
+                self.rebuild_board();
+                self.load_error = None;
+                // Jump to the ply (the FIRST node with that ply — the same
+                // first-wins rule the positions table uses).
+                let node = self
+                    .board
+                    .as_ref()
+                    .and_then(|b| b.nodes.iter().position(|n| n.ply == ply));
+                match node {
+                    Some(node) => {
+                        if let Some(board) = self.board.as_mut() {
+                            if board.goto_node(node) {
+                                self.status = format!("Position search: jumped to ply {ply}.");
+                            } else {
+                                self.status = "Position search: the position could not be reached."
+                                    .to_string();
+                            }
+                        }
+                    }
+                    None => {
+                        self.status =
+                            "Position search: the game no longer contains that ply.".to_string();
+                    }
+                }
+            }
+            Err(e) => {
+                self.load_error = Some(format!("SI5 load failed: {e}"));
+            }
+        }
+    }
+
     /// "Export selected as PGN…" (Phase 3a): the SELECTED SI5 game (and any
     /// further selected rows) reconstructed to PGN through the adapter +
     /// the serializer. "Semantically equivalent" is the honest ceiling (the
@@ -8166,6 +8756,20 @@ enum WordIndexBuildMsg {
     /// The build finished: (the store's game count, the term count).
     Done { games: u64, terms: u64 },
     /// The build failed: the error message.
+    Failed(String),
+}
+
+/// The SI5 position-search job's messages (Phase 3c, commit 3) — the typed
+/// channel the worker relays into (the `WordIndexBuildMsg` pattern: a tick
+/// can never masquerade as a result).
+enum PositionSearchMsg {
+    /// Progress: games scanned so far this run.
+    Tick(u64),
+    /// The search finished: the report (hits + the counters). The hit ROWS
+    /// (the player/result labels) are resolved on the App thread when the
+    /// result lands (the worker only carries the indices + plies).
+    Done(crate::si5_position::PositionSearchReport),
+    /// The search failed: the error message.
     Failed(String),
 }
 
@@ -9909,6 +10513,86 @@ mod tests {
         assert_eq!(app.si5_rows_total, 1, "the full index finds the extra tag");
         // The mode header says full.
         assert_eq!(app.si5_word_index.as_ref().unwrap().mode, "full");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Phase 3c (commit 3): the SI5 position-search job's SYNC twin finds the
+    /// games whose mainline reaches a queried position, resolves the hit
+    /// rows, and the load-and-jump lands the board on the matched ply. The
+    /// scan is the matsig pre-filter + the replay (the same core the CLI +
+    /// the worker run); the sync path is deterministic (no channel to race).
+    #[test]
+    fn si5_position_search_sync_finds_and_jumps() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_possearch");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-pos-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two games: game 0 opens 1.e4 e5 2.Nf3; game 1 opens 1.d4 d5.
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Nf3 Nc6 1-0\n\n\
+                    [Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n\
+                    1. d4 d5 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        // Import + open through the App's own paths.
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+        assert_eq!(app.si5_rows_total, 2);
+
+        // The position after 1.e4 (game 0 reaches it at ply 1; game 1 does
+        // not — it opens 1.d4).
+        app.si5_pos_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string();
+        app.si5_pos_filter = String::new(); // no filter: the whole store
+        app.run_si5_position_search_sync();
+        assert!(
+            app.si5_pos_error.is_none(),
+            "no error: {:?}",
+            app.si5_pos_error
+        );
+        let report = app.si5_pos_report.as_ref().expect("report");
+        assert_eq!(report.hits.len(), 1, "one game reaches the position");
+        assert_eq!(report.hits[0].game, 0);
+        assert_eq!(report.hits[0].ply, 1);
+        assert_eq!(report.matched, 1);
+        // The hit row resolved (the players).
+        assert_eq!(app.si5_pos_hit_rows.len(), 1);
+        assert_eq!(app.si5_pos_hit_rows[0].white, "alice");
+        assert_eq!(app.si5_pos_hit_rows[0].black, "bob");
+
+        // The filter subset: eco=B9 matches NEITHER game (both are open
+        // games) -> the filter matches no games -> an error, no search.
+        app.si5_pos_filter = "eco=B9".to_string();
+        app.run_si5_position_search_sync();
+        assert!(
+            app.si5_pos_error.is_some(),
+            "the eco=B9 filter matches no games"
+        );
+
+        // The load-and-jump: game 0 loads, the board lands on ply 1.
+        app.si5_pos_filter = String::new();
+        app.load_and_jump_si5_to_ply(0, 1);
+        assert!(app.load_error.is_none(), "the game loaded");
+        assert_eq!(app.si5_selected_index, Some(0));
+        // The board's current node is at ply 1 (the position after 1.e4).
+        let fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert!(
+            fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
+            "the board is at the position after 1.e4: {fen}"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
