@@ -1,0 +1,631 @@
+//! The SI5 position search (Phase 3c) — the replay engine: find the games
+//! whose MAINLINE passes through a queried position.
+//!
+//! SI5 has NO position index (the SCID model — Scid replays on demand), so
+//! position search IS replay: decode a game, replay its mainline with
+//! shakmaty, and compare every position against the query. The 3c sign-off
+//! (2026-12-31, "all six leaning") fixed the shape:
+//!
+//! - **MAINLINE-ONLY for v1** (the corpus is 99.6% variation-free — only
+//!   54,189 of 13.5M games carry any variation; variations are a recorded
+//!   v2).
+//! - **The MATSIG pre-filter only** (the reference's `matsig_isReachable`,
+//!   matsig.cpp:56 — the query's material must be reachable from the game's
+//!   FINAL material; a pure index-record check, no blob read, measured
+//!   99.42% pass — weak but free and never wrong). The hpSig pre-filter is
+//!   BLOCKED on a writer-side `homePawnData` encoding fix (recorded in
+//!   handoff.md + docs/phase3c-position-search.md) and is NOT used here.
+//! - **The Build-2 position normalization** (library.rs `normalize_position_
+//!   fen`): a position's identity is its FEN's FIRST FOUR FIELDS —
+//!   placement, side to move, castling, en-passant target. The halfmove/
+//!   fullmove counters are EXCLUDED (the same position reached by different
+//!   move orders is one position). The stored hashes are identical to what
+//!   the SQLite library's position search computes, so the two backends
+//!   answer the same query the same way.
+//!
+//! This module is a CONSUMER of the proven reader ([`crate::si5::Si5Reader`])
+//! — it changes NOTHING in the reader/writer encoding. The SI5 triple is
+//! READ-ONLY; library.db and board.rs are untouched.
+//!
+//! # The measured cost (docs/phase3c-position-search.md)
+//!
+//! - Full-corpus scan: ~42,000 games/s (decode + replay + compare) ->
+//!   ~5.4 min at 13.5M games, ONE query, every query.
+//! - Filtered subset (the 3a filters / the namebase): seconds (a 100k-game
+//!   subset replays in ~10 s).
+//! - The matsig pre-filter pass: ~0.07 s over the whole index (free).
+
+use shakmaty::{fen::Fen, CastlingMode, Chess, FromSetup, Position};
+
+use crate::si5::{DecodedGame, Si5Reader};
+use crate::si5_writer::mat_sig_from_board;
+
+/// The index record's flag bits (indexentry.h IDX_FLAG_*; the writer's
+/// si5_writer.rs:106 mirrors them).
+const IDX_FLAG_START: u32 = 1 << 0; // the game has its own start position
+const IDX_FLAG_PROMO: u32 = 1 << 1; // the game contains promotion(s)
+const IDX_FLAG_UPROMO: u32 = 1 << 2; // ... underpromotions
+
+/// One position-search hit: a game whose mainline reached the queried
+/// position, and the ply (1-based; ply 1 = after the first move) it got
+/// there at. The EARLIEST ply wins (a game reaching the position twice is
+/// one hit — the Build-2 rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionHit {
+    /// The game's index in the store.
+    pub game: u64,
+    /// The 1-based ply at which the position was first reached.
+    pub ply: u32,
+}
+
+/// The query: a position FEN + the pre-filter's derived material signature.
+/// Built once per query ([`PositionQuery::new`]); the replay compares every
+/// mainline position against it.
+#[derive(Debug, Clone)]
+pub struct PositionQuery {
+    /// The normalized position key (the FEN's first four fields).
+    key: String,
+    /// The query's material signature (the pre-filter's target).
+    matsig: u32,
+}
+
+impl PositionQuery {
+    /// Build the query from a FEN. Returns None when the FEN does not parse
+    /// or lacks the four identity fields (the same lenience as the SQLite
+    /// library's `normalize_position_fen`).
+    pub fn new(fen: &str) -> Option<Self> {
+        let key = normalize_position_fen(fen)?;
+        // The position itself: parse the FULL FEN (the placement + side +
+        // castling + ep are the identity; the counters are ignored by the
+        // key but the board needs them to compute the material signature).
+        let f: Fen = fen.parse().ok()?;
+        let pos = Chess::from_setup_unchecked(f.into_setup(), CastlingMode::Standard);
+        Some(Self {
+            key,
+            matsig: mat_sig_from_board(pos.board()),
+        })
+    }
+
+    /// The normalized position key (the FEN's first four fields).
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The query's material signature (the matsig pre-filter's target).
+    pub fn matsig(&self) -> u32 {
+        self.matsig
+    }
+
+    /// Whether a position matches the query (the normalized key equality —
+    /// the Build-2 rule: the counters are excluded).
+    fn matches(&self, pos: &Chess) -> bool {
+        let fen = Fen::from_position(pos, shakmaty::EnPassantMode::Always).to_string();
+        normalize_position_fen(&fen).is_some_and(|k| k == self.key)
+    }
+}
+
+/// The Build-2 position normalization (library.rs `normalize_position_fen`,
+/// the same rule): the FEN's first four fields — placement, side to move,
+/// castling, ep target. The halfmove/fullmove counters are EXCLUDED.
+/// Returns None when the FEN does not parse / lacks the identity fields.
+fn normalize_position_fen(fen: &str) -> Option<String> {
+    let mut fields = fen.split_whitespace();
+    let placement = fields.next()?;
+    let turn = fields.next()?;
+    let castling = fields.next()?;
+    let ep = fields.next()?;
+    if turn != "w" && turn != "b" {
+        return None;
+    }
+    Some(format!("{placement} {turn} {castling} {ep}"))
+}
+
+/// The raw index-record words (the 56 bytes) — the pre-filter reads
+/// finalMatSig (word 10) + the flags (word 7) straight from the record,
+/// the same way the reference does (the reader's `Si5Entry` decodes away
+/// both). The store's index is read sequentially by the scan (the .si5 is
+/// a fixed 56-byte-per-game file), so the raw record is one slice read.
+pub struct RawIndex {
+    /// The raw 56-byte record.
+    pub bytes: [u8; 56],
+}
+
+impl RawIndex {
+    /// The final material signature (word 10, low 24 bits).
+    pub fn final_matsig(&self) -> u32 {
+        let w = u32::from_le_bytes([
+            self.bytes[40],
+            self.bytes[41],
+            self.bytes[42],
+            self.bytes[43],
+        ]);
+        w & 0x00FF_FFFF
+    }
+
+    /// The raw flags (word 7, low 22 bits — the reference's flags_ field).
+    pub fn raw_flags(&self) -> u32 {
+        let w = u32::from_le_bytes([
+            self.bytes[28],
+            self.bytes[29],
+            self.bytes[30],
+            self.bytes[31],
+        ]);
+        // halfMoves occupies the high 10 bits; the flags are the low 22.
+        w & 0x003F_FFFF
+    }
+
+    /// The matsig pre-filter (the reference's `matsig_isReachable`,
+    /// matsig.cpp:56 — implemented faithfully, promotion flags included):
+    /// the query's ("start") material must be >= the game's ("target")
+    /// FINAL material per piece — a game cannot pass through a position
+    /// with MORE of a piece than it ends with. The promotion flags LOOSEN
+    /// the check (the reference's exact order):
+    ///
+    /// - pawns first (always checked);
+    /// - if the game had UNDERPROMOTIONS, return true (the piece counts
+    ///   below are unreliable — a promoted piece can be any role);
+    /// - else check the non-queen pieces (R/B/N);
+    /// - if the game had promotions, return true (the queen counts are
+    ///   unreliable);
+    /// - else check the queens.
+    ///
+    /// The flags come from the index record's word-7 field (the writer
+    /// sets them; si5_writer.rs:1384). A game with a CUSTOM start
+    /// (IDX_FLAG_START) cannot be checked this way (its material path
+    /// differs) — the reference skips the speedups for those; here we
+    /// treat a custom-start game as ALWAYS reachable (conservative — never
+    /// a wrong rejection).
+    pub fn matsig_reachable(&self, query_matsig: u32) -> bool {
+        let flags = self.raw_flags();
+        // A custom-start game: the reference skips the speedups.
+        if flags & IDX_FLAG_START != 0 {
+            return true;
+        }
+        let final_matsig = self.final_matsig();
+        let count =
+            |m: u32, shift: u32, width: u32| -> u32 { (m >> shift) & ((1u32 << width) - 1) };
+        if count(query_matsig, 12, 4) < count(final_matsig, 12, 4) {
+            return false;
+        }
+        if count(query_matsig, 0, 4) < count(final_matsig, 0, 4) {
+            return false;
+        }
+        if flags & IDX_FLAG_UPROMO != 0 {
+            return true;
+        }
+        if count(query_matsig, 20, 2) < count(final_matsig, 20, 2) {
+            return false;
+        }
+        if count(query_matsig, 8, 2) < count(final_matsig, 8, 2) {
+            return false;
+        }
+        if count(query_matsig, 18, 2) < count(final_matsig, 18, 2) {
+            return false;
+        }
+        if count(query_matsig, 16, 2) < count(final_matsig, 16, 2) {
+            return false;
+        }
+        if count(query_matsig, 4, 2) < count(final_matsig, 4, 2) {
+            return false;
+        }
+        if flags & IDX_FLAG_PROMO != 0 {
+            return true;
+        }
+        if count(query_matsig, 22, 2) < count(final_matsig, 22, 2) {
+            return false;
+        }
+        if count(query_matsig, 10, 2) < count(final_matsig, 10, 2) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Replay ONE game's mainline against the query. Returns the 1-based ply of
+/// the FIRST position match (None when the mainline never reaches it), or
+/// an Err string when the game cannot be decoded / replayed (the corpus's
+/// own ~0.05% corruption — the caller skips + counts, never fatal).
+///
+/// The replay mirrors the reader's own decode discipline: the start FEN
+/// (or the standard start), the game's castling mode, the SANs replayed
+/// with shakmaty. A SAN that does not parse or is illegal ends the game
+/// (the corrupt-game skip).
+pub fn replay_mainline(
+    reader: &mut Si5Reader,
+    game: u64,
+    query: &PositionQuery,
+) -> Result<Option<u32>, String> {
+    let d = reader
+        .read_game(game)
+        .map_err(|e| format!("read {game}: {e}"))?;
+    Ok(replay_decoded(&d, query))
+}
+
+/// Replay an ALREADY-DECODED game's mainline against the query (the pure
+/// core — testable without a store). Same rules as [`replay_mainline`].
+pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
+    let castling = if d.entry.chess960 {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
+    };
+    let mut pos = match &d.start_fen {
+        Some(fen) => {
+            let f = fen.parse::<Fen>().ok()?;
+            Chess::from_setup_unchecked(f.into_setup(), castling)
+        }
+        None => Chess::default(),
+    };
+    // The mainline chain (the reader records the true chain — the wire
+    // shape attaches a variation's first move as an EXTRA child, so the
+    // first-child heuristic clobbers the mainline on games WITH
+    // variations; `DecodedGame::mainline` is the recorded chain).
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = d.arena[0].children.first().copied();
+    while let Some(c) = cur {
+        chain.push(c);
+        cur = d.mainline.get(c).copied().flatten();
+    }
+    for (ply, &node) in chain.iter().enumerate() {
+        let san = d.arena[node].san.trim_end_matches(['+', '#']);
+        let m = shakmaty::san::San::from_ascii(san.as_bytes())
+            .ok()?
+            .to_move(&pos)
+            .ok()?;
+        pos.play_unchecked(m);
+        if query.matches(&pos) {
+            // The 1-based ply (ply 1 = after the first move).
+            return Some(ply as u32 + 1);
+        }
+    }
+    None
+}
+
+/// The position search over a store: the matsig pre-filter pass over the
+/// raw index, then the replay over the survivors. This is the FULL-CORPUS
+/// scan (option 1); the filtered-subset path (option 2) feeds `games` a
+/// pre-selected index list instead of `0..count`.
+///
+/// `progress` (optional) is called with (games_done, games_total) every
+/// `progress_every` games — the job pattern's tick (the App's frame-loop
+/// poll drives it; the CLI prints it).
+pub fn find_positions(
+    reader: &mut Si5Reader,
+    index: &[u8], // the whole .si5 file (56 bytes/game)
+    query: &PositionQuery,
+    games: std::ops::Range<u64>,
+    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    progress_every: u64,
+) -> Result<PositionSearchReport, String> {
+    let count = reader.game_count();
+    let mut report = PositionSearchReport::default();
+    let total = games.end.saturating_sub(games.start);
+    let mut done = 0u64;
+    for n in games {
+        // The matsig pre-filter (the raw index record — no blob read).
+        let off = n as usize * 56;
+        let Some(rec_bytes) = index.get(off..off + 56) else {
+            report.index_errors += 1;
+            done += 1;
+            continue;
+        };
+        let mut bytes = [0u8; 56];
+        bytes.copy_from_slice(rec_bytes);
+        let raw = RawIndex { bytes };
+        if !raw.matsig_reachable(query.matsig()) {
+            report.rejected_by_matsig += 1;
+            done += 1;
+            continue;
+        }
+        // The replay (the blob read + the shakmaty replay).
+        match replay_mainline(reader, n, query) {
+            Ok(Some(ply)) => {
+                report.hits.push(PositionHit { game: n, ply });
+                report.matched += 1;
+            }
+            Ok(None) => report.no_match += 1,
+            Err(_) => report.corrupt += 1, // the corpus's own damage — skip
+        }
+        done += 1;
+        if let Some(p) = progress {
+            if progress_every != 0 && done.is_multiple_of(progress_every) {
+                p(done, total);
+            }
+        }
+    }
+    if let Some(p) = progress {
+        p(done, total);
+    }
+    let _ = count;
+    Ok(report)
+}
+
+/// The position search's outcome counters (the job pattern's result).
+#[derive(Debug, Default, Clone)]
+pub struct PositionSearchReport {
+    /// The hits (game + earliest ply), in index order.
+    pub hits: Vec<PositionHit>,
+    /// Games the matsig pre-filter rejected (no blob read).
+    pub rejected_by_matsig: u64,
+    /// Games replayed that reached the position.
+    pub matched: u64,
+    /// Games replayed that did NOT reach it.
+    pub no_match: u64,
+    /// Games that could not be decoded / replayed (the corpus's damage).
+    pub corrupt: u64,
+    /// Index records that could not be read (out of range / short file).
+    pub index_errors: u64,
+}
+
+impl PositionSearchReport {
+    /// The number of hits.
+    pub fn hit_count(&self) -> usize {
+        self.hits.len()
+    }
+}
+
+/// Open a store's raw .si5 index bytes (the 56-byte-per-game file) for the
+/// pre-filter pass. The store is READ-ONLY.
+pub fn read_index_bytes(stem: &str) -> Result<Vec<u8>, String> {
+    let path = format!("{stem}.si5");
+    std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::si5::Si5Entry;
+
+    /// The normalization matches the SQLite library's rule (the Build-2
+    /// identity): the first four fields, the counters excluded.
+    #[test]
+    fn normalization_is_the_build2_rule() {
+        // The same position by different move orders -> the same key.
+        let a = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+        let b = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 5 4";
+        assert_eq!(normalize_position_fen(a), normalize_position_fen(b));
+        // The side matters.
+        let c = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e3 0 1";
+        assert_ne!(normalize_position_fen(a), normalize_position_fen(c));
+        // The ep matters.
+        let d = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1";
+        assert_ne!(normalize_position_fen(a), normalize_position_fen(d));
+        // A malformed FEN -> None.
+        assert_eq!(normalize_position_fen("not a fen"), None);
+        assert_eq!(normalize_position_fen("8/8/8/8/8/8/8/8 x KQkq - 0 1"), None);
+    }
+
+    /// The query builds from a FEN + the key is the normalized form.
+    #[test]
+    fn query_builds_and_keys() {
+        let q = PositionQuery::new("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+            .expect("query");
+        assert_eq!(
+            q.key(),
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3"
+        );
+        assert!(PositionQuery::new("garbage").is_none());
+    }
+
+    /// The matsig pre-filter: a query with MORE material than the game's
+    /// final position is rejected; equal-or-less passes. The promotion
+    /// flags loosen it (the reference's exact order).
+    #[test]
+    fn matsig_pre_filter() {
+        // A raw record with the given final matsig + flags.
+        let rec = |matsig: u32, flags: u32| -> RawIndex {
+            let mut bytes = [0u8; 56];
+            // word 7 = pack(halfMoves, 10, flags) — the flags in the low 22.
+            let w7 = flags & 0x003F_FFFF;
+            bytes[28..32].copy_from_slice(&w7.to_le_bytes());
+            // word 10 = pack(storedLineCode, 8, finalMatSig).
+            let w10 = matsig & 0x00FF_FFFF;
+            bytes[40..44].copy_from_slice(&w10.to_le_bytes());
+            RawIndex { bytes }
+        };
+        // The standard start's matsig (all pieces home).
+        let start = mat_sig_from_board(Chess::default().board());
+        // The check's direction (the reference's matsig_isReachable): it
+        // rejects when the QUERY has LESS material than the game's FINAL
+        // position — the game would have to GAIN material between the query
+        // and the end, impossible without a promotion. A query with MORE or
+        // equal material is fine (the game can lose pieces after the query).
+        //
+        // A game ending with the standard start: a query equal to it passes.
+        let full = rec(start, 0);
+        assert!(full.matsig_reachable(start), "equal material passes");
+        // A query with a WHITE QUEEN the final position lacks: PASSES (the
+        // query has more material — the game lost the queen after the query;
+        // query WQ 1 >= final WQ 0).
+        let no_queen_end = start & !(3u32 << 22); // the end without a WQ
+        let end_no_q = rec(no_queen_end, 0);
+        assert!(
+            end_no_q.matsig_reachable(start),
+            "a query with more material than the end passes (the game can lose it)"
+        );
+        // A query with FEWER queens than the final, in a NO-promotion game:
+        // REJECTED (the game would have to gain a queen — query WQ 0 <
+        // final WQ 1).
+        let no_wq = start & !(3u32 << 22); // the query without a WQ
+        assert!(
+            !full.matsig_reachable(no_wq),
+            "a no-promo game with a queen in the final rejects a query without it"
+        );
+        // The PROMO flag loosens the queen check: the SAME query passes when
+        // the game had promotions (the final's queen may be a promotion, so
+        // the queen count is unreliable).
+        let full_promo = rec(start, IDX_FLAG_PROMO);
+        assert!(
+            full_promo.matsig_reachable(no_wq),
+            "the promo flag loosens the queen check"
+        );
+        // The UPPROMO flag loosens everything below the pawns.
+        let end_fewer = rec(0, IDX_FLAG_UPROMO);
+        assert!(
+            end_fewer.matsig_reachable(start),
+            "the underpromo flag skips the piece checks"
+        );
+        // The START flag (custom start): always reachable (conservative).
+        let custom = rec(0, IDX_FLAG_START);
+        assert!(
+            custom.matsig_reachable(start),
+            "a custom start always passes"
+        );
+    }
+
+    /// The replay core: a decoded game's mainline is walked and the query
+    /// matched at the right ply. Uses a synthetic DecodedGame built from a
+    /// tiny PGN through the writer + reader (the same path the store tests
+    /// use) — but the PURE core is tested here with a hand-built arena.
+    #[test]
+    fn replay_matches_at_the_right_ply() {
+        // A game: 1.e4 e5 2.Nf3 — the query is the position after 1.e4.
+        // Build the arena by hand: root -> e4 -> e5 -> Nf3. The ROOT must
+        // list its child (the walk starts at `arena[0].children.first()`).
+        use crate::si5::TreeNode;
+        let mut arena = vec![TreeNode {
+            san: String::new(),
+            children: vec![1],
+            nags: vec![],
+        }];
+        // node 1: e4 (child of root)
+        arena.push(TreeNode {
+            san: "e4".into(),
+            children: vec![2],
+            nags: vec![],
+        });
+        // node 2: e5 (child of 1)
+        arena.push(TreeNode {
+            san: "e5".into(),
+            children: vec![3],
+            nags: vec![],
+        });
+        // node 3: Nf3 (child of 2)
+        arena.push(TreeNode {
+            san: "Nf3".into(),
+            children: vec![],
+            nags: vec![],
+        });
+        // The mainline chain: node 0 (root) -> 1 -> 2 -> 3 (the reader's
+        // `mainline` maps each node to its successor; the root's entry is
+        // the root itself, then the chain).
+        let mainline = vec![Some(1), Some(2), Some(3), None];
+        let d = DecodedGame {
+            tags: vec![],
+            start_fen: None,
+            arena,
+            comments: vec![],
+            entry: Si5Entry {
+                white_id: 0,
+                black_id: 0,
+                event_id: 0,
+                site_id: 0,
+                round_id: 0,
+                white_elo: 0,
+                black_elo: 0,
+                date: 0,
+                event_date: 0,
+                half_moves: 0,
+                chess960: false,
+                result: 0,
+                eco: 0,
+                variation_count: 0,
+                comment_count: 0,
+                nag_count: 0,
+                offset: 0,
+                length: 0,
+            },
+            mainline,
+        };
+        let q = PositionQuery::new("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+            .expect("query");
+        let ply = replay_decoded(&d, &q);
+        assert_eq!(ply, Some(1), "the position after 1.e4 is ply 1");
+        // A query for the position after 2 moves.
+        let q2 =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2")
+                .expect("query2");
+        assert_eq!(replay_decoded(&d, &q2), Some(2));
+        // A query for a position the game never reaches.
+        let q3 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+            .expect("query3");
+        assert_eq!(
+            replay_decoded(&d, &q3),
+            None,
+            "the start is not in the chain"
+        );
+    }
+
+    /// The round-trip over a SYNTHETIC store (the writer -> reader path):
+    /// import a tiny PGN, search for a position it contains, and the hit
+    /// lands on the right game + ply. (The 51-game fixture test below is
+    /// the real-corpus companion.)
+    #[test]
+    fn search_over_a_synthetic_store() {
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 *\n\n";
+        let dir = unique_test_dir("pos3c");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let index = read_index_bytes(&stem).expect("index");
+        let total = reader.game_count();
+        let q = PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2")
+            .expect("query");
+        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        assert_eq!(report.hit_count(), 1, "one game contains the position");
+        assert_eq!(report.hits[0].game, 0);
+        assert_eq!(report.hits[0].ply, 2, "the position after 2 plies");
+        assert_eq!(report.matched, 1);
+        assert_eq!(report.corrupt, 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The 51-game fixture (skip-if-missing): search the real corpus for a
+    /// position the first game contains, and the hit lands on game 0.
+    #[test]
+    fn search_over_the_first51_fixture() {
+        let fixture = "/Users/chris.pykagmail.com/chess-data/si5-fixtures/lumbras_first51.pgn";
+        if !std::path::Path::new(fixture).exists() {
+            eprintln!("skip: fixture not present");
+            return;
+        }
+        let dir = unique_test_dir("pos3c-fix");
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(std::path::Path::new(fixture), &stem, None)
+            .expect("import fixture");
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let index = read_index_bytes(&stem).expect("index");
+        let total = reader.game_count();
+        // Game 0 opens 1.e4 c6 — the position after 1.e4.
+        let q = PositionQuery::new("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
+            .expect("query");
+        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        assert!(
+            report.hits.iter().any(|h| h.game == 0 && h.ply == 1),
+            "game 0 reaches the position after 1.e4 at ply 1: {:?}",
+            report.hits
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The unique test dir (the repo's discipline — /tmp is SHARED; PID +
+    /// nanos + a counter, the si5_import.rs pattern).
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("si5-{tag}-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+}

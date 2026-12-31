@@ -12,6 +12,7 @@ mod serializer;
 mod si5;
 mod si5_import;
 mod si5_library;
+mod si5_position;
 mod si5_wordindex;
 mod si5_writer;
 mod sound;
