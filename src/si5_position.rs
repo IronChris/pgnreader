@@ -427,8 +427,25 @@ pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
         let mut pos = pos_before.clone();
         pos.play_unchecked(m);
         let ply = path.len() as u32; // 1-based: the path length IS the ply
-        if query.matches(&pos) && best.is_none_or(|b| ply < b) {
+                                     // The PRUNE (the v2.1 fix): once a match is found at `best`, every
+                                     // DEEPER position can never improve it (the rule is EARLIEST ply),
+                                     // so a line at ply >= best is dead — skip its move parse, its
+                                     // compare and its whole subtree. This restores v1's early-exit
+                                     // behaviour (which the first v2 cut lost: it kept expanding every
+                                     // node of every matching game — the 4.7x full-scan regression) while
+                                     // keeping the full-tree walk: a branch match at an EARLIER ply still
+                                     // replaces `best`, and the mainline-first push order keeps the
+                                     // tie-break deterministic.
+        if best.is_some_and(|b| ply >= b) {
+            continue;
+        }
+        if query.matches(&pos) {
             best = Some(ply);
+            // The floor: ply 1 is the earliest possible match — nothing can
+            // beat it, stop the whole game's walk.
+            if ply == 1 {
+                return Some(1);
+            }
         }
         // The children: the MAINLINE successor first (when recorded), then
         // every arena child not already taken (the variations + a branch

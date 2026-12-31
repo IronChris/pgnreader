@@ -127,6 +127,41 @@ before touching the code.
   Gates green BOTH configs before the push, `git commit -F` only, the release
   identity via the env-var override. START with the failing test.**
 
+  **V2 IMPLEMENTED + THE v2.1 PRUNE (2026-12-31 ~20:10 local). COMMIT 1 `b28c1ce`
+  (the full-tree engine + the pre-filter skip + the 3 tests — test-first: the
+  variation-hit test was written and CONFIRMED FAILING on the v1 engine before the
+  change; tests 215 -> 218). THE MEASUREMENT THAT FORCED v2.1: the first v2 cut's
+  full-corpus scan of the pinned 1.e4 query (ep e3) was 302.2s / 44,602 games/s —
+  4.7x SLOWER than v1's 64.9s — the user: "the version 2 is much slower, not
+  acceptable... maybe it is worth another look, even in the original source of
+  scid5.2". THE DIAGNOSIS (the move generator / the SI5 decode were EXONERATED by
+  the data — the decode path never changed between v1 and v2): the first v2 cut
+  lost v1's early-exit — `best.is_some_or(...)` recorded a match but the DFS kept
+  expanding EVERY node of EVERY matching game's whole tree (6.95M games x ~84
+  nodes, each a position + path clone — ~580M node visits vs v1's ~7M, because
+  v1 returned after ONE move on the 6.95M ply-1 matches). THE v2.1 FIX (the
+  user's sign-off: "v2.1 is good go with it"): a 12-line PRUNE in `replay_decoded`
+  — once a match is found at `best`, every DEEPER position can never improve it
+  (the rule is EARLIEST ply), so a line at ply >= best is dead (skip its move
+  parse, its compare, its whole subtree); a hard `return Some(1)` at the ply-1
+  floor. Semantics-preserving: earliest-ply-wins and the mainline-first tie-break
+  are unchanged; a branch match at an EARLIER ply still replaces `best`. THE
+  THREE-WAY MEASUREMENT (the same pinned query, the same patched store, read-only):
+  v1 — 6,949,208 matched / 64.9s / 207,780 games/s; v2-no-prune — 6,949,216 /
+  302.2s / 44,602; **v2.1-pruned — 6,949,216 matched (the +8 variation-only games
+  PRESERVED) / 62.6s / 215,272 games/s — the regression FULLY recovered (marginally
+  faster than v1), the hit set identical to v2, the pre-filter counters byte-
+  identical across all three (6,501,776 hpsig / 0 matsig / 3,453 corrupt).** THE
+  GOTCHA recorded (read before touching replay_decoded again): the full-tree walk
+  MUST keep an early-exit — without it every matching game costs a full-tree
+  expansion (the 4.7x); the prune is `ply >= best -> continue` + the ply-1 return.
+  ALSO recorded: the test-fixture traps this session hit (a variation off a BLACK
+  move is a WHITE move — the first cut used `c5`, shakmaty-correctly-rejected, the
+  legal `Bc4` + its probe-verified FEN replaced it; the pin test caught the
+  hand-computed hpSigs — the VERIFIED ones are Carlsbad 0xE7DF (e2+d2+c7 gone —
+  Black's c6 moved the c7 pawn!) and deep 0xCFFF (d2+c2 gone), the bit layout
+  PROBED against hp_sig itself: a2..h2 = bits 15..8, a7..h7 = bits 7..0).**
+
 - **SESSION CLOSEOUT 2026-12-31 (~19:00 local): the user eyeballed the rewritten
   SESSION_PROMPT.md and called the closeout DONE ("Looks right, call the closeout done").
   HEAD = `81b4b40` = origin/main, tree clean; v0.4.0 tagged + published; the word index
