@@ -92,6 +92,34 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless VERIFICATION of an imported SI5 (the verification
+    // contract V1/V4, + V3 when a PGN is given): the index count,
+    // every index record's blob (offset, length) in range + monotonic
+    // across the .sg5, and (with a PGN) the first N games decoded
+    // mainline-for-mainline against the PGN source. STRICTLY READ-ONLY —
+    // no config is read or written (the stem is the argument) — the
+    // isolated discipline.
+    //   --verify-si5 <stem> [pgn] [count]
+    if let Some(pos) = args.iter().position(|a| a == "--verify-si5") {
+        let stem = args.get(pos + 1).cloned();
+        let pgn = args.get(pos + 2).cloned();
+        let count = args.get(pos + 3).and_then(|s| s.parse::<u64>().ok());
+        match stem {
+            Some(stem) => {
+                verify_si5_job(
+                    &stem,
+                    pgn.as_deref().map(std::path::Path::new),
+                    count.unwrap_or(51),
+                );
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --verify-si5 <stem> [pgn] [count]");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless index job (the user-signed-off overnight run, 2026-12-30):
     // runs the SAME job the "📊 Index library" window runs (headers first,
     // then positions) over an EXPLICIT DB path with printed progress.
@@ -341,6 +369,148 @@ fn import_si5_job(pgn: &std::path::Path, stem: &str) {
             std::process::exit(1);
         }
     }
+}
+
+/// The headless SI5 verification (`--verify-si5 <stem> [pgn] [count]`):
+/// V1 the index count (the .si5 length / 56); V4 every index record's
+/// blob (offset, length) in range + monotonic across the .sg5; V3 (when
+/// a PGN is given) the first `count` games decoded mainline-for-
+/// mainline against the PGN source (tags + result). STRICTLY READ-ONLY.
+/// Exit 0 = all checks passed, 1 = the first failure (reported).
+fn verify_si5_job(stem: &str, pgn: Option<&std::path::Path>, count: u64) {
+    println!("== pgnreader --verify-si5 ==");
+    println!("stem: {stem}");
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("VERIFY FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let total = reader.game_count();
+    println!("V1 index count: {total}");
+
+    // V4: every record's blob in range + monotonic across the .sg5.
+    let sg5_len = std::fs::metadata(format!("{stem}.sg5"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    println!("V4 .sg5 length: {sg5_len}");
+    let mut prev_end: u64 = 0;
+    let mut v4_bad: u64 = 0;
+    let mut first_v4: Option<(u64, String)> = None;
+    for n in 0..total {
+        let e = match reader.entry(n) {
+            Ok(e) => e,
+            Err(err) => {
+                v4_bad += 1;
+                if first_v4.is_none() {
+                    first_v4 = Some((n, format!("entry read: {err}")));
+                }
+                continue;
+            }
+        };
+        let end = e.offset.saturating_add(u64::from(e.length));
+        let bad = end > sg5_len || e.offset < prev_end;
+        if bad {
+            v4_bad += 1;
+            if first_v4.is_none() {
+                first_v4 = Some((
+                    n,
+                    format!(
+                        "blob ({}, {}) end {end} vs sg5 {sg5_len}, prev_end {prev_end}",
+                        e.offset, e.length
+                    ),
+                ));
+            }
+        } else {
+            prev_end = end;
+        }
+    }
+    if v4_bad == 0 {
+        println!("V4 OK: all {total} blobs in range + monotonic (last end {prev_end})");
+    } else {
+        println!("V4 FAILED: {v4_bad} bad records; first: {:?}", first_v4);
+        std::process::exit(1);
+    }
+
+    // V3 (optional): the first `count` games vs the PGN source.
+    if let Some(pgn_path) = pgn {
+        let text = match std::fs::read_to_string(pgn_path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("VERIFY FAILED: read {}: {e}", pgn_path.display());
+                std::process::exit(1);
+            }
+        };
+        let games = match pgn::parse(&text) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("VERIFY FAILED: parse {}: {e}", pgn_path.display());
+                std::process::exit(1);
+            }
+        };
+        let n = count.min(games.len() as u64).min(total);
+        let mut mismatches: u64 = 0;
+        let mut first_mismatch: Option<(u64, String)> = None;
+        for k in 0..n {
+            let expected = &games[k as usize];
+            let decoded = match reader.read_game(k) {
+                Ok(d) => d,
+                Err(e) => {
+                    mismatches += 1;
+                    if first_mismatch.is_none() {
+                        first_mismatch = Some((k, format!("decode: {e}")));
+                    }
+                    continue;
+                }
+            };
+            let sans = decoded.mainline_sans();
+            let expected_sans: Vec<&str> =
+                expected.movetext.iter().map(|m| m.san.as_str()).collect();
+            let mut problem: Option<String> = None;
+            if sans.len() != expected_sans.len()
+                || !sans.iter().zip(expected_sans.iter()).all(|(a, b)| a == b)
+            {
+                problem = Some(format!(
+                    "mainline: store {:?} vs pgn {:?}",
+                    &sans[..sans.len().min(6)],
+                    &expected_sans[..expected_sans.len().min(6)]
+                ));
+            }
+            if problem.is_none() {
+                for key in ["White", "Black", "Event", "Site", "Round", "Result"] {
+                    let from_store = decoded
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.as_str());
+                    let from_pgn = expected.tag(key);
+                    if from_store != from_pgn {
+                        problem = Some(format!(
+                            "tag {key}: store {from_store:?} vs pgn {from_pgn:?}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(p) = problem {
+                mismatches += 1;
+                if first_mismatch.is_none() {
+                    first_mismatch = Some((k, p));
+                }
+            }
+        }
+        if mismatches == 0 {
+            println!("V3 OK: first {n} games match the PGN mainline-for-mainline + tags");
+        } else {
+            println!(
+                "V3 FAILED: {mismatches} mismatches; first: {:?}",
+                first_mismatch
+            );
+            std::process::exit(1);
+        }
+    }
+    println!("VERIFY: ALL CHECKS PASSED");
 }
 
 /// The headless full sequential decode (`--scan-si5 <stem> [limit]`):
