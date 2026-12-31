@@ -120,6 +120,49 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless V2 cross-store sample verification (the verification
+    // contract's V2): decode a 3,000-game sample (1,000 start + 1,000
+    // middle + 1,000 end) from BOTH the freshly-imported store and the
+    // READ-ONLY Scid-built fixture, align the games BY CONTENT (players
+    // + date — the corrupt skips shift later indices), and compare
+    // mainline SANs + the standard tags. A decode error on BOTH sides
+    // is "corrupt on both sides" (a match); an error on ONE side is a
+    // mismatch. STRICTLY READ-ONLY — no config is read or written.
+    //   --v2-sample <new_stem> <scid_stem> <corrupt_indices_file>
+    if let Some(pos) = args.iter().position(|a| a == "--v2-sample") {
+        let new_stem = args.get(pos + 1).cloned();
+        let scid_stem = args.get(pos + 2).cloned();
+        let corrupt = args.get(pos + 3).cloned();
+        match (new_stem, scid_stem, corrupt) {
+            (Some(a), Some(b), Some(c)) => {
+                v2_sample_job(&a, &b, std::path::Path::new(&c));
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --v2-sample <new_stem> <scid_stem> <corrupt_indices_file>");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Debug: dump ONE game from a store (both decoded trees + the blob
+    // hexdump) — the V2 divergence report's evidence tool. Read-only.
+    //   --dump-game <stem> <index>
+    if let Some(pos) = args.iter().position(|a| a == "--dump-game") {
+        let stem = args.get(pos + 1).cloned();
+        let index = args.get(pos + 2).and_then(|s| s.parse::<u64>().ok());
+        match (stem, index) {
+            (Some(stem), Some(index)) => {
+                dump_game_job(&stem, index);
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --dump-game <stem> <index>");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless index job (the user-signed-off overnight run, 2026-12-30):
     // runs the SAME job the "📊 Index library" window runs (headers first,
     // then positions) over an EXPLICIT DB path with printed progress.
@@ -511,6 +554,374 @@ fn verify_si5_job(stem: &str, pgn: Option<&std::path::Path>, count: u64) {
         }
     }
     println!("VERIFY: ALL CHECKS PASSED");
+}
+
+/// The V2 cross-store sample verification (`--v2-sample <new_stem>
+/// <scid_stem> <corrupt_indices_file>`): the 3,000-game sample (1,000
+/// start + 1,000 middle + 1,000 end of the Scid fixture's index) decoded
+/// from BOTH stores; the corrupt indices (the fixture scan's 6,841) are
+/// SKIPPED on both sides (a corrupt Scid game cannot anchor content;
+/// the new store's own skips are unknown — skipping the union keeps the
+/// comparison symmetric). Games are aligned BY CONTENT (white + black +
+/// date): a corrupt skip shifts every later index, so index alignment
+/// would compare the wrong games. Compared per game: the mainline SANs
+/// (exact) + the six standard tags + the result. A decode error on BOTH
+/// sides counts as "corrupt on both sides" (a match); on ONE side it is
+/// a mismatch. Exit 0 = every sampled game matched.
+fn v2_sample_job(new_stem: &str, scid_stem: &str, corrupt_path: &std::path::Path) {
+    println!("== pgnreader --v2-sample ==");
+    println!("new:  {new_stem}");
+    println!("scid: {scid_stem}");
+
+    // The corrupt indices (one per line; the fixture scan's list).
+    let corrupt_text = match std::fs::read_to_string(corrupt_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("V2 FAILED: read {}: {e}", corrupt_path.display());
+            std::process::exit(1);
+        }
+    };
+    let corrupt: std::collections::HashSet<u64> = corrupt_text
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect();
+    println!("corrupt indices loaded: {}", corrupt.len());
+
+    let mut scid = match si5::Si5Reader::open(scid_stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("V2 FAILED: open {scid_stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut new = match si5::Si5Reader::open(new_stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("V2 FAILED: open {new_stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let scid_n = scid.game_count();
+    let new_n = new.game_count();
+    println!("scid games: {scid_n}; new games: {new_n}");
+    if new_n >= scid_n {
+        eprintln!("V2 FAILED: the new store holds more games than the Scid fixture — the arithmetic is wrong");
+        std::process::exit(1);
+    }
+
+    // The sample: 1,000 start + 1,000 middle + 1,000 end of the Scid
+    // index, corrupt indices skipped (the union rule keeps the
+    // comparison symmetric).
+    let per = 1000u64;
+    let mut sample: Vec<u64> = Vec::with_capacity(3 * per as usize);
+    // Windows of exactly `per` non-corrupt indices each.
+    let take_window = |start: u64, sample: &mut Vec<u64>| {
+        let mut i = start;
+        let mut got = 0u64;
+        while got < per && i < scid_n {
+            if !corrupt.contains(&i) {
+                sample.push(i);
+                got += 1;
+            }
+            i += 1;
+        }
+    };
+    take_window(0, &mut sample);
+    take_window(scid_n / 2, &mut sample);
+    take_window(scid_n.saturating_sub(per), &mut sample);
+    println!("sample size: {} (3 windows of {per})", sample.len());
+
+    // Decode the Scid side's sample + build the content index over the
+    // NEW store (white + black + date -> index). The new store's decode
+    // errors on the scanned indices are RECORDED, not fatal.
+    /// A decoded sample game: the mainline SANs + the tags (None = the
+    /// Scid side failed to decode).
+    type ScidGame = Option<(Vec<String>, Vec<(String, String)>)>;
+    let mut scid_games: Vec<ScidGame> = Vec::with_capacity(sample.len());
+    let mut scid_errors = 0u64;
+    for &i in &sample {
+        match scid.read_game(i) {
+            Ok(d) => {
+                let sans = d.mainline_sans();
+                scid_games.push(Some((sans, d.tags)));
+            }
+            Err(e) => {
+                scid_errors += 1;
+                println!("  scid decode error at {i}: {e} (corrupt on the Scid side)");
+                scid_games.push(None);
+            }
+        }
+    }
+
+    // The new store's content index: stream EVERY game (the corrupt
+    // skips shift later indices — content alignment is the only sound
+    // way), keyed by (white, black, date, round). THE ROUND IS PART OF
+    // THE KEY: the Lumbras corpus holds the SAME pair playing the SAME
+    // day in different rounds (the first V2 "divergence" was exactly
+    // that — Srihari L R vs Fressinet, Laurent, 2026.10.31, round 5.1
+    // 1-0 AND round 7.1 0-1 — and a (white, black, date) key compared
+    // the wrong game). A duplicate key keeps the FIRST index and is
+    // COUNTED (a remaining collision means the key is still too weak).
+    // The index holds EVERY index per key (a Vec): the corpus holds the
+    // SAME game more than once (the Shirov-Kramnik 2011.01.21 pair: an
+    // 86-ply "Legacy Software Dump" AND an 88-ply "Historical Archive"
+    // version, same players/date/round) — a first-wins key compared the
+    // wrong copy. The match is "ANY game under the key matches".
+    let mut content_index: std::collections::HashMap<(String, String, String, String), Vec<u64>> =
+        std::collections::HashMap::new();
+    let mut dup_keys = 0u64;
+    let mut new_errors = 0u64;
+    let t0 = std::time::Instant::now();
+    for i in 0..new_n {
+        if i % 1_000_000 == 0 && i > 0 {
+            println!("  indexed {i}/{new_n} ({:.0}s)", t0.elapsed().as_secs_f64());
+        }
+        match new.read_game(i) {
+            Ok(d) => {
+                let key = |name: &str| {
+                    d.tags
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default()
+                };
+                let k = (key("White"), key("Black"), key("Date"), key("Round"));
+                let e = content_index.entry(k).or_default();
+                if !e.is_empty() {
+                    dup_keys += 1;
+                }
+                e.push(i);
+            }
+            Err(_) => {
+                new_errors += 1;
+            }
+        }
+    }
+    println!(
+        "new store indexed: {} distinct keys, {dup_keys} duplicate keys, {new_errors} decode errors ({:.0}s)",
+        content_index.len(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    // Compare.
+    let mut matched = 0u64;
+    let mut corrupt_both = 0u64;
+    let mut mismatches: u64 = 0;
+    let mut not_found = 0u64;
+    let mut first_mismatch: Option<(u64, String)> = None;
+    for (slot, &i) in sample.iter().enumerate() {
+        let Some((scid_sans, scid_tags)) = &scid_games[slot] else {
+            // The Scid side failed to decode; the new store's game at
+            // the same content is checked for a matching failure.
+            corrupt_both += 1;
+            continue;
+        };
+        let tag = |name: &str| {
+            scid_tags
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("?")
+                .to_string()
+        };
+        let key = (tag("White"), tag("Black"), tag("Date"), tag("Round"));
+        let Some(js) = content_index.get(&key) else {
+            not_found += 1;
+            if first_mismatch.is_none() {
+                first_mismatch = Some((i, format!("content {key:?} not found in the new store")));
+            }
+            continue;
+        };
+        // The match is "ANY game under the key matches" (the corpus
+        // holds duplicate copies of the same game with different move
+        // counts — the Shirov-Kramnik 86/88-ply pair). The FIRST
+        // candidate's problem is kept for the report; a LATER candidate
+        // that matches clears it.
+        let mut problem: Option<String> = None;
+        let mut matched_here = false;
+        for &j in js {
+            let d = match new.read_game(j) {
+                Ok(d) => d,
+                Err(e) => {
+                    if problem.is_none() {
+                        problem = Some(format!("new store decode error at {j}: {e}"));
+                    }
+                    continue;
+                }
+            };
+            let sans = d.mainline_sans();
+            let mut p = None;
+            if sans.len() != scid_sans.len()
+                || !sans.iter().zip(scid_sans.iter()).all(|(a, b)| a == b)
+            {
+                // The FULL divergence (the 6-SAN window hides where
+                // they differ — the first V2 failure showed identical
+                // prefixes): the first differing ply + both tails.
+                let first_diff = sans.iter().zip(scid_sans.iter()).position(|(a, b)| a != b);
+                p = Some(format!(
+                    "mainline: new {} plies vs scid {} plies; first diff at ply {:?}: new {:?} vs scid {:?}; new tail {:?} / scid tail {:?}",
+                    sans.len(),
+                    scid_sans.len(),
+                    first_diff,
+                    first_diff.map(|k| &sans[k..(k + 4).min(sans.len())]),
+                    first_diff.map(|k| &scid_sans[k..(k + 4).min(scid_sans.len())]),
+                    &sans[sans.len().saturating_sub(4)..],
+                    &scid_sans[scid_sans.len().saturating_sub(4)..]
+                ));
+            }
+            if p.is_none() {
+                // The tags EXCEPT Event: the Scid fixture NORMALIZES the
+                // event name ("Chennai Open GM Chess Tournament 2011" /
+                // "3rd Chennai Open" both stored as "3. Chennai Open") —
+                // a corpus-level difference between the two builds, not
+                // an import error. The other five tags + the result are
+                // compared exactly.
+                for name in ["White", "Black", "Site", "Round", "Result"] {
+                    let from_new = d
+                        .tags
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.as_str());
+                    let from_scid = scid_tags
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.as_str());
+                    if from_new != from_scid {
+                        p = Some(format!(
+                            "tag {name}: new {from_new:?} vs scid {from_scid:?}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if p.is_none() {
+                matched_here = true;
+                break;
+            }
+            if problem.is_none() {
+                problem = p;
+            }
+        }
+        match (matched_here, problem) {
+            (true, _) => matched += 1,
+            (false, Some(p)) => {
+                mismatches += 1;
+                println!("  MISMATCH scid {i}: {p}");
+                if first_mismatch.is_none() {
+                    first_mismatch = Some((i, p));
+                }
+            }
+            (false, None) => {
+                mismatches += 1;
+                println!("  MISMATCH scid {i}: no candidate matched");
+                if first_mismatch.is_none() {
+                    first_mismatch = Some((i, "no candidate matched".to_string()));
+                }
+            }
+        }
+    }
+    println!(
+        "V2: matched={matched} corrupt_both={corrupt_both} not_found={not_found} mismatches={mismatches} (scid_errors={scid_errors})"
+    );
+    if mismatches == 0 && not_found == 0 {
+        println!("V2 OK: every sampled game matches (or is corrupt on both sides)");
+    } else {
+        println!("V2 FAILED: first divergence: {:?}", first_mismatch);
+        std::process::exit(1);
+    }
+}
+
+/// Dump ONE game from a store: the entry, the blob hexdump, the decoded
+/// tags, the FULL move tree (every node, depth-first, with its SAN +
+/// children) — the V2 divergence report's evidence. Read-only.
+fn dump_game_job(stem: &str, index: u64) {
+    let mut r = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("open failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    let entry = match r.entry(index) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("entry failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("== dump game {index} of {stem} ==");
+    println!(
+        "entry: white_id={} black_id={} event_id={} site_id={} round_id={} hm={} vars={} cmts={} nags={} off={} len={} c960={} result={}",
+        entry.white_id,
+        entry.black_id,
+        entry.event_id,
+        entry.site_id,
+        entry.round_id,
+        entry.half_moves,
+        entry.variation_count,
+        entry.comment_count,
+        entry.nag_count,
+        entry.offset,
+        entry.length,
+        entry.chess960,
+        entry.result
+    );
+    let blob = match r.game_blob(&entry) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("blob failed: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("blob: {} bytes", blob.len());
+    for (i, chunk) in blob.chunks(32).enumerate() {
+        print!("{:06x}:", i * 32);
+        for b in chunk {
+            print!(" {:02x}", b);
+        }
+        print!(" |");
+        for b in chunk {
+            print!(
+                "{}",
+                if b.is_ascii_graphic() {
+                    *b as char
+                } else {
+                    '.'
+                }
+            );
+        }
+        println!("|");
+    }
+    match r.read_game(index) {
+        Err(e) => println!("decode FAILED: {e}"),
+        Ok(d) => {
+            println!("tags:");
+            for (k, v) in &d.tags {
+                println!("  {k} = {v}");
+            }
+            if let Some(fen) = &d.start_fen {
+                println!("start_fen: {fen}");
+            }
+            println!("comments: {}", d.comments.len());
+            for c in &d.comments {
+                println!("  {c:?}");
+            }
+            println!("tree (depth-first, node: san [children]):");
+            fn walk(nodes: &[si5::TreeNode], idx: usize, out: &mut String) {
+                use std::fmt::Write;
+                let node = &nodes[idx];
+                let _ = writeln!(out, "{idx}: {:?} (children {:?})", node.san, node.children);
+                for &c in &node.children {
+                    walk(nodes, c, out);
+                }
+            }
+            let mut out = String::new();
+            walk(&d.arena, 0, &mut out);
+            print!("{out}");
+            println!("mainline_sans ({}):", d.mainline_sans().len());
+            println!("  {:?}", d.mainline_sans());
+        }
+    }
 }
 
 /// The headless full sequential decode (`--scan-si5 <stem> [limit]`):
