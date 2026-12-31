@@ -518,6 +518,18 @@ pub struct App {
     /// The result combo's choice index into the SI5 panel's RESULTS table
     /// (0 = Any).
     si5_result_pick: usize,
+    /// The SI5 import worker's progress channel (Phase 3a, requirement 2:
+    /// "Add to library…" imports into SI5). `None` when no import runs.
+    /// The driver is resumable + MEGA-proven; the window shows the count
+    /// while it runs.
+    si5_import_rx: Option<std::sync::mpsc::Receiver<ImportProgress>>,
+    /// Whether an SI5 import worker is running (the status-bar metric).
+    si5_import_worker: Option<bool>,
+    /// The SI5 import's start instant (the elapsed readout).
+    si5_import_started: Option<std::time::Instant>,
+    /// The SI5 import's target stem (the store being appended to, or the
+    /// new store being created).
+    si5_import_stem: Option<String>,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1049,6 +1061,10 @@ impl App {
             si5_name_field: crate::si5_library::NameField::Player,
             si5_selected_index: None,
             si5_result_pick: 0,
+            si5_import_rx: None,
+            si5_import_worker: None,
+            si5_import_started: None,
+            si5_import_stem: None,
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -3224,6 +3240,12 @@ impl App {
             self.poll_import();
             ctx.request_repaint();
         }
+        // The SI5 import's progress (Phase 3a, requirement 2): poll the
+        // worker's channel every frame while it runs (the same pattern).
+        if self.si5_import_rx.is_some() {
+            self.poll_si5_import();
+            ctx.request_repaint();
+        }
         // The "📊 Index library" job's progress (the import/indexing
         // split): poll the worker's channel every frame while it runs.
         if self.index_rx.is_some() {
@@ -3627,6 +3649,8 @@ impl App {
                 let mut add_lib_clicked = false;
                 let mut course_clicked = false;
                 let mut si5_open_clicked = false;
+                let mut si5_add_clicked = false;
+                let mut si5_export_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
@@ -3675,6 +3699,28 @@ impl App {
                             .clicked()
                         {
                             si5_open_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("📥 Add to SI5 library…")
+                            .on_hover_text(
+                                "Import a PGN file into an SI5 corpus store (the open \n\
+                                 one, or a new one) — resumable, MEGA-proven",
+                            )
+                            .clicked()
+                        {
+                            si5_add_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("📤 Export SI5 game as PGN…")
+                            .on_hover_text(
+                                "Reconstruct the selected SI5 game to PGN (semantically \n\
+                                 equivalent — the source PGN is gone after import)",
+                            )
+                            .clicked()
+                        {
+                            si5_export_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -3811,6 +3857,17 @@ impl App {
                             .into_owned();
                         self.open_si5_library(&stem);
                     }
+                }
+                if si5_add_clicked {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("PGN", &["pgn", "txt"])
+                        .pick_file()
+                    {
+                        self.import_to_si5(&path.to_string_lossy());
+                    }
+                }
+                if si5_export_clicked {
+                    self.export_si5_selected();
                 }
                 if stats_clicked {
                     self.trainer_stats_open = true;
@@ -5826,6 +5883,208 @@ impl App {
             }
             Err(e) => {
                 self.load_error = Some(format!("SI5 load failed: {e}"));
+            }
+        }
+    }
+
+    /// "Add to library…" -> SI5 (Phase 3a, requirement 2): import a PGN
+    /// file into an SI5 corpus store. The target is the OPEN SI5 store's
+    /// stem (append) when one is open, else a NEW stem the picker chooses.
+    /// The driver is resumable + MEGA-proven; the worker runs on its own
+    /// thread (the import worker pattern — `catch_unwind`, the progress
+    /// channel) and the status line / window shows the count.
+    fn import_to_si5(&mut self, path: &str) {
+        if self.si5_import_worker.is_some() {
+            self.status = "An SI5 import is already running.".to_string();
+            return;
+        }
+        // The target stem: the open SI5 store (append) or a new store.
+        let stem = match self.si5_path.clone() {
+            Some(s) if self.si5_store.is_some() => s,
+            _ => {
+                // No open store: pick a new stem (the save dialog's path
+                // minus the extension).
+                let Some(pick) = rfd::FileDialog::new()
+                    .add_filter("SI5 index", &["si5"])
+                    .set_file_name("corpus.si5")
+                    .save_file()
+                else {
+                    return; // cancelled
+                };
+                pick.with_extension("").to_string_lossy().into_owned()
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<ImportProgress>();
+        let path_owned = std::path::PathBuf::from(path);
+        let stem_owned = stem.clone();
+        std::thread::spawn(move || {
+            // Forwarder thread: the driver's (processed, seen) ticks -> the
+            // App's ImportProgress::Tick.
+            let (lib_tx, lib_rx) = std::sync::mpsc::channel::<(usize, usize)>();
+            let tx_worker = tx.clone();
+            std::thread::spawn(move || {
+                for (processed, seen) in lib_rx {
+                    if tx.send(ImportProgress::Tick(processed, seen)).is_err() {
+                        break;
+                    }
+                }
+            });
+            // THE WORKER-CRASH FIX (the same discipline as the SQLite
+            // import): `catch_unwind` so a panic is REPORTED, not silent.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::si5_import::import_pgn_to_si5(&path_owned, &stem_owned, Some(lib_tx))
+                    .map(|stats| ImportProgress::Done {
+                        imported: stats.imported as usize,
+                        skipped: stats.skipped_dup as usize + stats.skipped_corrupt as usize,
+                        latin1: stats.latin1,
+                    })
+                    .map_err(|e| e.to_string())
+            }));
+            match result {
+                Ok(Ok(done)) => {
+                    let _ = tx_worker.send(done);
+                }
+                Ok(Err(e)) => {
+                    let _ = tx_worker.send(ImportProgress::Failed(e));
+                }
+                Err(payload) => {
+                    let _ = tx_worker.send(ImportProgress::Failed(format!(
+                        "the SI5 import worker panicked: {}",
+                        panic_message(&*payload)
+                    )));
+                }
+            }
+        });
+        self.si5_import_rx = Some(rx);
+        self.si5_import_worker = Some(true);
+        self.si5_import_started = Some(std::time::Instant::now());
+        self.si5_import_stem = Some(stem);
+        self.status = format!("Importing {path} into SI5 …");
+    }
+
+    /// Run the SI5 import SYNCHRONOUSLY (the tests' path): the same worker
+    /// logic on the calling thread — deterministic, no channel to race.
+    fn import_to_si5_sync(&mut self, path: &str, stem: &str) {
+        match crate::si5_import::import_pgn_to_si5(std::path::Path::new(path), stem, None) {
+            Ok(stats) => {
+                self.status = format!(
+                    "SI5: {} game(s) stored, {} duplicate(s) + {} corrupt skipped.",
+                    stats.imported, stats.skipped_dup, stats.skipped_corrupt
+                );
+                // Keep an open SI5-mode panel in sync.
+                if self.games_source == GamesSource::Si5 {
+                    if let Ok(store) = crate::si5_library::Si5Store::open(stem) {
+                        self.si5_store = Some(store);
+                        self.si5_path = Some(stem.to_string());
+                        self.refresh_si5_rows();
+                    }
+                }
+            }
+            Err(e) => {
+                self.load_error = Some(format!("SI5 import failed: {e}"));
+            }
+        }
+    }
+
+    /// Poll the SI5 import worker's channel (the frame loop calls it while
+    /// an import runs — the farm's pattern; the UI never blocks).
+    fn poll_si5_import(&mut self) {
+        let Some(rx) = self.si5_import_rx.as_ref() else {
+            return;
+        };
+        let mut latest = None;
+        let mut finished = None;
+        loop {
+            match rx.try_recv() {
+                Ok(ImportProgress::Tick(done, seen)) => latest = Some((done, seen)),
+                Ok(ImportProgress::Done {
+                    imported,
+                    skipped,
+                    latin1,
+                }) => {
+                    finished = Some((imported, skipped, latin1));
+                }
+                Ok(ImportProgress::Failed(e)) => {
+                    finished = Some((0, 0, false));
+                    self.load_error = Some(format!("SI5 import failed: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some((0, 0, false));
+                    self.load_error = Some(
+                        "SI5 import failed: the worker stopped without reporting.".to_string(),
+                    );
+                    break;
+                }
+            }
+        }
+        if let Some((done, seen)) = latest {
+            let elapsed = self
+                .si5_import_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            self.status = format!(
+                "Importing into SI5 … {done} game(s) stored ({seen} seen, {elapsed:.0}s elapsed)"
+            );
+        }
+        if let Some((imported, skipped, _latin1)) = finished {
+            self.si5_import_rx = None;
+            self.si5_import_worker = None;
+            self.si5_import_started = None;
+            if imported + skipped > 0 || self.load_error.is_none() {
+                self.status = format!("SI5: {imported} game(s) stored, {skipped} skipped.");
+            }
+            // Reopen the (possibly new / appended) store + refresh the panel.
+            if let Some(stem) = self.si5_import_stem.clone() {
+                if let Ok(store) = crate::si5_library::Si5Store::open(&stem) {
+                    self.si5_store = Some(store);
+                    self.si5_path = Some(stem);
+                    if self.games_source == GamesSource::Si5 {
+                        self.refresh_si5_rows();
+                    }
+                }
+            }
+        }
+    }
+
+    /// "Export selected as PGN…" (Phase 3a): the SELECTED SI5 game (and any
+    /// further selected rows) reconstructed to PGN through the adapter +
+    /// the serializer. "Semantically equivalent" is the honest ceiling (the
+    /// design answer: byte-faithfulness to the source is NOT achievable
+    /// from SI5 — the source PGN is gone after import).
+    fn export_si5_selected(&mut self) {
+        let Some(store) = self.si5_store.as_mut() else {
+            self.status = "Export: no SI5 corpus open.".to_string();
+            return;
+        };
+        let Some(gi) = self.si5_selected_index else {
+            self.status = "Export: no SI5 game selected.".to_string();
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PGN", &["pgn", "txt"])
+            .set_file_name("pgnreader-si5-game.pgn")
+            .save_file()
+        else {
+            return; // cancelled
+        };
+        match store.read_game(gi) {
+            Ok(decoded) => {
+                let game = crate::si5_library::decoded_to_pgn_game(&decoded);
+                let text = crate::serializer::game_to_pgn(&game);
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        self.status =
+                            format!("Exported SI5 game {gi} to {}.", path.to_string_lossy());
+                    }
+                    Err(e) => {
+                        self.load_error =
+                            Some(format!("cannot write {}: {e}", path.to_string_lossy()));
+                    }
+                }
+            }
+            Err(e) => {
+                self.load_error = Some(format!("SI5 export failed: {e}"));
             }
         }
     }
@@ -9076,6 +9335,59 @@ mod tests {
             saved_text.contains("si5_library_path="),
             "the SI5 stem persists: {saved_text}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Phase 3a: "Add to SI5 library…" — the synchronous twin of the import
+    /// worker imports a PGN into an SI5 store; the store opens, the rows
+    /// list, and a corrupt source game is skipped (the e021c7d discipline)
+    /// instead of killing the import.
+    #[test]
+    fn si5_import_stores_games_and_skips_corrupt() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_import");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-import-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A good game, a CORRUPT game (an illegal SAN in its own position —
+        // the MEGA import's second failure class), and another good game.
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W1\"]\n[Black \"B1\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"W2\"]\n[Black \"B2\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Qh5?? Nf6 3. Bc4 Nxc4!! 1-0\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"W3\"]\n[Black \"B3\"]\n[Result \"0-1\"]\n\n\
+                    1. d4 d5 2. c4 e6 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        // The synchronous import (the tests' deterministic path).
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        assert!(
+            app.load_error.is_none(),
+            "the import survives a corrupt game: {:?}",
+            app.load_error
+        );
+        assert!(
+            app.status.contains("2 game(s) stored") && app.status.contains("1 corrupt skipped"),
+            "the corrupt game skipped + counted: {}",
+            app.status
+        );
+
+        // The store opens with the two good games.
+        let store = crate::si5_library::Si5Store::open(&stem).expect("open store");
+        assert_eq!(store.count(), 2, "the two good games stored");
 
         std::fs::remove_dir_all(&dir).ok();
     }
