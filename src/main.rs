@@ -228,6 +228,54 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless SUBSET POSITION INDEX build (the sidecar, commit 2/4): build
+    // the persisted position index over a FILTERED SUBSET of the store and
+    // write it to the `<stem>.<filtername>.si5posindex` sidecar. The subset is
+    // the 3a filter-spec (the same keys as `--find-position`: result=1,
+    // eco=B9, from=2010, to=2010.12.31, var=1, cmt=1). The store is READ-ONLY
+    // (the sidecar is a separate derived file; the SI5 triple is never
+    // touched). No config is read or written — the isolated discipline.
+    //   --build-posindex <stem> <filtername> [filter-spec]
+    if let Some(pos) = args.iter().position(|a| a == "--build-posindex") {
+        let stem = args.get(pos + 1).cloned();
+        let filter_name = args.get(pos + 2).cloned();
+        let filter_spec = args.get(pos + 3).cloned();
+        match (stem, filter_name) {
+            (Some(stem), Some(filter_name)) => {
+                build_posindex_job(&stem, &filter_name, filter_spec.as_deref());
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --build-posindex <stem> <filtername> [filter-spec]");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Headless INDEXED POSITION QUERY (the sidecar, commit 2/4): look up a
+    // position in a built sidecar (`<stem>.<filtername>.si5posindex`) — a
+    // binary search over the sorted keys (milliseconds) instead of a replay
+    // scan. When the sidecar is ABSENT or STALE (the store's game count
+    // changed since the build), the query FALLS BACK to the replay scan
+    // SILENTLY (the sidecar sign-off's decision 3 — the replay is always
+    // correct, the sidecar is just faster). Read-only; no config touched.
+    //   --find-position-indexed <stem> <filtername> <fen>
+    if let Some(pos) = args.iter().position(|a| a == "--find-position-indexed") {
+        let stem = args.get(pos + 1).cloned();
+        let filter_name = args.get(pos + 2).cloned();
+        let fen = args.get(pos + 3).cloned();
+        match (stem, filter_name, fen) {
+            (Some(stem), Some(filter_name), Some(fen)) => {
+                find_position_indexed_job(&stem, &filter_name, &fen);
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --find-position-indexed <stem> <filtername> <fen>");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless IN-PLACE PATCH of a store's derived home-pawn fields (the
     // 3b Part 1 — docs/phase3b-hpsig-prefilter-proposal.md): rewrites
     // EXACTLY 9 bytes per index record (byte 47 — the half-byte count +
@@ -1348,6 +1396,144 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
     }
     // A decode error is a RECORDED result, not a job failure: the exit code
     // stays 0 and the report is the deliverable (the store is READ-ONLY).
+}
+
+/// The headless subset position index build (the sidecar, commit 2/4):
+/// `--build-posindex <stem> <filtername> [filter-spec]`. Builds the persisted
+/// position index over the FILTERED SUBSET (the 3a filter-spec) and writes it
+/// to the `<stem>.<filtername>.si5posindex` sidecar. The store is READ-ONLY
+/// (the sidecar is a separate derived file). Prints the progress + the
+/// position count. Exit 0 = built, 1 = failed.
+fn build_posindex_job(stem: &str, filter_name: &str, filter_spec: Option<&str>) {
+    println!("== pgnreader --build-posindex ==");
+    println!("stem: {stem}");
+    println!("filter: {filter_name}");
+    if let Some(spec) = filter_spec {
+        println!("spec: {spec}");
+    }
+    let mut store = match si5_library::Si5Store::open(stem) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("BUILD FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let total = store.count();
+    let filter = match filter_spec {
+        Some(spec) => si5_library::parse_filter_spec(spec),
+        None => si5_library::Si5Filter::default(),
+    };
+    let subset = store.matching_indices(&filter);
+    println!("games: {total} (subset: {})", subset.len());
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("BUILD FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t0 = std::time::Instant::now();
+    // The progress tick (the job pattern's headless twin — every 50k games).
+    // The counter is an AtomicU64 (the `Cell` is not `Sync` — the progress
+    // callback is a `dyn Fn + Sync`).
+    let last = std::sync::atomic::AtomicU64::new(0);
+    let progress = |done: u64, total: u64| {
+        if done.is_multiple_of(50_000)
+            && last.swap(done, std::sync::atomic::Ordering::Relaxed) != done
+        {
+            println!("  ... {done}/{total} games indexed");
+        }
+    };
+    match si5_posindex::build_posindex(
+        &mut reader,
+        total,
+        &filter,
+        &subset,
+        Some(&progress as &(dyn Fn(u64, u64) + Sync)),
+        50_000,
+    ) {
+        Ok(idx) => {
+            let secs = t0.elapsed().as_secs_f64();
+            let path = si5_posindex::posindex_path(stem, filter_name);
+            if let Err(e) = idx.save(&path) {
+                eprintln!("BUILD FAILED: save {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            println!(
+                "POSINDEX: {} positions over {} games, built in {:.1}s",
+                idx.entries.len(),
+                subset.len(),
+                secs
+            );
+            println!("sidecar: {}", path.display());
+        }
+        Err(e) => {
+            eprintln!("BUILD FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The headless indexed position query (the sidecar, commit 2/4):
+/// `--find-position-indexed <stem> <filtername> <fen>`. Looks up a position in
+/// the built sidecar (a binary search — milliseconds). When the sidecar is
+/// ABSENT or STALE, the query FALLS BACK to the replay scan SILENTLY (the
+/// sidecar sign-off's decision 3 — the replay is always correct). Read-only.
+fn find_position_indexed_job(stem: &str, filter_name: &str, fen: &str) {
+    println!("== pgnreader --find-position-indexed ==");
+    println!("stem: {stem}");
+    println!("filter: {filter_name}");
+    println!("fen:  {fen}");
+    let path = si5_posindex::posindex_path(stem, filter_name);
+    // Try the sidecar: load + staleness-check + query.
+    match si5_posindex::PosIndex::load(&path) {
+        Ok(idx) => {
+            let mut store = match si5_library::Si5Store::open(stem) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("QUERY FAILED: open {stem}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if idx.is_stale_for(store.count()) {
+                println!(
+                    "sidecar STALE (built for {} games, store now {}); falling back to the replay scan",
+                    idx.games,
+                    store.count()
+                );
+            } else {
+                let t0 = std::time::Instant::now();
+                let hits = idx.query_fen(fen);
+                let el = t0.elapsed().as_secs_f64();
+                println!();
+                println!("== results (sidecar) ==");
+                println!("hits: {} ({:.3}s)", hits.len(), el);
+                for (game, ply) in hits.iter().take(50) {
+                    let row = store.row(*game).ok();
+                    let players = row
+                        .as_ref()
+                        .map(|r| format!("{} vs {}", r.white, r.black))
+                        .unwrap_or_else(|| "?".into());
+                    println!("  game {game} ply {ply} — {players}");
+                }
+                if hits.len() > 50 {
+                    println!("  ... and {} more", hits.len() - 50);
+                }
+                return;
+            }
+        }
+        Err(e) => {
+            println!("sidecar unavailable ({e}); falling back to the replay scan");
+        }
+    }
+    // The fallback: the replay scan over the sidecar's filter subset (the
+    // sidecar's filter spec is the subset; when the sidecar is absent we have
+    // no spec, so the fallback scans the WHOLE store — the safe default).
+    let filter_spec = si5_posindex::PosIndex::load(&path)
+        .ok()
+        .map(|idx| idx.filter_spec)
+        .filter(|s| !s.is_empty());
+    find_position_job(stem, fen, filter_spec.as_deref());
 }
 
 /// The headless in-place patch (the 3b Part 1): `--patch-hpsig <stem>`.
