@@ -197,8 +197,9 @@ pub struct PlayerIndex {
     /// The store's game count when built (the staleness key).
     pub games: u64,
     /// Per player name id, the sorted game indices (white OR black). Ids with
-    /// no games are ABSENT (the Vec is sparse-indexed by id — a Vec<Vec<u64>>
-    /// where the index IS the id; an empty inner Vec = no games).
+    /// no games are ABSENT (the Vec is sparse-indexed by id — a
+    /// `Vec<Vec<u64>>` where the index IS the id; an empty inner Vec = no
+    /// games).
     pub postings: Vec<Vec<u64>>,
 }
 
