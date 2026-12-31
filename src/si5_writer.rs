@@ -470,22 +470,48 @@ fn hp_sig(board: &Board) -> u16 {
 /// bitmap; when it CHANGES, record the lowest set bit of the XOR
 /// (`__builtin_ctz(hpOld ^ hpNew)` — the pawn that moved), two
 /// half-bytes per byte; the count is the number of half-bytes written.
-pub fn update_hp_change_list(counts: &mut Vec<u8>, hp_old: &mut u16, board: &Board) {
+///
+/// Returns the number of half-bytes written (the reference's `hpCount` —
+/// `hpVal[hpCount / 2] |= idx << (if hpCount % 2 == 0 { 4 } else { 0 })`,
+/// `hpCount++` per change). THE PACKING: a new byte starts only when the
+/// last is FULL (an EVEN number of half-bytes written); otherwise the
+/// change fills the last byte's free LOW nibble. (The first cut had this
+/// condition INVERTED — `% 2 == 1` pushed a new byte when the last was
+/// half-full, so the list diverged into garbage after the first change;
+/// the reference's rule is `(hpCount & 1) == 0 -> <<= 4`, i.e. a new byte
+/// only on an even count.)
+pub fn update_hp_change_list(
+    counts: &mut Vec<u8>,
+    hp_old: &mut u16,
+    board: &Board,
+    half_count: &mut u32,
+) {
     let hp_new = hp_sig(board);
     let changed = *hp_old ^ hp_new;
-    if changed != 0 {
-        *hp_old = hp_new;
-        let idx = changed.trailing_zeros() as usize;
-        debug_assert!(idx <= 0x0F);
-        if counts.is_empty() || counts.len() % 2 == 1 {
-            // The reference packs two pawn moves per byte, the first
-            // in the HIGH half (`(hpCount & 1) == 0 -> <<= 4`).
-            counts.push((idx as u8) << 4);
-        } else {
-            let last = counts.len() - 1;
-            counts[last] |= idx as u8;
-        }
+    if changed == 0 {
+        return;
     }
+    *hp_old = hp_new;
+    let idx = changed.trailing_zeros() as usize;
+    debug_assert!(idx <= 0x0F);
+    // The reference's packing (game.cpp mainlineInfo): `hpVal[hpCount / 2] |
+    // = idx << (if hpCount % 2 == 0 { 4 } else { 0 })`, `hpCount++` per
+    // change. `hpCount` is the number of HALF-BYTES written. A new byte
+    // starts when `hpCount` is EVEN (the last byte is full or the list is
+    // empty); otherwise the change fills the last byte's LOW nibble. The
+    // half-byte count is tracked by the CALLER (it cannot be inferred from
+    // the bytes alone — a low nibble of 0 is ambiguous: "no change" vs "bit
+    // 0"), passed in as `half_count` and incremented here.
+    if *half_count % 2 == 0 {
+        // The last byte is full (or the list is empty): a new byte, the
+        // change in the HIGH nibble.
+        counts.push((idx as u8) << 4);
+    } else {
+        // The last byte is half-full: fill its LOW nibble.
+        let last = counts.len() - 1;
+        counts[last] |= idx as u8;
+    }
+    *half_count += 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,6 +1192,12 @@ pub fn mainline_scan(game: &PgnGame, pos: &mut Chess) -> Result<MainlineInfo, Si
     let mut info = MainlineInfo::default();
     let mut hp_old = 0xFFFFu16; // HPSIG_StdStart
     let mut hp_changes: Vec<u8> = Vec::new();
+    // The reference's `hpCount`: the number of HALF-BYTES written (one per
+    // home-pawn departure), capped at 16 (16 pawns; `hpVal[8]` holds 16
+    // half-bytes). THE FIRST CUT stored `hp_changes.len()` — the BYTE count —
+    // but `hpSig_PossibleMatch` reads the count as HALF-BYTES, so it walked
+    // half the changes (the second-and-later departures were never seen).
+    let mut hp_count: u32 = 0;
 
     for m in &game.movetext {
         let sh = shakmaty::san::San::from_ascii(m.san.as_bytes())
@@ -1192,12 +1224,14 @@ pub fn mainline_scan(game: &PgnGame, pos: &mut Chess) -> Result<MainlineInfo, Si
         }
         pos.play_unchecked(sh);
         info.half_moves = info.half_moves.saturating_add(1);
-        update_hp_change_list(&mut hp_changes, &mut hp_old, pos.board());
+        update_hp_change_list(&mut hp_changes, &mut hp_old, pos.board(), &mut hp_count);
         info.moves.push((from, to));
     }
     info.mat_sig = mat_sig_from_board(pos.board());
     info.stored_line = classify_stored_line(&info.moves);
-    info.hp_count = hp_changes.len().min(8) as u8;
+    // The HALF-BYTE count (the reference's `hpCount`, tracked by
+    // `update_hp_change_list`), capped at 16.
+    info.hp_count = hp_count.min(16) as u8;
     info.hp_data = [0u8; 8];
     for (i, b) in hp_changes.iter().take(8).enumerate() {
         info.hp_data[i] = *b;
@@ -1814,18 +1848,20 @@ mod tests {
         let mut pos: Chess = Chess::default();
         let mut hp = 0xFFFFu16;
         let mut changes: Vec<u8> = Vec::new();
-        update_hp_change_list(&mut changes, &mut hp, pos.board());
+        let mut half_count = 0u32;
+        update_hp_change_list(&mut changes, &mut hp, pos.board(), &mut half_count);
         assert!(changes.is_empty(), "the standard start changes nothing");
         let e4 = shakmaty::san::San::from_ascii(b"e4")
             .unwrap()
             .to_move(&pos)
             .unwrap();
         pos.play_unchecked(e4);
-        update_hp_change_list(&mut changes, &mut hp, pos.board());
+        update_hp_change_list(&mut changes, &mut hp, pos.board(), &mut half_count);
         assert_eq!(changes.len(), 1, "e4 moves the e2 pawn off its home");
         // e2 = fyle 4 -> the e2 bit (0x0800) CLEARS -> XOR bit 11 ->
         // the high half-byte of the first byte.
         assert_eq!(changes[0] >> 4, 11);
+        assert_eq!(half_count, 1, "one half-byte written");
     }
 
     #[test]
@@ -1857,6 +1893,102 @@ mod tests {
         let info = mainline_scan(&games[0], &mut pos).unwrap();
         assert_eq!(info.half_moves, 33);
         assert!(info.stored_line < 255);
-        assert!(info.hp_count <= 8);
+        // The cap is 16 HALF-BYTES (the reference's exact cap — 16 pawns,
+        // `hpVal[8]` holds 16 half-bytes); the first cut's cap was 8 (the
+        // BYTE count — wrong, see the hpSig writer-fix design).
+        assert!(info.hp_count <= 16);
+    }
+
+    /// The hpSig change-list packing (the hpSig writer-fix regression):
+    /// the reference packs two home-pawn departures per byte, the FIRST in
+    /// the HIGH nibble, and the count is the number of HALF-BYTES. The first
+    /// cut had the packing condition INVERTED (`% 2 == 1` pushed a new byte
+    /// when the last was half-full) and stored the BYTE count — the list
+    /// diverged into garbage after the first change. These tests pin the
+    /// reference's exact behaviour.
+    #[test]
+    fn hp_change_list_packs_two_per_byte_first_in_the_high_nibble() {
+        // A synthetic change sequence through `update_hp_change_list` is not
+        // possible (it recomputes the sig from the board), so the packing is
+        // pinned via `mainline_scan` over a real game (below) + a direct
+        // check of the packing rule here: two changes [a, b] pack to
+        // `(a << 4) | b`; three changes [a, b, c] pack to `(a << 4) | b, c << 4`.
+        // The rule is exercised end-to-end by the game-0 test below; this
+        // test documents it.
+        // The packing rule (mirroring `update_hp_change_list`): a new byte
+        // starts when the HALF-BYTE count is EVEN; otherwise the change fills
+        // the last byte's LOW nibble. The half-byte count is tracked (it
+        // cannot be inferred from the bytes alone).
+        let pack = |idxs: &[u8]| -> Vec<u8> {
+            let mut counts: Vec<u8> = Vec::new();
+            for (i, &idx) in idxs.iter().enumerate() {
+                if i % 2 == 0 {
+                    counts.push(idx << 4);
+                } else {
+                    let last = counts.len() - 1;
+                    counts[last] |= idx;
+                }
+            }
+            counts
+        };
+        // Two changes: [11, 5] -> one byte 0xB5.
+        assert_eq!(pack(&[11, 5]), vec![0xB5]);
+        // Three changes: [11, 5, 4] -> 0xB5, 0x40 (the last byte half-full).
+        assert_eq!(pack(&[11, 5, 4]), vec![0xB5, 0x40]);
+        // Four changes: [11, 5, 4, 12] -> 0xB5, 0x4C.
+        assert_eq!(pack(&[11, 5, 4, 12]), vec![0xB5, 0x4C]);
+    }
+
+    /// The GROUND-TRUTH game-0 test (the hpSig writer-fix regression): the
+    /// first Lumbras game (1.e4 c6 2.Nf3 d5 3.d3 Bg4 4.Be2 Nf6 5.h3 Bxf3
+    /// 6.gxf3 e5 7.c3 Nbd7 8.Bg5 Be7 9.Nd2 Nh5 10.Be3 Nc5 11.Nb3 Ne6 12.d4
+    /// Nhf4 13.Rh2 Bd6 14.Bxf4 Nxf4 15.Bf1 exd4 16.Qxd4 Ne6) has EIGHT
+    /// home-pawn departures — bit indices [11, 5, 4, 12, 8, 9, 3, 13] — which
+    /// pack (two per byte, first in the high nibble) to `b5 4c 89 3d` with
+    /// hp_count = 8 (the HALF-BYTE count). The first cut produced `b0 5f` /
+    /// hp_count=2 (the inverted packing + the byte count).
+    #[test]
+    fn hp_change_list_ground_truth_game0() {
+        // Game 0's mainline (the first-51 fixture's first game).
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.11.06\"]\n[Round \"1.1\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"0-1\"]\n\n\
+                    1. e4 c6 2. Nf3 d5 3. d3 Bg4 4. Be2 Nf6 5. h3 Bxf3 6. gxf3 e5 \
+                    7. c3 Nbd7 8. Bg5 Be7 9. Nd2 Nh5 10. Be3 Nc5 11. Nb3 Ne6 \
+                    12. d4 Nhf4 13. Rh2 Bd6 14. Bxf4 Nxf4 15. Bf1 exd4 16. Qxd4 Ne6 0-1\n\n";
+        let games = crate::pgn::parse(text).unwrap();
+        assert_eq!(games.len(), 1);
+        let mut pos: Chess = Chess::default();
+        let info = mainline_scan(&games[0], &mut pos).unwrap();
+        // The ground truth: 8 departures, packed b5 4c 89 3d, hp_count 8.
+        assert_eq!(info.hp_count, 8, "the half-byte count");
+        assert_eq!(
+            &info.hp_data[..4],
+            &[0xb5, 0x4c, 0x89, 0x3d],
+            "the packed change list"
+        );
+        // The remaining bytes are zero (only 4 bytes = 8 half-bytes used).
+        assert_eq!(&info.hp_data[4..], &[0u8; 4]);
+    }
+
+    /// The ODD-count test (the hpSig writer-fix): an ODD number of
+    /// departures leaves the last byte HALF-FULL (the low nibble zero) and
+    /// the count is the number of half-bytes (the changes), not the bytes.
+    /// 1.e4 e5 2.Nf3 — three pawn departures? No: e4 (e2), e5 (e7) = 2
+    /// departures (Nf3 is a knight). Use a line with an ODD number: 1.e4 e5
+    /// 2.d4 — e4 (e2), e5 (e7), d4 (d2) = 3 departures -> 2 bytes (the last
+    /// half-full), hp_count = 3.
+    #[test]
+    fn hp_change_list_odd_count_leaves_the_last_byte_half_full() {
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. d4 *\n\n";
+        let games = crate::pgn::parse(text).unwrap();
+        let mut pos: Chess = Chess::default();
+        let info = mainline_scan(&games[0], &mut pos).unwrap();
+        // 3 departures: e2 (bit 11), e7 (bit 3), d2 (bit 12).
+        // Packed: [11, 3] -> 0xB3, [12] -> 0xC0. hp_count = 3 (half-bytes).
+        assert_eq!(info.hp_count, 3, "the half-byte count (odd)");
+        assert_eq!(info.hp_data[0], 0xB3, "the first byte");
+        assert_eq!(info.hp_data[1], 0xC0, "the last byte (half-full)");
+        assert_eq!(&info.hp_data[2..], &[0u8; 6], "the rest zero");
     }
 }
