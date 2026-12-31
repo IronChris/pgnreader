@@ -11,6 +11,7 @@ mod pgn;
 mod serializer;
 mod si5;
 mod si5_import;
+mod si5_library;
 mod si5_writer;
 mod sound;
 mod tree;
