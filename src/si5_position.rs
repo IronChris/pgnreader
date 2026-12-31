@@ -470,6 +470,97 @@ pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
     best
 }
 
+/// Emit EVERY position an ALREADY-DECODED game's full tree reaches (the
+/// sidecar BUILD's core — the sign-off's decision 2: the v2.1 FULL-TREE walk
+/// with the earliest-ply prune OFF, because the sidecar wants every position,
+/// not the first match). Each emitted entry is the position's normalized KEY
+/// (the FEN's first four fields — the SAME identity the search uses, so a
+/// sidecar hit and a replay hit cannot drift) + the 1-based ply. The query
+/// engine ([`replay_decoded`]) is NOT changed — this is a separate build-only
+/// walk sharing the DFS shape (mainline-first, arena order) but with no query
+/// and no prune. A SAN that does not parse / is illegal ends THAT line (never
+/// the whole game), same as the query walk.
+pub fn emit_all_positions(d: &DecodedGame, out: &mut Vec<(String, u32)>) {
+    let castling = if d.entry.chess960 {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
+    };
+    let start = match &d.start_fen {
+        Some(fen) => match fen.parse::<Fen>() {
+            Ok(f) => Chess::from_setup_unchecked(f.into_setup(), castling),
+            // An unparseable start FEN: no positions can be replayed (the
+            // build skips this game's positions — the same outcome as a
+            // corrupt game, never fatal).
+            Err(_) => return,
+        },
+        None => Chess::default(),
+    };
+    // The mainline chain (the recorded true chain — see `replay_decoded`).
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = d.arena[0].children.first().copied();
+    while let Some(c) = cur {
+        chain.push(c);
+        cur = d.mainline.get(c).copied().flatten();
+    }
+    // The DFS stack: (node, the path from the root INCLUSIVE, the position
+    // BEFORE the node's move). Mainline-first, arena order — the same order
+    // as the query walk (deterministic).
+    let mut stack: Vec<(usize, Vec<usize>, Chess)> = Vec::new();
+    let mut seed: Vec<usize> = Vec::new();
+    if let Some(&mc) = chain.first() {
+        seed.push(mc);
+    }
+    for &c in &d.arena[0].children {
+        if !seed.contains(&c) {
+            seed.push(c);
+        }
+    }
+    for child in seed.into_iter().rev() {
+        stack.push((child, vec![child], start.clone()));
+    }
+    while let Some((node, path, pos_before)) = stack.pop() {
+        let san = d.arena[node].san.trim_end_matches(['+', '#']);
+        let parsed = match shakmaty::san::San::from_ascii(san.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => continue, // this LINE ends here
+        };
+        let Ok(m) = parsed.to_move(&pos_before) else {
+            continue; // an illegal move on this line ends the line
+        };
+        let mut pos = pos_before.clone();
+        pos.play_unchecked(m);
+        let ply = path.len() as u32;
+        // NO prune (decision 2): emit EVERY position this line reaches.
+        if let Some(key) = position_key(&pos) {
+            out.push((key, ply));
+        }
+        let mut children: Vec<usize> = Vec::new();
+        if let Some(next) = d.mainline.get(node).copied().flatten() {
+            children.push(next);
+        }
+        for &c in &d.arena[node].children {
+            if !children.contains(&c) {
+                children.push(c);
+            }
+        }
+        for c in children.into_iter().rev() {
+            let mut child_path = path.clone();
+            child_path.push(c);
+            stack.push((c, child_path, pos.clone()));
+        }
+    }
+}
+
+/// The normalized position key of a live position (the FEN's first four
+/// fields — placement, side, castling, ep — the Build-2 identity). Rendered
+/// with `EnPassantMode::Always` (the same mode the search's `matches` uses),
+/// so the key is IDENTICAL to what `PositionQuery::matches` compares against.
+fn position_key(pos: &Chess) -> Option<String> {
+    let fen = Fen::from_position(pos, shakmaty::EnPassantMode::Always).to_string();
+    normalize_position_fen(&fen)
+}
+
 /// The position search over a store: the matsig pre-filter pass over the
 /// raw index, then the replay over the survivors. This is the FULL-CORPUS
 /// scan (option 1); the filtered-subset path (option 2) feeds `games` a
