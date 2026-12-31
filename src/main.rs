@@ -277,6 +277,51 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless PLAYER-SEARCH INDEX build (the player-search speedup, commit
+    // 2/4): build BOTH sidecars — the sorted-name index (`<stem>.si5nameidx`,
+    // SCid's sorted-Idx + binary-search trick) and the player->games
+    // posting-list sidecar (`<stem>.si5playeridx`, one pass over the index
+    // records). The store is READ-ONLY (the sidecars are separate derived
+    // files; the SI5 triple is never touched). No config is read or written —
+    // the isolated discipline.
+    //   --build-playeridx <stem>
+    if let Some(pos) = args.iter().position(|a| a == "--build-playeridx") {
+        let stem = args.get(pos + 1).cloned();
+        match stem {
+            Some(stem) => {
+                build_playeridx_job(&stem);
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --build-playeridx <stem>");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Headless PLAYER SEARCH over the built sidecars (the player-search
+    // speedup, commit 2/4): the name search via the sorted-name index + the
+    // posting lists (O(log n + matches), milliseconds) instead of the O(corpus)
+    // index scan. When a sidecar is ABSENT or STALE, the search FALLS BACK to
+    // the scan SILENTLY (the scan is always correct — the sidecars are just
+    // faster). Read-only; no config touched.
+    //   --find-player <stem> <query> [field]
+    if let Some(pos) = args.iter().position(|a| a == "--find-player") {
+        let stem = args.get(pos + 1).cloned();
+        let query = args.get(pos + 2).cloned();
+        let field = args.get(pos + 3).cloned();
+        match (stem, query) {
+            (Some(stem), Some(query)) => {
+                find_player_job(&stem, &query, field.as_deref());
+                return Ok(());
+            }
+            _ => {
+                eprintln!("usage: --find-player <stem> <query> [field]");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless IN-PLACE PATCH of a store's derived home-pawn fields (the
     // 3b Part 1 — docs/phase3b-hpsig-prefilter-proposal.md): rewrites
     // EXACTLY 9 bytes per index record (byte 47 — the half-byte count +
@@ -1535,6 +1580,176 @@ fn find_position_indexed_job(stem: &str, filter_name: &str, fen: &str) {
         .map(|idx| idx.filter_spec)
         .filter(|s| !s.is_empty());
     find_position_job(stem, fen, filter_spec.as_deref());
+}
+
+/// The headless player-search index build (the player-search speedup, commit
+/// 2/4): `--build-playeridx <stem>`. Builds BOTH sidecars — the sorted-name
+/// index (`<stem>.si5nameidx`) and the player->games posting list
+/// (`<stem>.si5playeridx`). The store is READ-ONLY (the sidecars are separate
+/// derived files). Prints the build times + the sidecar sizes. Exit 0 =
+/// built, 1 = failed.
+fn build_playeridx_job(stem: &str) {
+    println!("== pgnreader --build-playeridx ==");
+    println!("stem: {stem}");
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("BUILD FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let total = reader.game_count();
+    println!("games: {total}");
+    // The sorted-name index (the fast SCid-style name lookup).
+    let t0 = std::time::Instant::now();
+    let name_idx = si5_playeridx::build_nameidx(&reader, total);
+    let t_name = t0.elapsed();
+    let name_path = si5_playeridx::nameidx_path(stem);
+    if let Err(e) = name_idx.save(&name_path) {
+        eprintln!("BUILD FAILED: save {}: {e}", name_path.display());
+        std::process::exit(1);
+    }
+    // The posting-list sidecar (the player->games direction — the 5.5 s fix).
+    let t1 = std::time::Instant::now();
+    match si5_playeridx::build_playeridx(&mut reader, total) {
+        Ok(player_idx) => {
+            let t_post = t1.elapsed();
+            let post_path = si5_playeridx::playeridx_path(stem);
+            if let Err(e) = player_idx.save(&post_path) {
+                eprintln!("BUILD FAILED: save {}: {e}", post_path.display());
+                std::process::exit(1);
+            }
+            let name_sz = std::fs::metadata(&name_path).map(|m| m.len()).unwrap_or(0);
+            let post_sz = std::fs::metadata(&post_path).map(|m| m.len()).unwrap_or(0);
+            println!(
+                "PLAYERIDX: nameidx {} ({} B, {:.1}s) + playeridx {} postings ({} B, {:.1}s)",
+                name_idx.names[0].len(),
+                name_sz,
+                t_name.as_secs_f64(),
+                player_idx.postings.len(),
+                post_sz,
+                t_post.as_secs_f64()
+            );
+            println!(
+                "sidecars: {} + {}",
+                name_path.display(),
+                post_path.display()
+            );
+        }
+        Err(e) => {
+            eprintln!("BUILD FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The headless player search (the player-search speedup, commit 2/4):
+/// `--find-player <stem> <query> [field]`. Searches via the built sidecars
+/// (the sorted-name index + the posting lists — O(log n + matches),
+/// milliseconds). When a sidecar is ABSENT or STALE, the search FALLS BACK to
+/// the O(corpus) scan SILENTLY (the scan is always correct — the sidecars are
+/// just faster). Read-only; no config touched.
+fn find_player_job(stem: &str, query: &str, field: Option<&str>) {
+    println!("== pgnreader --find-player ==");
+    println!("stem: {stem}");
+    println!("query: {query}");
+    let field_name = field.unwrap_or("player");
+    println!("field: {field_name}");
+    // The sidecars are PLAYER-specific (the posting lists are keyed by player
+    // id); a non-player field falls back to the scan (the sidecars do not
+    // cover it).
+    if field_name != "player" && field_name != "Player" {
+        println!("field {field_name:?} is not covered by the player sidecars; using the scan");
+        let mut store = match si5_library::Si5Store::open(stem) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SEARCH FAILED: open {stem}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let f = match field_name {
+            "event" | "Event" => si5_library::NameField::Event,
+            "site" | "Site" => si5_library::NameField::Site,
+            "round" | "Round" => si5_library::NameField::Round,
+            _ => si5_library::NameField::Player,
+        };
+        let hits = store.find_by_name(f, query, 0);
+        println!("hits: {}", hits.len());
+        return;
+    }
+    let name_path = si5_playeridx::nameidx_path(stem);
+    let post_path = si5_playeridx::playeridx_path(stem);
+    // Try the sidecars: load both + staleness-check + query.
+    let both = si5_playeridx::NameIndex::load(&name_path)
+        .and_then(|n| si5_playeridx::PlayerIndex::load(&post_path).map(|p| (n, p)));
+    if let Ok((name_idx, player_idx)) = both {
+        let mut store = match si5_library::Si5Store::open(stem) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("SEARCH FAILED: open {stem}: {e}");
+                std::process::exit(1);
+            }
+        };
+        if name_idx.is_stale_for(store.count()) || player_idx.is_stale_for(store.count()) {
+            println!(
+                "sidecars STALE (built for {} games, store now {}); falling back to the scan",
+                name_idx.games,
+                store.count()
+            );
+        } else {
+            let t0 = std::time::Instant::now();
+            let hits = si5_playeridx::search_players(
+                &name_idx,
+                &player_idx,
+                query,
+                si5_library::NAME_SEARCH_CAP,
+                true,
+            );
+            let el = t0.elapsed().as_secs_f64();
+            println!();
+            println!("== results (sidecars) ==");
+            println!("hits: {} ({:.3}s)", hits.len(), el);
+            for game in hits.iter().take(50) {
+                let row = store.row(*game).ok();
+                let players = row
+                    .as_ref()
+                    .map(|r| format!("{} vs {}", r.white, r.black))
+                    .unwrap_or_else(|| "?".into());
+                println!("  game {game} — {players}");
+            }
+            if hits.len() > 50 {
+                println!("  ... and {} more", hits.len() - 50);
+            }
+            return;
+        }
+    } else {
+        println!("sidecars unavailable; falling back to the scan");
+    }
+    // The fallback: the O(corpus) scan (always correct).
+    let mut store = match si5_library::Si5Store::open(stem) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SEARCH FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let hits = store.find_by_name(si5_library::NameField::Player, query, 0);
+    let el = t0.elapsed().as_secs_f64();
+    println!();
+    println!("== results (scan fallback) ==");
+    println!("hits: {} ({:.3}s)", hits.len(), el);
+    for game in hits.iter().take(50) {
+        let row = store.row(*game).ok();
+        let players = row
+            .as_ref()
+            .map(|r| format!("{} vs {}", r.white, r.black))
+            .unwrap_or_else(|| "?".into());
+        println!("  game {game} — {players}");
+    }
+    if hits.len() > 50 {
+        println!("  ... and {} more", hits.len() - 50);
+    }
 }
 
 /// The headless in-place patch (the 3b Part 1): `--patch-hpsig <stem>`.
