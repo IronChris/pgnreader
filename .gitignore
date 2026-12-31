@@ -3,14 +3,14 @@ target-scan/
 dist/
 
 # Local session/handoff docs — kept out of the public repo
-handoff.md
+# (handoff.md + SESSION_PROMPT.md are now TRACKED by the user's decision,
+# 2026-12-31 — their ignore lines are gone so edits show in git status)
 NEXT_SESSION_PROMPT.md
 NEXT_SESSION_PROMPT_*.md
 NIGHT_PROMPT.md
 NIGHT_PROMPT_TONIGHT.md
 NIGHT_REPORT.md
 SESSION_REPORT.md
-SESSION_PROMPT.md
 
 # Local drafts (issue text awaiting a token to file) — not for the repo
 docs/issue-*-draft.md
