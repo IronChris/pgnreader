@@ -4,6 +4,173 @@ Desktop chess **PGN reader + lichess-style analysis board** in Rust (egui + shak
 hand-rolled UCI/Stockfish client). This file is the context dump for a fresh session — read it
 before touching the code.
 
+- **SIDECAR DESIGN — THE SUBSET POSITION INDEX (DESIGN-ONLY, 2026-12-31
+  ~20:25 local, user: "33 gb is to much , go with the subset" then "Your leans on
+  all three, then write it into handoff.md and I'll sign off before any code").
+  NO CODE until the sign-off is recorded HERE (rule 1). THE THREE LEANS the user
+  approved: (1) the subset is defined by a NAMED PERSISTED FILTER (the 3a
+  `Si5Filter` spec, serialized into the sidecar's header — the most general, it
+  reuses the existing filter code exactly); (2) ONE SIDECAR PER NAMED FILTER
+  (`<stem>.<filtername>.si5posindex` — they compose, none goes stale because of
+  another, delete-one is safe); (3) the granularity is a SUBSET (100 MB - 1 GB),
+  NOT the whole corpus (the 33 GB whole-corpus projection was the user's
+  rejection reason).**
+
+  **WHAT IT IS.** A persisted position index over a FILTERED SUBSET of the SI5
+  corpus: instead of replaying games to answer "which games contain position X"
+  (~60s whole-corpus, seconds for a filtered subset via the 3c replay), the
+  subset's positions are precomputed ONCE and stored beside the store, so a query
+  becomes a LOOKUP (milliseconds). It is the 3c design's "option 3" (the sidecar)
+  scoped to a subset — the whole-corpus version stays buried (33 GB, and the
+  measurements eroded its value: the pre-filter + v2.1 made whole-corpus scans
+  60-157s).**
+
+  **THE FORMAT (`<stem>.<filtername>.si5posindex`, the word-index pattern —
+  derived, rebuildable, delete-safe, NEVER inside the SI5 triple).** Line-based,
+  the word index's shape: a HEADER (the format tag `pgnreader-si5-posindex v1`,
+  the FILTER SPEC string — the `Si5Filter`'s canonical serialization, so the
+  sidecar knows its own identity — and the store's game count it was built for,
+  the staleness key), then one line per POSITION: the normalized position KEY
+  (the FEN's first four fields — the Build-2 identity the search already uses) +
+  the game index + the ply. Positions are stored SORTED BY KEY (then game, then
+  ply) so a query is a BINARY SEARCH over the key — the word index's dictionary
+  pattern. The KEY is the search identity, so a sidecar hit and a replay hit are
+  the SAME position by construction (no second normalization to drift). Size:
+  ~300 B/position compact (the key + the two integers); a 1-2M-game ECO family
+  (~78 positions/game) is ~300-600 MB, a date decade (~400k games) ~120 MB — the
+  100 MB - 1 GB band the user approved, NOT 33 GB.**
+
+  **THE BUILD (a resumable background job — the tree/index job pattern, own
+  thread/channel, the frame-loop poll, `catch_unwind`, windowed commits).** One
+  full replay pass over the FILTERED SUBSET: select the subset's games with the
+  3a filter (the index scan — seconds, no blob reads), then for each game run
+  the v2.1 full-tree replay and emit EVERY position it reaches (not just the
+  first match — the sidecar wants ALL positions, so the build uses the walk
+  WITHOUT the earliest-ply prune, but WITH the full-tree variation coverage).
+  Progress in a window (the count). Resumable via a sidecar marker (the games-done
+  count). ONE TIME per filter.**
+
+  **THE QUERY PATH.** A FEN → `normalize_position_fen` (the SAME function the
+  search uses) → binary-search the sidecar's sorted keys → the (game, ply) hits.
+  Milliseconds. The hit IS a 3a row (the 3c/Build-2 load-and-jump machinery) — NO
+  new board path. The CLI grows `--build-posindex <stem> <filtername> <filter-spec>`
+  + `--find-position-indexed <stem> <filtername> <fen>`; the App grows a build
+  entry + a query that uses the sidecar when present (falling back to the replay
+  scan when the sidecar is absent/stale — the replay is ALWAYS correct, the
+  sidecar is the fast path).**
+
+  **STALENESS + SAFETY.** The sidecar is keyed to (the filter spec, the store's
+  game count). An import appends games → the count changes → the sidecar is STALE
+  → the query falls back to the replay (never wrong) + offers a rebuild (the
+  word index's exact mechanism). The sidecar is DERIVED and REBUILDABLE — it is
+  never a source of truth; deleting it is always safe; the SI5 triple is never
+  touched by the build (the sidecar is a SEPARATE file). The read-only fixture
+  discipline holds. `~/chess-data` sidecars are gitignored defensively
+  (`*.si5wordindex`/`*.si5import*` already; a `*.si5posindex` line is added with
+  the build).**
+
+  **WHAT IT DOES NOT TOUCH (the guarantees).** The SI5 reader/writer encoding; the
+  SI5 triple (read-only); library.db; board.rs (the hit reuses the 3a board path);
+  the 3a/3b/3c/v2 surfaces (additive). The v2.1 replay engine is the BUILD's
+  core — it is NOT changed (the build calls it in an all-positions mode, a thin
+  wrapper, not a rewrite).**
+
+  **THE TEST PLAN.** (1) the format round-trip (write + read + the sorted-key
+  binary search finds the right (game, ply)); (2) the header's filter spec + game
+  count round-trip + the staleness detection (a changed game count marks it stale);
+  (3) the build over a SYNTHETIC store (import a tiny PGN, build the sidecar for a
+  filter, query a position the game contains → the hit; query one it does not →
+  no hit); (4) the sidecar hit == the replay hit on the same position (the
+  identity guarantee — both answer the same for a test position); (5) the 51-game
+  fixture (skip-if-missing): build for an empty filter (the whole 51), query the
+  position after 1.e4 → game 0 ply 1, matching the replay's answer; (6) the
+  CLI headless run over a subset of the real store (read-only). Test discipline as
+  usual: `unique_test_dir`, the CRLF/bracket gotchas, clippy's known lints.**
+
+  **THE COMMIT SHAPE (on sign-off):** (1) the sidecar format + the build + the
+  query core + the tests (one commit — the core is the change surface); (2) the
+  CLI flags; (3) the App integration (the build entry + the query-with-fallback);
+  (4) the docs (this design + the implementation record + the measured build time
+  + size for a real subset). Each with gates green BOTH configs before the push,
+  `git commit -F` only, the release identity via the env-var override.**
+
+  **THE OPEN QUESTIONS (the agent's leaning recorded for each — the user
+  decides):** (1) the sidecar's position granularity — EVERY position the game
+  reaches (the lean: the complete index, the ~300 B/position cost is already in
+  the approved band) vs only the positions a query would ask for (impossible —
+  queries are open-ended); (2) the build's variation coverage — the v2.1
+  full-tree walk WITHOUT the prune (the lean: the sidecar wants ALL positions, so
+  the earliest-ply prune is OFF for the build — a build-only mode, the query
+  engine unchanged) vs mainline-only (cheaper but misses variation positions —
+  contradicts v2); (3) the query fallback — when the sidecar is absent/stale, fall
+  back to the replay scan SILENTLY (the lean: the replay is always correct, the
+  sidecar is just faster) vs prompt to rebuild (the word index prompts — recorded
+  as an option); (4) the filter-name namespace — the user picks the name at build
+  time (the lean: `<stem>.<name>.si5posindex`, collision = overwrite-with-warning)
+  vs auto-derived from the filter spec (ugly long names).**
+
+  **NO CODE, NO COMMITS, NO PUSHES until the sign-off is recorded HERE.
+  Effort: ~2 sessions (the format + build + query core is the bulk; the CLI + App
+  are thin wrappers on the proven patterns).**
+
+  **SIGN-OFF 2026-12-31 (~20:35 local, user: "All leans. Record the sign-off in
+  handoff.md and start with commit 1 — format + build + query core + tests, no CLI
+  yet"): ALL FOUR OPEN QUESTIONS RESOLVED AT THE AGENT'S LEANING — (1) the sidecar
+  stores EVERY position the game reaches (the complete index; ~300 B/position is
+  in the approved 100 MB - 1 GB band); (2) the build uses the v2.1 FULL-TREE walk
+  with the earliest-ply prune OFF (a build-only all-positions mode — the sidecar
+  wants every position; the QUERY engine is NOT changed); (3) the query falls back
+  to the replay scan SILENTLY when the sidecar is absent/stale (the replay is
+  always correct — the sidecar is just faster; a prompt-to-rebuild is recorded as
+  an option, not v1); (4) the filter name is USER-PICKED at build time
+  (`<stem>.<name>.si5posindex`; a collision = overwrite-with-warning). Recorded
+  here BEFORE any code, per rule 1. THE COMMIT SERIES: (1) THE SIDEcar FORMAT +
+  THE BUILD + THE QUERY CORE + THE TESTS (no CLI yet — the user's explicit scope);
+  (2) the CLI flags; (3) the App integration; (4) the docs. START with commit 1.
+  Gates green BOTH configs before the push, `git commit -F` only, the release
+  identity via the env-var override.**
+
+  **SIDECAR COMPLETE — FIVE COMMITS LANDED + THE REAL-STORE MEASUREMENT
+  (2026-12-31 ~21:35 local; the corrupt-skip SPLIT OUT as its own fix commit
+  at the user's request — "land the corrupt-game skip + regression test as its
+  own fix commit first, then finish commit 4 with the docs"). THE COMMITS:
+  `63474f5` (the core — the format + the build + the query +
+  `emit_all_positions`; tests 218 -> 223), `74fb1b2` (the CLI —
+  `--build-posindex` + `--find-position-indexed` with the silent replay
+  fallback), `b1cb907` (the App — the "📦 Build position index…" menu entry +
+  the sidecar fast path in the position-search window, both the async and the
+  sync/test paths; tests -> 224), `2d4dc63` (THE FIX — the corrupt-game skip,
+  split out as its own commit; tests 224 -> 225), + the docs (this record +
+  docs/si5-posindex-sidecar.md). Tests 225 + 1 corpus BOTH configs, all gates
+  green, CI green on all code commits. THE REAL-STORE MEASUREMENT (the
+  design promised build time + size; read-only, the patched MEGA store): the
+  eco=B9 subset (312,940 games) -> **24,508,840 positions in 31.8s, sidecar
+  1.6 GB, query 1.e4 -> 311,303 hits in 0.002s (~1000x faster than the replay
+  scan's ~2.9s for the same subset)**. **THE SIZE FINDING (recorded honestly,
+  not hidden): the design's 100 MB - 1 GB band was OPTIMISTIC — a whole ECO
+  letter runs ~1.5 GB (~65 B/position x ~78 positions/game); the band holds
+  for SMALLER subsets (a date decade ~120 MB). The subset discipline (the
+  user's "go with the subset") is what keeps it bounded — pick a subset whose
+  sidecar you're willing to keep; the whole-corpus 33 GB version stays buried.**
+  **THE BUG THE REAL MEASUREMENT CAUGHT (fixed + tested, SPLIT OUT as the
+  fix commit `2d4dc63`): `build_posindex` treated a corrupt game as FATAL —
+  the eco=B9 build DIED on game 204076's "piece index 0 not on the board"
+  (the corpus's ~0.05% damage). Fixed: the build SKIPS + COUNTS corrupt games
+  (the replay engine's discipline — one corrupt game must not abort a
+  corpus-scale build); the regression test `build_skips_corrupt_games` smashes
+  a synthetic game's blob + asserts the build survives + the good games'
+  positions are present. The real build now skips 134 corrupt games in the
+  eco=B9 subset and completes.** THE THREE
+  TEST-CAUGHT BUGS in the core (recorded so they are not re-introduced): (1)
+  the date round-trip — the serializer wrote the PACKED integer, which
+  re-parsed as a different date (fixed: the HUMAN form, `unpack_date_spec`);
+  (2) the iterator-consumption bug — a `for`/`break` header loop ATE the first
+  position entry (fixed: the loader indexes into a collected Vec);
+  (3) the clippy dead-assignment. GOTCHA recorded (read before touching
+  si5_posindex.rs again): the sidecar's position KEY is the search identity
+  (`normalize_position_fen`), so a sidecar hit and a replay hit CANNOT drift —
+  never introduce a second normalization.**
+
 - **V2 DESIGN — VARIATIONS IN THE POSITION SEARCH (DESIGN-ONLY, 2026-12-31
   ~19:20 local, user: "#1, design-first. Write the scope, the multi-branch hit
   rule, and the test plan into handoff.md and show it to me before any code").
