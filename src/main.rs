@@ -124,20 +124,32 @@ fn main() -> eframe::Result<()> {
 
     // Headless word-search index build (Phase 3b): the FAST build over a
     // store's namebase text (Event / Site / White / Black / Round — no blob
-    // read), written to the `<stem>.si5wordindex` sidecar. The store is
-    // READ-ONLY (the index is a separate derived sidecar; the SI5 triple is
-    // never touched). No config is read or written (the stem is the
-    // argument) — the isolated discipline.
-    //   --build-wordindex <stem>
+    // read), or the FULL build (one decode pass over the extra blob tags +
+    // the comments — the annotated-store answer) with `--full` (optionally
+    // `--full <limit>`, a bounded prefix for testing). Written to the
+    // `<stem>.si5wordindex` sidecar. The store is READ-ONLY (the index is
+    // a separate derived sidecar; the SI5 triple is never touched). No
+    // config is read or written (the stem is the argument) — the isolated
+    // discipline.
+    //   --build-wordindex <stem> [--full [limit]]
     if let Some(pos) = args.iter().position(|a| a == "--build-wordindex") {
         let stem = args.get(pos + 1).cloned();
+        let mut full = false;
+        let mut limit = None;
+        for a in args.iter().skip(pos + 2) {
+            if a == "--full" {
+                full = true;
+            } else if full && limit.is_none() {
+                limit = a.parse::<u64>().ok();
+            }
+        }
         match stem {
             Some(stem) => {
-                build_wordindex_job(&stem);
+                build_wordindex_job(&stem, full, limit);
                 return Ok(());
             }
             None => {
-                eprintln!("usage: --build-wordindex <stem>");
+                eprintln!("usage: --build-wordindex <stem> [--full [limit]]");
                 std::process::exit(2);
             }
         }
@@ -437,15 +449,18 @@ fn import_si5_job(pgn: &std::path::Path, stem: &str) {
     }
 }
 
-/// The headless word-search index build (`--build-wordindex <stem>`):
-/// the FAST build (the namebase text only — no blob read) over the store,
-/// written to the `<stem>.si5wordindex` sidecar. The store is READ-ONLY
-/// (the index is a separate derived sidecar; the SI5 triple is never
-/// touched). Prints the progress + the term/posting counts. Exit 0 = built,
-/// 1 = failed.
-fn build_wordindex_job(stem: &str) {
+/// The headless word-search index build (`--build-wordindex <stem>
+/// [--full [limit]]`): the FAST build (the namebase text only — no blob
+/// read) by default, or the FULL build (one decode pass over the extra
+/// blob tags + the comments; `limit` bounds the games for a test prefix)
+/// with `--full`. Written to the `<stem>.si5wordindex` sidecar. The store
+/// is READ-ONLY (the index is a separate derived sidecar; the SI5 triple
+/// is never touched). Prints the progress + the term/posting counts.
+/// Exit 0 = built, 1 = failed.
+fn build_wordindex_job(stem: &str, full: bool, limit: Option<u64>) {
     println!("== pgnreader --build-wordindex ==");
     println!("stem: {stem}");
+    println!("mode: {}", if full { "full" } else { "fast" });
     let mut reader = match si5::Si5Reader::open(stem) {
         Ok(r) => r,
         Err(e) => {
@@ -467,7 +482,11 @@ fn build_wordindex_job(stem: &str) {
         }
     });
     let t0 = std::time::Instant::now();
-    let result = si5_wordindex::build_fast(&mut reader, stem, Some(tx));
+    let result = if full {
+        si5_wordindex::build_full(&mut reader, stem, Some(tx), limit)
+    } else {
+        si5_wordindex::build_fast(&mut reader, stem, Some(tx))
+    };
     let _ = handle.join();
     match result {
         Ok(idx) => {

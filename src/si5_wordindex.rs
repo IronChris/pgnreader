@@ -321,6 +321,127 @@ pub fn build_fast(
     Ok(idx)
 }
 
+/// The FULL builder (the sign-off's answer 1, full mode — the
+/// annotated-store answer): ONE decode pass per game (`read_game`),
+/// indexing the namebase text (Event / Site / White / Black / Round) +
+/// the EXTRA blob tags (everything beyond the standard + Elo tags the
+/// reader reconstructs — the Opening, Annotator, Source, ...) + the
+/// COMMENTS. Same posting-file format (`mode full`); the index is keyed
+/// to the FULL game count (a `limit` prefix build is for tests — the
+/// sidecar's game count must match the store for freshness).
+///
+/// The per-name token memo (handoff.md's note) is the optimisation for
+/// the repeated namebase strings: the decode re-reads the SAME names
+/// game after game (a few thousand distinct players/events/sites in a
+/// whole corpus), and the tokenization is memoised by name id — the
+/// counts merge the per-name token lists instead of re-tokenizing.
+/// `progress` is polled at window boundaries (the build job's pattern;
+/// `None` for the headless CLI). `limit` bounds the games indexed
+/// (`None` = the whole store).
+pub fn build_full(
+    reader: &mut Si5Reader,
+    stem: &str,
+    progress: Option<std::sync::mpsc::Sender<u64>>,
+    limit: Option<u64>,
+) -> Result<WordIndex, String> {
+    let total = reader.game_count();
+    let n = limit.unwrap_or(total).min(total);
+    // term -> the postings (game indices in order, tf per game).
+    let mut terms: HashMap<String, Vec<Posting>> = HashMap::new();
+    // The per-name token memo (handoff.md's note): the decode re-reads
+    // the SAME namebase strings game after game (a few thousand distinct
+    // players/events/sites across a whole corpus), so each name's tokens
+    // are computed ONCE per name id and merged into the game's counts.
+    // Keyed (slot, id) — the five slots (white/black/event/site/round)
+    // can reuse the same id value.
+    let mut memo: HashMap<(u8, u32), Vec<String>> = HashMap::new();
+    let window = 100_000u64;
+    let mut decode_errors = 0u64;
+    for game in 0..n {
+        // The decode pass: the extra tags + the comments live in the
+        // blob; the standard tags are reconstructed from the index +
+        // the namebase.
+        let decoded = match reader.read_game(game) {
+            Ok(d) => d,
+            // A corrupt game is SKIPPED and counted (the reader records
+            // the corpus's own damage — the scan measured ~0.05%); the
+            // build continues. Recorded, never fatal.
+            Err(_e) => {
+                decode_errors += 1;
+                continue;
+            }
+        };
+        let entry = decoded.entry;
+        // The five namebase names, tokenized ONCE per (slot, id) (the
+        // memo); the counts merge the per-name token lists.
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let ids: [(u8, u32); 5] = [
+            (0, entry.white_id),
+            (1, entry.black_id),
+            (2, entry.event_id),
+            (3, entry.site_id),
+            (4, entry.round_id),
+        ];
+        for (slot, id) in ids {
+            let tokens = memo.entry((slot, id)).or_insert_with(|| {
+                let name = match slot {
+                    0 => reader.namebase.white(id),
+                    1 => reader.namebase.black(id),
+                    2 => reader.namebase.event(id),
+                    3 => reader.namebase.site(id),
+                    _ => reader.namebase.round(id),
+                };
+                tokenize(&name)
+            });
+            for t in tokens {
+                *counts.entry(t.clone()).or_insert(0) += 1;
+            }
+        }
+        // The EXTRA blob tags: everything the reader reconstructs beyond
+        // the standard + Elo tags (the Opening when present, Annotator,
+        // Variation, Source, ...). Index the tag NAME + VALUE (the
+        // Opening's name is the fixed "Opening"; the value is the text).
+        for (name, value) in &decoded.tags {
+            match name.as_str() {
+                "Event" | "Site" | "Date" | "Round" | "White" | "Black" | "Result" | "WhiteElo"
+                | "BlackElo" => continue,
+                _ => {
+                    for t in tokenize(value) {
+                        *counts.entry(t).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        // The comments (the annotated stores' real payload).
+        for c in &decoded.comments {
+            for t in tokenize(c) {
+                *counts.entry(t).or_insert(0) += 1;
+            }
+        }
+        for (term, tf) in counts {
+            terms.entry(term).or_default().push(Posting { game, tf });
+        }
+        if progress.is_some() && game % window == 0 && game > 0 {
+            if let Some(tx) = progress.as_ref() {
+                let _ = tx.send(game);
+            }
+        }
+    }
+    if decode_errors > 0 {
+        eprintln!("build_full: skipped {decode_errors} corrupt game(s)");
+    }
+    if let Some(tx) = progress.as_ref() {
+        let _ = tx.send(n);
+    }
+    let idx = WordIndex {
+        built_for_games: total,
+        mode: "full".to_string(),
+        terms,
+    };
+    idx.save(stem)?;
+    Ok(idx)
+}
+
 impl WordIndex {
     /// Write the index to its sidecar (the term-sorted posting file).
     pub fn save(&self, stem: &str) -> Result<(), String> {
@@ -487,6 +608,67 @@ mod tests {
         assert!(idx.query("", 10).is_empty());
         // The limit caps the result.
         assert_eq!(idx.query("chennai", 2).len(), 2);
+    }
+
+    /// The FULL build over a synthetic store WITH a comment + an extra
+    /// tag (the driver stores both — `PgnMove.comment` round-trips through
+    /// the writer's comment slot, the extra tags through the blob):
+    /// build_full indexes them, the query finds them, the mode header
+    /// says "full", and a `limit` prefix build only covers the prefix.
+    #[test]
+    fn full_build_indexes_comments_and_extra_tags() {
+        let text = "[Event \"Chennai Open\"]\n[Site \"Chennai\"]\n[Date \"2026.01.01\"]\n\
+                    [Round \"-\"]\n[White \"alice\"]\n[Black \"bob\"]\n\
+                    [Annotator \"silman\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 {a brilliant save} 2. Nf3 Nc6 1-0\n\n\
+                    [Event \"Memorial\"]\n[Site \"Berlin\"]\n[Date \"2026.01.02\"]\n\
+                    [Round \"-\"]\n[White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n\
+                    1. d4 d5 0-1\n\n";
+        let dir = unique_test_dir("fullbuild");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        let idx = build_full(&mut reader, &stem, None, None).expect("build");
+        assert_eq!(idx.built_for_games, 2);
+        assert_eq!(idx.mode, "full");
+
+        // The round-trip through the sidecar: the mode header says full.
+        let loaded = WordIndex::load(&stem).expect("load").expect("present");
+        assert_eq!(loaded.mode, "full");
+        assert_eq!(loaded.terms.len(), idx.terms.len());
+
+        // The COMMENT's text is indexed (the full build's payload).
+        assert_eq!(loaded.query("brilliant", 10), vec![0]);
+        assert_eq!(loaded.query("save", 10), vec![0]);
+        // The EXTRA tag's value is indexed.
+        assert_eq!(loaded.query("silman", 10), vec![0]);
+        // The namebase text still is (the fast build's text is a subset).
+        assert_eq!(loaded.query("chennai", 10), vec![0]);
+        assert_eq!(loaded.query("memorial", 10), vec![1]);
+        // A term from neither game finds nothing.
+        assert!(loaded.query("zzznomatch", 10).is_empty());
+
+        // The LIMIT prefix: a fresh store + a prefix build covers only
+        // game 0 (game 1's terms are absent; the index still records the
+        // FULL game count so the staleness check stays exact).
+        let stem2 = dir.join("db2").to_string_lossy().to_string();
+        let pgn2 = dir.join("in2.pgn");
+        std::fs::write(&pgn2, text).unwrap();
+        crate::si5_import::import_pgn_to_si5(&pgn2, &stem2, None).expect("import2");
+        let mut reader2 = crate::si5::Si5Reader::open(&stem2).expect("open2");
+        let idx2 = build_full(&mut reader2, &stem2, None, Some(1)).expect("build2");
+        assert_eq!(idx2.built_for_games, 2, "keyed to the FULL count");
+        assert!(!idx2.is_stale_for(2));
+        assert_eq!(idx2.query("brilliant", 10), vec![0]);
+        assert!(
+            idx2.query("memorial", 10).is_empty(),
+            "the prefix build never saw game 1"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The FAST build over a synthetic store (the driver-built fixture):
