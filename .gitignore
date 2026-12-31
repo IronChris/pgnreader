@@ -1,4 +1,5 @@
 target/
+target-scan/
 dist/
 
 # Local session/handoff docs — kept out of the public repo
