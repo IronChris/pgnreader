@@ -3,8 +3,9 @@ target-scan/
 dist/
 
 # Local session/handoff docs — kept out of the public repo
-# (handoff.md stays TRACKED by the user's decision, 2026-12-31; SESSION_PROMPT.md
-# is IGNORED again — the user asked for it off GitHub, 2026-12-31 ~22:09)
+# (BOTH handoff.md + SESSION_PROMPT.md are IGNORED — the user asked for them off
+# GitHub, 2026-12-31 ~22:10; the local files stay, git no longer tracks them)
+handoff.md
 SESSION_PROMPT.md
 NEXT_SESSION_PROMPT.md
 NEXT_SESSION_PROMPT_*.md
