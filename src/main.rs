@@ -1283,6 +1283,13 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
         let mut bytes = [0u8; 56];
         bytes.copy_from_slice(rec);
         let raw = si5_position::RawIndex { bytes };
+        // The hpSig pre-filter FIRST (the stronger — the 3b decision 5's
+        // order hpSig -> matsig -> replay), then the matsig check.
+        if !raw.hpsig_possible_match(query_ref.hpsig()) {
+            report.rejected_by_hpsig += 1;
+            done += 1;
+            continue;
+        }
         if !raw.matsig_reachable(query_ref.matsig()) {
             report.rejected_by_matsig += 1;
             done += 1;
@@ -1327,9 +1334,10 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
     println!();
     println!("scanned: {done} of {set_len} games in {el:.1}s");
     println!(
-        "  matched: {} | no match: {} | rejected by matsig: {} | corrupt: {} | index errors: {}",
+        "  matched: {} | no match: {} | rejected by hpsig: {} | rejected by matsig: {} | corrupt: {} | index errors: {}",
         report.matched,
         report.no_match,
+        report.rejected_by_hpsig,
         report.rejected_by_matsig,
         report.corrupt,
         report.index_errors

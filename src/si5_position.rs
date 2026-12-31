@@ -9,12 +9,17 @@
 //! - **MAINLINE-ONLY for v1** (the corpus is 99.6% variation-free — only
 //!   54,189 of 13.5M games carry any variation; variations are a recorded
 //!   v2).
-//! - **The MATSIG pre-filter only** (the reference's `matsig_isReachable`,
-//!   matsig.cpp:56 — the query's material must be reachable from the game's
-//!   FINAL material; a pure index-record check, no blob read, measured
-//!   99.42% pass — weak but free and never wrong). The hpSig pre-filter is
-//!   BLOCKED on a writer-side `homePawnData` encoding fix (recorded in
-//!   handoff.md + docs/phase3c-position-search.md) and is NOT used here.
+//! - **The hpSig pre-filter FIRST, then matsig** (the 3b Part 2 sign-off,
+//!   2026-12-31 "go on with part two then" — the reference's
+//!   `hpSig_PossibleMatch`, matsig.cpp:97: the query's home-pawn signature
+//!   must be reachable from the game's recorded home-pawn change list — a
+//!   pure index-record check, no blob read, and the STRONG filter; the
+//!   3b decision 5's order hpSig -> matsig -> replay, each counted
+//!   separately). The prerequisite the 3c design recorded is SATISFIED: the
+//!   MEGA store's `homePawnData` was fixed in place by `--patch-hpsig`
+//!   (3b Part 1, `b996295`), and a fresh post-`99de4c2` import is correct
+//!   by construction. The defensive malformed-field rule: a malformed
+//!   derived field is treated as a POSSIBLE match, NEVER a wrong rejection.
 //! - **The Build-2 position normalization** (library.rs `normalize_position_
 //!   fen`): a position's identity is its FEN's FIRST FOUR FIELDS —
 //!   placement, side to move, castling, en-passant target. The halfmove/
@@ -38,13 +43,18 @@
 use shakmaty::{fen::Fen, CastlingMode, Chess, FromSetup, Position};
 
 use crate::si5::{DecodedGame, Si5Reader};
-use crate::si5_writer::mat_sig_from_board;
+use crate::si5_writer::{hp_sig, mat_sig_from_board};
 
 /// The index record's flag bits (indexentry.h IDX_FLAG_*; the writer's
 /// si5_writer.rs:106 mirrors them).
 const IDX_FLAG_START: u32 = 1 << 0; // the game has its own start position
 const IDX_FLAG_PROMO: u32 = 1 << 1; // the game contains promotion(s)
 const IDX_FLAG_UPROMO: u32 = 1 << 2; // ... underpromotions
+
+/// The standard-start home-pawn signature (position.cpp HPSIG_StdStart):
+/// all 16 home pawns present (GetHPSig's polarity — a pawn ON its home
+/// square SETS its bit).
+const HPSIG_STD_START: u16 = 0xFFFF;
 
 /// One position-search hit: a game whose mainline reached the queried
 /// position, and the ply (1-based; ply 1 = after the first move) it got
@@ -58,15 +68,18 @@ pub struct PositionHit {
     pub ply: u32,
 }
 
-/// The query: a position FEN + the pre-filter's derived material signature.
+/// The query: a position FEN + the pre-filters' derived signatures.
 /// Built once per query ([`PositionQuery::new`]); the replay compares every
 /// mainline position against it.
 #[derive(Debug, Clone)]
 pub struct PositionQuery {
     /// The normalized position key (the FEN's first four fields).
     key: String,
-    /// The query's material signature (the pre-filter's target).
+    /// The query's material signature (the matsig pre-filter's target).
     matsig: u32,
+    /// The query's home-pawn signature (the hpSig pre-filter's target —
+    /// GetHPSig's polarity: a pawn ON its home square SETS its bit).
+    hpsig: u16,
 }
 
 impl PositionQuery {
@@ -77,12 +90,13 @@ impl PositionQuery {
         let key = normalize_position_fen(fen)?;
         // The position itself: parse the FULL FEN (the placement + side +
         // castling + ep are the identity; the counters are ignored by the
-        // key but the board needs them to compute the material signature).
+        // key but the board needs them to compute the signatures).
         let f: Fen = fen.parse().ok()?;
         let pos = Chess::from_setup_unchecked(f.into_setup(), CastlingMode::Standard);
         Some(Self {
             key,
             matsig: mat_sig_from_board(pos.board()),
+            hpsig: hp_sig(pos.board()),
         })
     }
 
@@ -94,6 +108,11 @@ impl PositionQuery {
     /// The query's material signature (the matsig pre-filter's target).
     pub fn matsig(&self) -> u32 {
         self.matsig
+    }
+
+    /// The query's home-pawn signature (the hpSig pre-filter's target).
+    pub fn hpsig(&self) -> u16 {
+        self.hpsig
     }
 
     /// Whether a position matches the query (the normalized key equality —
@@ -219,6 +238,88 @@ impl RawIndex {
         }
         true
     }
+
+    /// The home-pawn count (word 11's high byte — the reference's
+    /// `hpCount`, the number of HALF-BYTES in the change list; the writer's
+    /// `encode_index_entry` packs `home_pawn_count << 8` there).
+    pub fn home_pawn_count(&self) -> u8 {
+        self.bytes[47]
+    }
+
+    /// The home-pawn change list (the 8 bytes at 48..56 — two departures
+    /// per byte, the first in the HIGH nibble).
+    pub fn home_pawn_data(&self) -> [u8; 8] {
+        let mut d = [0u8; 8];
+        d.copy_from_slice(&self.bytes[48..56]);
+        d
+    }
+
+    /// The hpSig pre-filter (the reference's `hpSig_PossibleMatch`,
+    /// matsig.cpp:97 — implemented faithfully): can the game's recorded
+    /// home-pawn change list pass through the query's home-pawn signature?
+    ///
+    /// The walk: start at HPSIG_StdStart (all 16 home pawns); clear one bit
+    /// per change (the departure's bit index, two per byte — the FIRST in
+    /// the HIGH nibble); if the running signature EVER equals the query's,
+    /// the game is a possible match. The reference's early-exit fires when
+    /// the query needs a home pawn the record already cleared (pawns cannot
+    /// reappear on their home rank): `(hpCurrent & hpSig) != hpSig` ->
+    /// reject. A query at the standard start matches ANY game (the
+    /// reference's first line).
+    ///
+    /// THE DEFENSIVE MALFORMED-FIELD RULE (the 3b Part 2 sign-off): a
+    /// malformed derived field is treated as a POSSIBLE match, NEVER a
+    /// wrong rejection — a custom start (IDX_FLAG_START) skips the check
+    /// (the reference's `if (!ie->GetStartFlag())`); a count above the 16
+    /// half-bytes the 8 bytes can hold is malformed (the writer caps at
+    /// 16 — anything else is a store this filter was not proven on) and
+    /// passes; the early-exit only fires when the query's signature is a
+    /// SUBSET of the standard start (a query with a pawn OFF its home rank
+    /// can never match the change-list walk — treating it as a rejection
+    /// would be a wrong rejection of a game the walk cannot represent).
+    pub fn hpsig_possible_match(&self, query_hpsig: u16) -> bool {
+        // The custom-start skip (the reference's exact guard).
+        if self.raw_flags() & IDX_FLAG_START != 0 {
+            return true;
+        }
+        // The standard start matches any game (the reference's first line).
+        if query_hpsig == HPSIG_STD_START {
+            return true;
+        }
+        let count = self.home_pawn_count();
+        // The malformed-field conservatism: the count is the number of
+        // HALF-BYTES the 8 change-list bytes hold (16 max); anything else
+        // is malformed for this filter — pass, never wrongly reject. (A
+        // query's hpSig is always a SUBSET of HPSIG_StdStart by
+        // construction — hp_sig only sets the 16 home bits — so no query
+        // side guard is needed.)
+        if count > 16 {
+            return true;
+        }
+        let data = self.home_pawn_data();
+        let mut hp_current = HPSIG_STD_START;
+        let mut half_byte = 0u8;
+        for i in 0..count {
+            let change = if half_byte == 0 {
+                half_byte = 1;
+                data[i as usize / 2] >> 4
+            } else {
+                half_byte = 0;
+                data[i as usize / 2] & 0x0F
+            };
+            hp_current &= !(1u16 << change);
+            if hp_current == query_hpsig {
+                return true;
+            }
+            // The reference's optimisation: the query needs a home pawn the
+            // record already cleared — pawns cannot reappear on their home
+            // rank, so the game can never match.
+            if (hp_current & query_hpsig) != query_hpsig {
+                return false;
+            }
+        }
+        false
+    }
 }
 
 /// Replay ONE game's mainline against the query. Returns the 1-based ply of
@@ -302,7 +403,9 @@ pub fn find_positions(
     let total = games.end.saturating_sub(games.start);
     let mut done = 0u64;
     for n in games {
-        // The matsig pre-filter (the raw index record — no blob read).
+        // The raw index record (the pre-filters read it directly — no
+        // blob read). The filter order is hpSig FIRST (the stronger),
+        // then matsig (the 3b decision 5).
         let off = n as usize * 56;
         let Some(rec_bytes) = index.get(off..off + 56) else {
             report.index_errors += 1;
@@ -312,6 +415,11 @@ pub fn find_positions(
         let mut bytes = [0u8; 56];
         bytes.copy_from_slice(rec_bytes);
         let raw = RawIndex { bytes };
+        if !raw.hpsig_possible_match(query.hpsig()) {
+            report.rejected_by_hpsig += 1;
+            done += 1;
+            continue;
+        }
         if !raw.matsig_reachable(query.matsig()) {
             report.rejected_by_matsig += 1;
             done += 1;
@@ -345,6 +453,9 @@ pub fn find_positions(
 pub struct PositionSearchReport {
     /// The hits (game + earliest ply), in index order.
     pub hits: Vec<PositionHit>,
+    /// Games the hpSig pre-filter rejected (no blob read — the stronger
+    /// filter, run first).
+    pub rejected_by_hpsig: u64,
     /// Games the matsig pre-filter rejected (no blob read).
     pub rejected_by_matsig: u64,
     /// Games replayed that reached the position.
@@ -471,6 +582,147 @@ mod tests {
             custom.matsig_reachable(start),
             "a custom start always passes"
         );
+    }
+
+    /// A raw record with the given home-pawn fields (byte 47 + 48..56)
+    /// and flags — the hpSig pre-filter's input shape.
+    fn hp_rec(count: u8, data: [u8; 8], flags: u32) -> RawIndex {
+        let mut bytes = [0u8; 56];
+        let w7 = flags & 0x003F_FFFF;
+        bytes[28..32].copy_from_slice(&w7.to_le_bytes());
+        bytes[47] = count;
+        bytes[48..56].copy_from_slice(&data);
+        RawIndex { bytes }
+    }
+
+    /// The hpSig pre-filter over the PATCHED game 0's bytes (the ground
+    /// truth from the 3a fix / the 3b Part 1 patch): the change list
+    /// `b5 4c 89 3d` / hp_count 8 = the departures [11, 5, 4, 12, 8, 9,
+    /// 3, 13]. The running signature passes through every prefix of that
+    /// departure sequence — a query at any prefix is a possible match;
+    /// a query needing a pawn cleared LATER is rejected by the
+    /// early-exit; a query at the standard start matches ANY game.
+    #[test]
+    fn hpsig_pre_filter_over_the_patched_game0() {
+        let data = [0xb5, 0x4c, 0x89, 0x3d, 0, 0, 0, 0];
+        let rec = hp_rec(8, data, 0);
+        // The running signature after each departure (the walk; the bit
+        // indices are the XOR's lowest set bit — the reference's ctz):
+        //   start 0xFFFF; clear 11 -> 0xF7FF; 5 -> 0xF7DF; 4 -> 0xF7CF;
+        //   12 -> 0xE7CF; 8 -> 0xE6CF; 9 -> 0xE4CF; 3 -> 0xE4C7;
+        //   13 -> 0xC4C7. (Bit 13 is an a-FILE bit — 0x2000.)
+        let after = [
+            0xFFFFu16, 0xF7FF, 0xF7DF, 0xF7CF, 0xE7CF, 0xE6CF, 0xE4CF, 0xE4C7, 0xC4C7,
+        ];
+        for &sig in &after {
+            assert!(
+                rec.hpsig_possible_match(sig),
+                "the signature {sig:#06x} is a prefix of the walk — a possible match"
+            );
+        }
+        // The standard start matches ANY game (the reference's first line).
+        assert!(rec.hpsig_possible_match(HPSIG_STD_START));
+        // The rejection cases (the early-exit): a query whose bit set is
+        // NOT a prefix of the walk. The equality check runs BEFORE the
+        // early-exit each step, so a query equal to ANY prefix matches —
+        // the rejections are the queries that are no prefix at all:
+        //
+        // - 0xDFFF (only bit 13 cleared — the query needs e2 home): at
+        //   step 1 the record clears bit 11; hpCurrent = 0xF7FF, and
+        //   0xF7FF & 0xDFFF = 0xD7FF != 0xDFFF -> the query needs a pawn
+        //   the record already cleared -> reject.
+        // - 0xF7BF (bits 5 + 13 cleared — the query keeps e2 + f7 + a7
+        //   home): the record clears bit 11 at step 1 (the query needs
+        //   it home — wait, the query has bit 11 SET = e2 home); at step
+        //   2 the record clears bit 5 (f7) while the query still needs
+        //   f7 home -> the early-exit fires -> reject.
+        assert!(!rec.hpsig_possible_match(0xDFFF));
+        assert!(!rec.hpsig_possible_match(0xF7BF));
+    }
+
+    /// The hpSig pre-filter's defensive rules: the custom-start skip (the
+    /// reference's `if (!ie->GetStartFlag())`) + the malformed-count
+    /// conservatism (a count above 16 half-bytes is malformed — treated
+    /// as a possible match, NEVER a wrong rejection).
+    #[test]
+    fn hpsig_pre_filter_defensive_rules() {
+        // The custom start: ALWAYS a possible match (the reference skips
+        // the speedup for those) — even with a change list that would
+        // reject a standard-start game.
+        let custom = hp_rec(8, [0xb5, 0x4c, 0x89, 0x3d, 0, 0, 0, 0], IDX_FLAG_START);
+        assert!(
+            custom.hpsig_possible_match(!0x800u16),
+            "a custom start always passes"
+        );
+        // The malformed count (> 16): the 8 bytes hold at most 16
+        // half-bytes; a count above that is malformed — pass, never
+        // wrongly reject (the conservative direction).
+        let malformed = hp_rec(17, [0xb5, 0x4c, 0x89, 0x3d, 0, 0, 0, 0], 0);
+        assert!(
+            malformed.hpsig_possible_match(!0x800u16),
+            "a malformed count passes (never a wrong rejection)"
+        );
+        // The empty change list (count 0): only the standard start matches
+        // (the walk never leaves 0xFFFF).
+        let empty = hp_rec(0, [0; 8], 0);
+        assert!(empty.hpsig_possible_match(HPSIG_STD_START));
+        assert!(
+            !empty.hpsig_possible_match(0xFFFE),
+            "no departures, no match"
+        );
+    }
+
+    /// The hpSig pre-filter runs BEFORE the matsig check in
+    /// `find_positions` (the 3b decision 5's order) and the hit set is
+    /// UNCHANGED — the pre-filter only rejects games that cannot match.
+    /// Over a synthetic store: a query whose hpSig rejects the game is
+    /// counted in `rejected_by_hpsig` and never replayed.
+    #[test]
+    fn hpsig_pre_filter_in_find_positions() {
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 *\n\n";
+        let dir = unique_test_dir("pos3c-hpsig");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let index = read_index_bytes(&stem).expect("index");
+        let total = reader.game_count();
+        // The position after 1.e4 e5 2.Nf3 — the FINAL position. Its hpSig
+        // needs e2 + e7 gone (bits 11, 3) — the record's walk passes
+        // through exactly that state (departure 2 clears bit 3), so the
+        // game is a possible match and the replay finds it.
+        let q =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3")
+                .expect("query");
+        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        assert_eq!(report.hit_count(), 1, "the game is found");
+        assert_eq!(
+            report.rejected_by_hpsig, 0,
+            "the game passes the hpSig filter"
+        );
+
+        // The standard start — matches ANY game (the reference's first
+        // line); the replay finds it at... nowhere (the start is not IN
+        // the chain) — but the hpSig filter rejects NOTHING.
+        let q2 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+            .expect("query2");
+        let report2 = find_positions(&mut reader, &index, &q2, 0..total, None, 0).expect("search2");
+        assert_eq!(report2.rejected_by_hpsig, 0, "the standard start passes");
+        // A query with the d2 pawn off home only (bit 12) — the record
+        // (1.e4 e5: departures [11, 3]) clears bit 11 first; the query
+        // needs bit 11 home -> early-exit rejects (never replayed).
+        let q3 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPP1PPPP/RNBQKBNR w KQkq - 0 1")
+            .expect("query3");
+        let report3 = find_positions(&mut reader, &index, &q3, 0..total, None, 0).expect("search3");
+        assert_eq!(
+            report3.rejected_by_hpsig, 1,
+            "the hpSig pre-filter rejects the game (the early-exit)"
+        );
+        assert_eq!(report3.hit_count(), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The replay core: a decoded game's mainline is walked and the query

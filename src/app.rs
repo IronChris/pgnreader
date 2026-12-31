@@ -4571,10 +4571,11 @@ impl App {
                         ));
                         if let Some(r) = &self.si5_pos_report {
                             ui.label(format!(
-                                "scanned {} | matched {} | no match {} | rejected by matsig {} | corrupt {}",
+                                "scanned {} | matched {} | no match {} | rejected by hpsig {} | rejected by matsig {} | corrupt {}",
                                 r.matched + r.no_match + r.corrupt,
                                 r.matched,
                                 r.no_match,
+                                r.rejected_by_hpsig,
                                 r.rejected_by_matsig,
                                 r.corrupt
                             ));
@@ -4602,8 +4603,11 @@ impl App {
                     } else if let Some(r) = &self.si5_pos_report {
                         ui.add_space(6.0);
                         ui.label(format!(
-                            "No game reaches this position (scanned {}; {} rejected by matsig, {} corrupt).",
-                            r.matched + r.no_match + r.corrupt, r.rejected_by_matsig, r.corrupt
+                            "No game reaches this position (scanned {}; {} rejected by hpsig, {} rejected by matsig, {} corrupt).",
+                            r.matched + r.no_match + r.corrupt,
+                            r.rejected_by_hpsig,
+                            r.rejected_by_matsig,
+                            r.corrupt
                         ));
                     }
                 }
@@ -6766,7 +6770,14 @@ impl App {
                     };
                     let mut bytes = [0u8; 56];
                     bytes.copy_from_slice(rec);
+                    // The hpSig pre-filter FIRST (the stronger — the 3b
+                    // decision 5's order), then the matsig check.
                     let raw = crate::si5_position::RawIndex { bytes };
+                    if !raw.hpsig_possible_match(query.hpsig()) {
+                        report.rejected_by_hpsig += 1;
+                        done += 1;
+                        continue;
+                    }
                     if !raw.matsig_reachable(query.matsig()) {
                         report.rejected_by_matsig += 1;
                         done += 1;
@@ -6874,7 +6885,13 @@ impl App {
             };
             let mut bytes = [0u8; 56];
             bytes.copy_from_slice(rec);
+            // The hpSig pre-filter FIRST (the stronger — the 3b decision
+            // 5's order), then the matsig check.
             let raw = crate::si5_position::RawIndex { bytes };
+            if !raw.hpsig_possible_match(query.hpsig()) {
+                report.rejected_by_hpsig += 1;
+                continue;
+            }
             if !raw.matsig_reachable(query.matsig()) {
                 report.rejected_by_matsig += 1;
                 continue;
