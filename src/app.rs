@@ -524,6 +524,25 @@ pub struct App {
     /// grew since the build) or a missing index (build one first). The
     /// filter row shows it + offers a rebuild.
     si5_word_status: Option<String>,
+    /// The loaded player-search sidecars (the player-search speedup,
+    /// commit 3): the sorted-name index + the player->games posting list,
+    /// loaded LAZILY when a name search runs (`None` = not loaded / no
+    /// sidecars yet — the search falls back to the O(corpus) scan).
+    si5_player_sidecars: Option<(
+        crate::si5_playeridx::NameIndex,
+        crate::si5_playeridx::PlayerIndex,
+    )>,
+    /// The player-index build job's progress channel (the tree/index job
+    /// pattern: own thread, own channel, the frame-loop poll,
+    /// `catch_unwind`). `None` when no build runs.
+    si5_playeridx_rx: Option<std::sync::mpsc::Receiver<PlayerIdxBuildMsg>>,
+    /// Whether a player-index build worker is running (the status metric).
+    si5_playeridx_worker: Option<bool>,
+    /// The player-index build's start instant (the elapsed readout).
+    si5_playeridx_started: Option<std::time::Instant>,
+    /// The player-index build's games-done count this run (the progress
+    /// readout).
+    si5_playeridx_done: u64,
     /// The SELECTED SI5 game's index (durable across filter edits — the row
     /// INDEX means nothing once the list is filtered; the highlight is
     /// derived from the index each frame).
@@ -1144,6 +1163,11 @@ impl App {
             si5_word_mode: false,
             si5_word_index: None,
             si5_word_status: None,
+            si5_player_sidecars: None,
+            si5_playeridx_rx: None,
+            si5_playeridx_worker: None,
+            si5_playeridx_started: None,
+            si5_playeridx_done: 0,
             si5_selected_index: None,
             si5_result_pick: 0,
             si5_import_rx: None,
@@ -3372,6 +3396,13 @@ impl App {
             self.poll_si5_posindex_build();
             ctx.request_repaint();
         }
+        // The SI5 player-index build's progress (the player-search speedup,
+        // commit 3): poll the worker's channel every frame while it runs (the
+        // same pattern).
+        if self.si5_playeridx_rx.is_some() {
+            self.poll_si5_playeridx_build();
+            ctx.request_repaint();
+        }
         // The "📊 Index library" job's progress (the import/indexing
         // split): poll the worker's channel every frame while it runs.
         if self.index_rx.is_some() {
@@ -3783,6 +3814,7 @@ impl App {
                 let mut si5_wordindex_fast_clicked = false;
                 let mut si5_wordindex_full_clicked = false;
                 let mut si5_posidx_clicked = false;
+                let mut si5_playeridx_clicked = false;
                 let mut si5_pos_search_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
@@ -3925,6 +3957,26 @@ impl App {
                             .clicked()
                         {
                             si5_posidx_clicked = true;
+                            ui.close_menu();
+                        }
+                        // The player-search speedup (commit 3): build the
+                        // player-search sidecars (the sorted-name index + the
+                        // player->games posting list) — the name search then
+                        // answers from them (milliseconds) instead of the
+                        // O(corpus) scan (~5.5 s on the MEGA store, measured).
+                        // The store is READ-ONLY (the sidecars are derived +
+                        // rebuildable).
+                        if ui
+                            .button("📇 Build player index… (SI5 corpus)")
+                            .on_hover_text(
+                                "Build the player-search sidecars (the sorted-name index + the \n\
+                                 player->games posting list). The name search then answers in \n\
+                                 milliseconds instead of the ~5.5 s corpus scan. The store is \n\
+                                 read-only; the sidecars are derived and rebuildable.",
+                            )
+                            .clicked()
+                        {
+                            si5_playeridx_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -4090,6 +4142,9 @@ impl App {
                 }
                 if si5_posidx_clicked {
                     self.start_si5_posindex_build();
+                }
+                if si5_playeridx_clicked {
+                    self.start_si5_playeridx_build();
                 }
                 if stats_clicked {
                     self.trainer_stats_open = true;
@@ -6261,12 +6316,27 @@ impl App {
     /// the word mode is on), the NAME search (a non-empty query), and the
     /// index filter (pages the whole store).
     fn refresh_si5_rows(&mut self) {
+        // The query is CLONED (not borrowed) so the lazy sidecar load below
+        // can take &mut self without conflicting with the borrow (the
+        // player-search speedup, commit 3).
+        let query = self.si5_name_query.trim().to_string();
+        // The lazy player-sidecar load: load the sidecars BEFORE the store
+        // borrow (the load takes &mut self; a no-op when they are already
+        // loaded + fresh; the build job rebuilds them when stale).
+        if !query.is_empty()
+            && self.si5_name_field == crate::si5_library::NameField::Player
+            && !self.si5_word_mode
+        {
+            self.load_si5_player_sidecars();
+        }
+        // The store's game count is read BEFORE the mutable borrow (the
+        // sidecar staleness check below needs it without re-borrowing).
+        let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
         let Some(store) = self.si5_store.as_mut() else {
             self.si5_rows = Vec::new();
             self.si5_rows_total = 0;
             return;
         };
-        let query = self.si5_name_query.trim();
         if self.si5_word_mode && !query.is_empty() {
             // The WORD search (Phase 3b): tokenize -> the index's query
             // (AND by default, the OR fallback, ranked — the sign-off's
@@ -6275,7 +6345,7 @@ impl App {
             // lists nothing; the filter row says why + offers a rebuild.
             let hits: Vec<u64> = match self.si5_word_index.as_ref() {
                 // usize::MAX = no cap (the window pagination slices below).
-                Some(idx) => idx.query(query, usize::MAX),
+                Some(idx) => idx.query(&query, usize::MAX),
                 None => Vec::new(),
             };
             self.si5_rows_total = hits.len();
@@ -6287,9 +6357,32 @@ impl App {
             return;
         }
         if !query.is_empty() {
-            // The name search: a bounded index scan (the cap is the design
-            // answer — page through on demand).
-            let hits = store.find_by_name(self.si5_name_field, query, 0);
+            // The name search. THE PLAYER SIDECARS (the player-search
+            // speedup, commit 3): when the field is Player AND fresh sidecars
+            // are loaded, the search runs over them (O(log n + matches),
+            // milliseconds) instead of the O(corpus) index scan (~5.5 s on the
+            // MEGA store, measured). Absent/stale/non-player field -> the scan
+            // fallback (always correct — the sidecars are just faster).
+            let hits = if self.si5_name_field == crate::si5_library::NameField::Player {
+                if let Some((name_idx, player_idx)) = self.si5_player_sidecars.as_ref() {
+                    if !name_idx.is_stale_for(store_games) && !player_idx.is_stale_for(store_games)
+                    {
+                        crate::si5_playeridx::search_players(
+                            name_idx,
+                            player_idx,
+                            &query,
+                            crate::si5_library::NAME_SEARCH_CAP,
+                            true,
+                        )
+                    } else {
+                        store.find_by_name(self.si5_name_field, &query, 0)
+                    }
+                } else {
+                    store.find_by_name(self.si5_name_field, &query, 0)
+                }
+            } else {
+                store.find_by_name(self.si5_name_field, &query, 0)
+            };
             self.si5_rows_total = hits.len();
             let end = (self.si5_rows_offset + self.library_page_size).min(hits.len());
             self.si5_rows = hits[self.si5_rows_offset.min(hits.len())..end]
@@ -6339,6 +6432,153 @@ impl App {
             Err(e) => {
                 self.si5_word_index = None;
                 self.si5_word_status = Some(format!("Word index unreadable: {e} — rebuild it."));
+            }
+        }
+    }
+
+    // -- The player-search speedup: the sidecar load + the build job --------
+
+    /// Load the player-search sidecars (the sorted-name index + the
+    /// player->games posting list) for the open store — LAZILY (the name
+    /// search calls this when no sidecars are loaded). A missing/stale
+    /// sidecar leaves `si5_player_sidecars` as-is (the search falls back to
+    /// the scan); the build job ("📦 Build player index…") rebuilds them.
+    fn load_si5_player_sidecars(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            return;
+        };
+        // Already loaded + fresh? Leave it.
+        if let Some((name_idx, player_idx)) = self.si5_player_sidecars.as_ref() {
+            let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            if !name_idx.is_stale_for(games) && !player_idx.is_stale_for(games) {
+                return;
+            }
+        }
+        let name_path = crate::si5_playeridx::nameidx_path(&stem);
+        let post_path = crate::si5_playeridx::playeridx_path(&stem);
+        match (
+            crate::si5_playeridx::NameIndex::load(&name_path),
+            crate::si5_playeridx::PlayerIndex::load(&post_path),
+        ) {
+            (Ok(name_idx), Ok(player_idx)) => {
+                self.si5_player_sidecars = Some((name_idx, player_idx));
+            }
+            _ => {
+                // Absent / unreadable / stale — the sidecars stay unloaded;
+                // the search falls back to the scan (never wrong).
+                self.si5_player_sidecars = None;
+            }
+        }
+    }
+
+    /// Start the player-index builder on a background worker (the tree/index
+    /// job pattern — own thread, own channel, the frame-loop poll,
+    /// `catch_unwind`). Builds BOTH sidecars (the sorted-name index + the
+    /// player->games posting list) and writes them next to the store; the
+    /// store is READ-ONLY (the sidecars are DERIVED + REBUILDABLE).
+    fn start_si5_playeridx_build(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Player index: no SI5 store open.".to_string();
+            return;
+        };
+        if self.si5_playeridx_worker.is_some() {
+            self.status = "A player-index build is already running.".to_string();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PlayerIdxBuildMsg>();
+        let stem_owned = stem.clone();
+        // The worker: both sidecars build here (its ticks go to tx, its
+        // result to tx as Done/Failed). `catch_unwind` so a panic is REPORTED.
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reader = match crate::si5::Si5Reader::open(&stem_owned) {
+                    Ok(r) => r,
+                    Err(e) => return Err(format!("open {stem_owned}: {e}")),
+                };
+                let total = reader.game_count();
+                // The sorted-name index (the fast SCid-style name lookup).
+                let name_idx = crate::si5_playeridx::build_nameidx(&reader, total);
+                let name_path = crate::si5_playeridx::nameidx_path(&stem_owned);
+                name_idx.save(&name_path)?;
+                // The posting-list sidecar (the player->games direction).
+                let player_idx = crate::si5_playeridx::build_playeridx(&mut reader, total)?;
+                let post_path = crate::si5_playeridx::playeridx_path(&stem_owned);
+                player_idx.save(&post_path)?;
+                Ok((total, name_idx.names[0].len() as u64))
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(payload) => Err(format!(
+                    "the player-index builder panicked: {}",
+                    panic_message(&*payload)
+                )),
+            };
+            match out {
+                Ok((games, players)) => {
+                    let _ = tx.send(PlayerIdxBuildMsg::Done { games, players });
+                }
+                Err(e) => {
+                    let _ = tx.send(PlayerIdxBuildMsg::Failed(e));
+                }
+            }
+        });
+        self.si5_playeridx_rx = Some(rx);
+        self.si5_playeridx_worker = Some(true);
+        self.si5_playeridx_started = Some(std::time::Instant::now());
+        self.si5_playeridx_done = 0;
+        self.status = "Building the player index …".to_string();
+    }
+
+    /// Poll the player-index build worker's channel (the frame-loop tick —
+    /// the `poll_si5_wordindex_build` pattern).
+    fn poll_si5_playeridx_build(&mut self) {
+        let Some(rx) = self.si5_playeridx_rx.as_ref() else {
+            return;
+        };
+        let mut finished: Option<Result<(u64, u64), String>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(PlayerIdxBuildMsg::Tick(done)) => {
+                    self.si5_playeridx_done = done;
+                }
+                Ok(PlayerIdxBuildMsg::Done { games, players }) => {
+                    finished = Some(Ok((games, players)));
+                }
+                Ok(PlayerIdxBuildMsg::Failed(e)) => {
+                    finished = Some(Err(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("the worker stopped without reporting.".to_string()));
+                    break;
+                }
+            }
+        }
+        let elapsed = self
+            .si5_playeridx_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        match finished {
+            None => {
+                self.status = format!(
+                    "Building the player index … {} game(s) ({elapsed:.0}s elapsed)",
+                    self.si5_playeridx_done
+                );
+            }
+            Some(Ok((games, players))) => {
+                self.si5_playeridx_rx = None;
+                self.si5_playeridx_worker = None;
+                self.status = format!(
+                    "Player index complete: {players} players over {games} games ({elapsed:.0}s). The name search now uses it."
+                );
+                // Reload the sidecars so the next name search sees them.
+                self.si5_player_sidecars = None;
+                self.load_si5_player_sidecars();
+            }
+            Some(Err(e)) => {
+                self.si5_playeridx_rx = None;
+                self.si5_playeridx_worker = None;
+                self.status = format!("Player-index build failed: {e}");
             }
         }
     }
@@ -9057,6 +9297,18 @@ enum PosIndexBuildMsg {
     Failed(String),
 }
 
+/// The SI5 player-index build job's messages (the player-search speedup,
+/// commit 3) — the typed channel the worker relays into (the
+/// `WordIndexBuildMsg` pattern: a tick can never masquerade as a result).
+enum PlayerIdxBuildMsg {
+    /// A window committed: games indexed so far this run.
+    Tick(u64),
+    /// The build finished: (the store's game count, the player count).
+    Done { games: u64, players: u64 },
+    /// The build failed: the error message.
+    Failed(String),
+}
+
 /// Games per indexing window (the "📊 Index library" job's batch size —
 /// the import's `IMPORT_BATCH` discipline: big enough to amortize the
 /// per-game work, small enough that a stop loses one window at most).
@@ -10567,6 +10819,74 @@ mod tests {
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The player-search speedup (commit 3): the App's name search answers
+    /// from the built sidecars — build both sidecars for a synthetic store,
+    /// the name search returns the sidecar's hits (NOT the O(corpus) scan).
+    /// The fallback (no sidecars) still works (the existing tests cover it;
+    /// this pins the sidecar path itself).
+    #[test]
+    fn si5_name_search_uses_the_sidecars() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_playeridx");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-playeridx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Three games: alice smith (0), carol jones (1), eve smith (2).
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice smith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol jones\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"eve smith\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. c4 e5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // Build BOTH sidecars synchronously (the test path — the same build
+        // the menu's worker runs).
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        let total = reader.game_count();
+        let name_idx = crate::si5_playeridx::build_nameidx(&reader, total);
+        let name_path = crate::si5_playeridx::nameidx_path(&stem);
+        name_idx.save(&name_path).expect("save nameidx");
+        let player_idx =
+            crate::si5_playeridx::build_playeridx(&mut reader, total).expect("build playeridx");
+        let post_path = crate::si5_playeridx::playeridx_path(&stem);
+        player_idx.save(&post_path).expect("save playeridx");
+
+        // The name search "smith" — the sidecars cover it (games 0 + 2).
+        app.si5_name_field = crate::si5_library::NameField::Player;
+        app.si5_name_query = "smith".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 2, "smith matches games 0 + 2");
+        assert_eq!(app.si5_rows[0].white, "alice smith");
+        assert_eq!(app.si5_rows[1].white, "eve smith");
+        // The sidecars loaded (the lazy load fired).
+        assert!(
+            app.si5_player_sidecars.is_some(),
+            "the sidecars loaded for the name search"
+        );
+
+        // The IDENTITY guarantee: the sidecar hits == the scan hits.
+        let mut store2 = crate::si5_library::Si5Store::open(&stem).expect("store2");
+        let scan = store2.find_by_name(crate::si5_library::NameField::Player, "smith", 0);
+        let sidecar_hits: Vec<u64> = app.si5_rows.iter().map(|r| r.index).collect();
+        assert_eq!(sidecar_hits, scan, "the sidecar == the scan");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The click-fix regression (the select_si5_game re-search bug): a click
