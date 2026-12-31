@@ -6346,34 +6346,22 @@ impl App {
     /// Load the SI5 game at `abs` (an index into the result set) onto the
     /// board through the `DecodedGame -> PgnGame` adapter.
     fn select_si5_game(&mut self, abs: usize) {
-        // Resolve the abs index to the game's store index: re-derive the
-        // result set's index at `abs` (the name search's hits or the filter
-        // window's row). The window already holds the rows; the abs index
-        // maps into the CURRENT window when the window is the whole set.
+        // Resolve the abs index to the game's store index. THE CLICKED ROW
+        // ALREADY CARRIES ITS STORE INDEX (`Si5Row.index` — set in
+        // `row_from_entry_checked`), so the click reads it straight from the
+        // window's row at `abs - offset` — NO re-search. (The first cut
+        // re-ran the word/name search here just to resolve the index — the
+        // name search's re-run was the FULL O(corpus) scan, ~5.5 s per click
+        // on the MEGA store, measured; the row's index makes it O(1). The
+        // filter branch already did this; the word/name branches now match.)
         let Some(store) = self.si5_store.as_mut() else {
             return;
         };
-        let query = self.si5_name_query.trim();
-        // Resolve the abs index to the game's store index: the WORD search
-        // re-derives the index query (same path as `refresh_si5_rows`), the
-        // name search re-derives the name hits, the filter window reads the
-        // row at `abs - offset` in the window.
-        let game_index = if self.si5_word_mode && !query.is_empty() {
-            let hits: Vec<u64> = match self.si5_word_index.as_ref() {
-                Some(idx) => idx.query(query, usize::MAX),
-                None => Vec::new(),
-            };
-            hits.get(abs).copied()
-        } else if !query.is_empty() {
-            let hits = store.find_by_name(self.si5_name_field, query, 0);
-            hits.get(abs).copied()
-        } else {
-            // The filter window: the row at `abs - offset` in the window.
-            self.si5_rows
-                .get(abs.saturating_sub(self.si5_rows_offset))
-                .map(|r| r.index)
-        };
-        let Some(gi) = game_index else {
+        let Some(gi) = self
+            .si5_rows
+            .get(abs.saturating_sub(self.si5_rows_offset))
+            .map(|r| r.index)
+        else {
             return;
         };
         match store.read_game(gi) {
@@ -10579,6 +10567,78 @@ mod tests {
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The click-fix regression (the select_si5_game re-search bug): a click
+    /// on a name-search result loads the CLICKED game (the row's own store
+    /// index), NOT a re-searched one. The first cut re-ran the name search on
+    /// every click to resolve the index — the FULL O(corpus) scan (~5.5 s per
+    /// click on the MEGA store, measured); the fix reads the index straight
+    /// from the clicked row (O(1)). This test clicks a NON-ZERO row in a
+    /// multi-result name search and asserts the CORRECT game loads — the
+    /// existing test only clicks index 0 after a one-result search, which a
+    /// wrong-index bug would slip through.
+    #[test]
+    fn si5_name_search_click_loads_the_clicked_game() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_click_fix");
+
+        // A synthetic store: THREE games, all with a player matching "smith"
+        // (so the name search returns a MULTI-result set — the click target
+        // is non-zero).
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-click-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice smith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol jones\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"eve smith\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. c4 e5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The name search "smith" matches games 0 + 2 (alice smith, eve
+        // smith) — a TWO-result set. Game 1 (carol jones) does NOT match.
+        app.si5_name_query = "smith".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 2, "smith matches games 0 + 2");
+        assert_eq!(app.si5_rows[0].white, "alice smith");
+        assert_eq!(app.si5_rows[1].white, "eve smith");
+
+        // The click on the SECOND result (eve smith, store index 2) loads
+        // GAME 2 — NOT game 0 (a re-search / wrong-index bug would load the
+        // wrong game). The row's own index resolves it.
+        app.select_si5_game(1);
+        assert_eq!(
+            app.si5_selected_index,
+            Some(2),
+            "the click on the 2nd result loads game 2 (eve smith), not game 0"
+        );
+        assert!(app.board.is_some(), "the game loaded on the board");
+        assert!(app.load_error.is_none(), "no load error");
+
+        // The click on the FIRST result (alice smith, store index 0) loads
+        // game 0.
+        app.select_si5_game(0);
+        assert_eq!(
+            app.si5_selected_index,
+            Some(0),
+            "the 1st result loads game 0"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Phase 3a: the SI5 corpus source — open a synthetic SI5 store, switch
