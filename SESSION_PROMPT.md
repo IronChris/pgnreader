@@ -62,9 +62,17 @@ built; the 3a/3b/3c arc is verified. **DO NOT start anything without a
 fresh user word (rule 1).** The recorded-but-deferred items (all needing
 the user's word — do NOT re-offer unprompted):
 
-- **v2 variations in the position search** (SKIPPED for now by this
-  session's sign-off; mainline-only stands; the corpus is 99.6%
-  variation-free — a completeness item, not a performance one).
+- ~~v2 variations in the position search~~ — **DONE 2026-12-31 ~20:10
+  (the user's fresh word + the all-leans sign-off). The position search
+  now walks the FULL TREE (`b28c1ce` the engine + the pre-filter skip,
+  `08e25f7` the v2.1 prune) — a position reached only inside a variation
+  is a hit; the +8 variation-only games on the 1.e4 query are found, the
+  hit set is a strict superset of v1's. THE v2.1 PRUNE is the load-bearing
+  part: the first v2 cut was 4.7x slower (302.2s vs 64.9s) because it lost
+  v1's early-exit; the prune (`ply >= best -> continue` + the ply-1
+  return) recovers it FULLY — 62.6s / 215,272 games/s, marginally faster
+  than v1, hit set identical. Tests 215 -> 218. Full record: handoff.md's
+  v2 entries.**
 - **The persisted position sidecar** (BURIED by this session's sign-off —
   every measurement argues against it: 33-116 GB for a whole-corpus scan
   that is now 60-157s with the pre-filter).
