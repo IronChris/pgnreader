@@ -68,6 +68,30 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Headless FULL SEQUENTIAL DECODE of an existing SI5 (the user's
+    // "read it sequentially", NIGHT_PROMPT task 3): decodes EVERY game
+    // 0..n with the Phase 1 reader, counts decoded-OK vs decode-errors
+    // (each error logged with index + error + game context, the
+    // e021c7d pattern) + timing, progress every ~100k games.
+    // STRICTLY READ-ONLY — the fixture is never written; no config is
+    // read or written (the stem is the argument) — the isolated
+    // discipline.
+    //   --scan-si5 <stem> [limit]
+    if let Some(pos) = args.iter().position(|a| a == "--scan-si5") {
+        let stem = args.get(pos + 1).cloned();
+        let limit = args.get(pos + 2).and_then(|s| s.parse::<u64>().ok());
+        match stem {
+            Some(stem) => {
+                scan_si5_job(&stem, limit);
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --scan-si5 <stem> [limit]");
+                std::process::exit(2);
+            }
+        }
+    }
+
     // Headless index job (the user-signed-off overnight run, 2026-12-30):
     // runs the SAME job the "📊 Index library" window runs (headers first,
     // then positions) over an EXPLICIT DB path with printed progress.
@@ -317,6 +341,133 @@ fn import_si5_job(pgn: &std::path::Path, stem: &str) {
             std::process::exit(1);
         }
     }
+}
+
+/// The headless full sequential decode (`--scan-si5 <stem> [limit]`):
+/// decodes EVERY game of an existing SI5 with the Phase 1 reader and
+/// counts decoded-OK vs decode-errors. STRICTLY READ-ONLY — the fixture
+/// is never written; decode errors are RECORDED, not fixed (the report
+/// IS the deliverable). Errors carry the game index + context + the
+/// error (the e021c7d discipline: a bare error is undiagnosable).
+/// `limit` (optional) caps the number of games scanned — for the rate
+/// measurement on a bounded prefix.
+fn scan_si5_job(stem: &str, limit: Option<u64>) {
+    println!("== pgnreader --scan-si5 ==");
+    println!("stem: {stem}");
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SCAN FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let total = reader.game_count();
+    let scan_limit = limit.map_or(total, |l| l.min(total));
+    println!("games: {total} (scanning {scan_limit})");
+    let t0 = std::time::Instant::now();
+    let mut ok: u64 = 0;
+    let mut errors: u64 = 0;
+    let mut empty_mainlines: u64 = 0;
+    let mut first_error: Option<(u64, String)> = None;
+    // The panic-hunt trace: with PGNREADER_SCAN_TRACE set, every game
+    // index is printed BEFORE its decode, so a panic names the exact
+    // game (the MEGA scan's shakmaty asserts gave no index otherwise).
+    let trace = std::env::var_os("PGNREADER_SCAN_TRACE").is_some();
+    // PGNREADER_SCAN_TRACE_FROM <n>: dump the entry + blob hex of games
+    // n..n+64 (the panic-hunt window — dumping every game is too slow).
+    let scan_trace_from: u64 = std::env::var("PGNREADER_SCAN_TRACE_FROM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    for n in 0..scan_limit {
+        if trace && n >= scan_trace_from && n < scan_trace_from.saturating_add(64) {
+            eprintln!("SCAN TRACE: game {n}");
+            if let Ok(e) = reader.entry(n) {
+                if let Ok(blob) = reader.game_blob(&e) {
+                    eprintln!(
+                        "SCAN TRACE:   entry w={} b={} hm={} vars={} cmts={} nags={} off={} len={} c960={}",
+                        e.white_id, e.black_id, e.half_moves, e.variation_count,
+                        e.comment_count, e.nag_count, e.offset, e.length, e.chess960
+                    );
+                    eprintln!("SCAN TRACE:   blob {} bytes", blob.len());
+                    for (i, chunk) in blob.chunks(32).enumerate() {
+                        eprint!("SCAN TRACE:   {:04x}:", i * 32);
+                        for b in chunk {
+                            eprint!(" {:02x}", b);
+                        }
+                        eprint!(" |");
+                        for b in chunk {
+                            eprint!(
+                                "{}",
+                                if b.is_ascii_graphic() {
+                                    *b as char
+                                } else {
+                                    '.'
+                                }
+                            );
+                        }
+                        eprintln!("|");
+                    }
+                }
+            }
+        }
+        match reader.read_game(n) {
+            Ok(game) => {
+                ok += 1;
+                // Not an error: a game with zero moves on EVERY branch
+                // is structurally decodable but empty — counted and
+                // reported, never silently absorbed.
+                if !game.arena.iter().any(|node| !node.san.is_empty()) {
+                    empty_mainlines += 1;
+                }
+            }
+            Err(e) => {
+                errors += 1;
+                // The game context for the error line (the index alone
+                // is undiagnosable). The entry may itself fail to read
+                // (an Io error) — then the index is the error.
+                let ctx = match reader.entry(n) {
+                    Ok(entry) => {
+                        let w = reader.namebase.white(entry.white_id);
+                        let b = reader.namebase.black(entry.black_id);
+                        format!("{w} vs {b}, {}", entry.date_string())
+                    }
+                    Err(io) => format!("<entry unreadable: {io}>"),
+                };
+                eprintln!("SCAN decode error game {n} ({ctx}): {e}");
+                if first_error.is_none() {
+                    first_error = Some((n, e.to_string()));
+                }
+            }
+        }
+        // Progress every ~100k games (or every 100k-th of the range for
+        // small bounded scans).
+        let step = (scan_limit / 100).max(1);
+        if (n + 1) % step == 0 || n + 1 == scan_limit {
+            let secs = t0.elapsed().as_secs_f64();
+            let rate = (n + 1) as f64 / secs.max(1e-9);
+            let eta = (scan_limit - n - 1) as f64 / rate.max(1e-9);
+            println!(
+                "  ... {}/{scan_limit} ok={ok} errors={errors} \
+                 ({rate:.0} games/s, eta {eta:.0}s)",
+                n + 1
+            );
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    println!(
+        "SCAN: {} games in {:.1}s => {:.0} games/s; ok={ok}, decode-errors={errors}, \
+         empty-mainlines={empty_mainlines}",
+        scan_limit,
+        secs,
+        scan_limit as f64 / secs.max(1e-9),
+    );
+    if let Some((n, msg)) = first_error {
+        println!("FIRST ERROR: game {n}: {msg}");
+    }
+    // A decode error is a RECORDED result, not a job failure: the exit
+    // code stays 0 and the report is the deliverable (the fixture is
+    // READ-ONLY; nothing is fixed).
 }
 
 fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {

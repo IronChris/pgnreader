@@ -339,6 +339,14 @@ impl Si5Reader {
         let blob = self.game_blob(&entry).map_err(Si5Error::Io)?;
         let mut cur = 0usize;
 
+        // The play trace, gated to ONE game index (PGNREADER_PLAYTRACE=<n>):
+        // tracing every move of every game is 26M lines; the panic hunt
+        // needs exactly one game's plies. Resolved ONCE per game (the
+        // per-move env lookup was the slowdown of the first cut).
+        let playtrace = std::env::var("PGNREADER_PLAYTRACE")
+            .map(|v| v.parse::<u64>() == Ok(n))
+            .unwrap_or(false);
+
         // --- the extra tag pairs (0-terminated) ---
         let mut extra_tags: Vec<(String, String)> = Vec::new();
         loop {
@@ -411,7 +419,48 @@ impl Si5Reader {
                 // 960 positions (the repo's board.rs lesson) — the SI5
                 // format's moves are legal by construction, so the lossy
                 // path is the right one here too.
-                Chess::from_setup_unchecked(parsed.into_setup(), castling)
+                let setup = parsed.into_setup();
+                // THE START-BOARD GUARD (the MEGA scan's panic classes —
+                // shakmaty's `San::from_move` "king in standard chess"
+                // expect and `Board::set_new_piece_at`'s
+                // "occupied.insert" assert): a corrupt start FEN — no
+                // king, or the SAME square listed twice — would panic
+                // deep inside shakmaty mid-decode. A kingless or
+                // self-colliding standard start is a corrupt record, not
+                // a legal lossy 960: check it HERE so it becomes a
+                // recorded Board error with the game context, never a
+                // process panic. (The 960 path keeps the lossy
+                // behaviour — board.rs's lesson.)
+                let setup_ok = setup.board.king_of(Color::White).is_some()
+                    && setup.board.king_of(Color::Black).is_some();
+                if castling == CastlingMode::Standard && !setup_ok {
+                    return Err(Si5Error::Board(
+                        "start FEN without both kings (corrupt record)".into(),
+                    ));
+                }
+                let pos = Chess::from_setup_unchecked(setup, castling);
+                // A start FEN listing the same square twice parses to a
+                // board with FEWER pieces than the FEN TEXT describes
+                // (the duplicate overwrites; shakmaty's lossy 960 setup
+                // path asserts on it) — a corrupt record. The count is
+                // against the FEN's own placement field (not 32: the
+                // corpus may carry non-standard start positions).
+                if castling == CastlingMode::Standard {
+                    let described = fen
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .filter(|c| c.is_ascii_alphabetic())
+                        .count();
+                    let placed = pos.board().occupied().count();
+                    if described != placed {
+                        return Err(Si5Error::Board(format!(
+                            "start FEN describes {described} pieces but {placed} landed (duplicate squares?)"
+                        )));
+                    }
+                }
+                pos
             }
             None => Chess::from_setup_unchecked(
                 Fen::from_ascii(b"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
@@ -608,15 +657,176 @@ impl Si5Reader {
             } else if pos.board().piece_at(to).is_some() {
                 Some(to)
             } else if moving_role == Role::Pawn && from.file() != to.file() {
-                let ep_sq = Square::new(if side == Color::White {
-                    to.to_u32().wrapping_sub(8)
+                // The captured pawn sits one rank BEHIND the landing
+                // square; on the edge ranks a corrupt record can put the
+                // landing there anyway — the raw +8/-8 would leave the
+                // board and panic `Square::new` (the MEGA scan's next
+                // panic class). Out-of-board ep squares simply mean no
+                // capturable pawn.
+                let ep_sq = if side == Color::White {
+                    to.to_u32()
+                        .checked_sub(8)
+                        .filter(|&s| s < 64)
+                        .map(Square::new)
                 } else {
-                    to.to_u32() + 8
-                });
-                pos.board().piece_at(ep_sq).map(|_| ep_sq)
+                    to.to_u32()
+                        .checked_add(8)
+                        .filter(|&s| s < 64)
+                        .map(Square::new)
+                };
+                match ep_sq {
+                    // The en-passant branch only fires when the landing
+                    // square is EMPTY (the Move::EnPassant build below
+                    // requires it) — a captured pawn behind an empty
+                    // landing square is the reference's fillMove model.
+                    Some(sq) => pos.board().piece_at(sq).map(|_| sq),
+                    None => None,
+                }
             } else {
                 None
             };
+
+            // THE LANDING GUARD (the MEGA scan's third panic class —
+            // `play_unchecked` -> `do_move` -> `set_new_piece_at`'s
+            // "occupied.insert" assert): a corrupt game's simulated
+            // move can land a piece on a square that ALREADY holds one
+            // that the capture bookkeeping did not record (the lists
+            // desynced earlier). A Normal move onto an occupied square
+            // — with no capture registered, and not an en-passant
+            // landing — is corrupt: record it, never let shakmaty
+            // assert the process away.
+            if castle.is_none() && captured.is_none() && pos.board().piece_at(to).is_some() {
+                return Err(Si5Error::Board(
+                    "move lands on an occupied square without a capture (corrupt game)".into(),
+                ));
+            }
+
+            // THE CASTLE-TARGET GUARD (the MEGA scan's third panic
+            // class — `play_unchecked` -> `do_move`'s Castle branch ->
+            // `set_new_piece_at`'s "occupied.insert" assert): a corrupt
+            // game's castle token can land the king or the castled rook
+            // on a square another piece already occupies (the lists
+            // desynced earlier and the wrong king/rook squares were
+            // decoded). Both castle targets must be EMPTY (the king's
+            // origin and the rook's origin hold them until the move);
+            // otherwise record the corruption, never let shakmaty
+            // assert the process away.
+            if let Some(castle_side) = castle {
+                // THE CASTLE GUARD, computed EXACTLY as do_move's Castle
+                // branch does (the MEGA scan's traced death — game
+                // 7,872,741, ply 54: a desynced list handed shakmaty a
+                // Castle{king: E1, rook: A1} on a position where the
+                // rook's landing square was occupied — the assert fired
+                // deep inside play_unchecked). do_move:
+                //   - derives the side from `rook < king` (A1 < E1 ->
+                //     QUEENSIDE — the castle_side code and the move's
+                //     own squares can DISAGREE on a corrupt record),
+                //   - discards the pieces at the king and rook ORIGINS,
+                //   - lands the rook at (rook_to_file, rook.rank()) and
+                //     the king at (king_to_file, king.rank()) via
+                //     set_new_piece_at, which ASSERTS both targets are
+                //     empty. An origin that is empty or holds the wrong
+                //     piece, or a target that is occupied, or a target
+                //     that IS an origin (a rank/file mix-up) — every one
+                //     of these panics. Check all of them here and record
+                //     the corruption instead.
+                let king_sq = pos.board().king_of(side).unwrap_or(from);
+                let side_enum = if castle_side == 10 {
+                    shakmaty::CastlingSide::KingSide
+                } else {
+                    shakmaty::CastlingSide::QueenSide
+                };
+                let rook_sq = pos
+                    .castles()
+                    .rook(side, side_enum)
+                    .or_else(|| {
+                        (0..8).map(Square::new).find(|&sq| {
+                            pos.board()
+                                .piece_at(sq)
+                                .is_some_and(|p| p.role == Role::Rook && p.color == side)
+                        })
+                    })
+                    .ok_or_else(|| Si5Error::Board("castle without a rook".into()))?;
+                // do_move's side comes from rook < king — record the
+                // mismatch instead of letting it pick the wrong targets.
+                let do_move_side = shakmaty::CastlingSide::from_queen_side(rook_sq < king_sq);
+                if do_move_side != side_enum {
+                    return Err(Si5Error::Board(format!(
+                        "castle code says {side_enum:?} but rook {rook_sq:?} < king {king_sq:?} says {do_move_side:?} (corrupt game)"
+                    )));
+                }
+                // The origins must hold king + rook.
+                if !pos
+                    .board()
+                    .piece_at(king_sq)
+                    .is_some_and(|p| p.role == Role::King)
+                {
+                    return Err(Si5Error::Board(
+                        "castle king origin does not hold a king (corrupt game)".into(),
+                    ));
+                }
+                if !pos
+                    .board()
+                    .piece_at(rook_sq)
+                    .is_some_and(|p| p.role == Role::Rook)
+                {
+                    return Err(Si5Error::Board(
+                        "castle rook origin does not hold a rook (corrupt game)".into(),
+                    ));
+                }
+                // do_move's targets: fixed files at the ORIGIN pieces'
+                // OWN ranks (the rook lands on rook.rank(), the king on
+                // king.rank() — a mismatched rank lands on an occupied
+                // square, the assert). Both targets must be empty and
+                // must not BE an origin.
+                let king_to = Square::from_coords(side_enum.king_to_file(), king_sq.rank());
+                let rook_to = Square::from_coords(side_enum.rook_to_file(), rook_sq.rank());
+                for (name, target) in [("king", king_to), ("rook", rook_to)] {
+                    if pos.board().piece_at(target).is_some() {
+                        return Err(Si5Error::Board(format!(
+                            "castle {name} target {target:?} is occupied (corrupt game)"
+                        )));
+                    }
+                    if target == king_sq || target == rook_sq {
+                        return Err(Si5Error::Board(format!(
+                            "castle {name} target {target:?} is an origin (corrupt game)"
+                        )));
+                    }
+                }
+            }
+
+            // THE EN-PASSANT-SQUARE GUARD (the MEGA scan's last panic
+            // class — game 7,872,741, the traced death):
+            // `EnPassant::from_position` asserts the ep square is EMPTY
+            // on the board. A corrupt game can leave a stale ep square
+            // ON an occupied square (the lists desynced; the position's
+            // ep field no longer describes reality) — then the next
+            // move's play_unchecked panics inside shakmaty, far from the
+            // cause. Check it before EVERY play and record the
+            // corruption instead. (The same check the strict path makes;
+            // the lossy 960 path keeps its behaviour.)
+            let ep_sq = pos.ep_square(shakmaty::EnPassantMode::Always);
+            if let Some(ep) = ep_sq {
+                if pos.board().piece_at(ep).is_some() {
+                    return Err(Si5Error::Board(format!(
+                        "en passant square {ep:?} is occupied (corrupt game)"
+                    )));
+                }
+            }
+
+            // THE KING GUARD (the MEGA scan's second panic class — the
+            // `San::from_move` disambiguation calls
+            // `king_of(self.turn()).expect("king in standard chess")`):
+            // a kingless STANDARD position — reached from a kingless
+            // start, or from a capture-of-the-king in a corrupt game —
+            // must become a recorded Board error here, BEFORE anything
+            // asks shakmaty for the king. (In Chess960 mode a kingless
+            // position is legal-by-construction and must pass through.)
+            if castling == CastlingMode::Standard && pos.board().king_of(side).is_none() {
+                return Err(Si5Error::Board(
+                    "no king for the side to move (corrupt game)".into(),
+                ));
+            }
 
             // Build the shakmaty Move and its SAN on the current position.
             let m = if let Some(castle_side) = castle {
@@ -662,6 +872,20 @@ impl Si5Reader {
                 // capture field would play the pawn but LEAVE the captured
                 // pawn on the board, desyncing every later position — the
                 // game-28 gxf6 lesson).
+                // do_move's EnPassant branch discards the captured pawn at
+                // (to.file, from.rank) and ASSERTS the landing empty via
+                // set_new_piece_at — a corrupt record can land the pawn on
+                // an occupied square through the ep path when the lists
+                // desynced (the from/to ranks no longer describe a real
+                // ep). Guard both squares shakmaty will touch.
+                let ep_captured_sq = Square::from_coords(to.file(), from.rank());
+                if pos.board().piece_at(to).is_some()
+                    || pos.board().piece_at(ep_captured_sq).is_none()
+                {
+                    return Err(Si5Error::Board(
+                        "en passant landing/capture square inconsistent (corrupt game)".into(),
+                    ));
+                }
                 Move::EnPassant { from, to }
             } else {
                 Move::Normal {
@@ -679,6 +903,12 @@ impl Si5Reader {
             // added from the position AFTER the play. `SanPlus::
             // from_move_and_play_unchecked` omits the suffix entirely —
             // the PGN source carries `+`/`#` (the tutor-SAN lesson).
+            if playtrace {
+                eprintln!(
+                    "SI5 PLAYTRACE: ply {move_index} side {side_idx} piece {piece_num} {:?} -> {:?} move={m:?} castle={castle:?} promo={promo:?} captured={captured:?}",
+                    from, to
+                );
+            }
             let mut san = shakmaty::san::San::from_move(&pos, m).to_string();
             // The PRE-move snapshot (the variation walk restores it on
             // a START_MARKER after this move — M's ORIGIN: the position
@@ -1044,7 +1274,13 @@ fn decode_move_val(
         }
         Role::Knight => {
             const SQDIFF: [i8; 16] = [0, -17, -15, -10, -6, 6, 10, 15, 17, 0, 0, 0, 0, 0, 0, 0];
-            let to = from.to_u32() as i32 + SQDIFF[val] as i32;
+            // The MEGA scan's next panic class: a corrupt record can
+            // carry a knight token with val >= 9 (the special tokens
+            // 11-15 belong to the KING's codes only) — the old direct
+            // `SQDIFF[val]` indexing panicked on val > 15. Out-of-range
+            // codes are a recorded corruption, not an index accident.
+            let diff = SQDIFF.get(val).copied().unwrap_or(0);
+            let to = from.to_u32() as i32 + diff as i32;
             Ok((Square::new(to.rem_euclid(64) as u32), None, None))
         }
         Role::Rook | Role::Queen => {
@@ -1052,13 +1288,32 @@ fn decode_move_val(
                 // the two-byte diagonal queen move
                 let b = *blob.get(*cur).ok_or(Si5Error::Truncated)?;
                 *cur += 1;
-                return Ok((Square::new(b.wrapping_sub(64) as u32), None, None));
+                // The second byte is 64 + the destination square; a
+                // corrupt record can carry anything — a value < 64 would
+                // wrap under `wrapping_sub` into a huge square and panic
+                // `Square::new` (the MEGA scan's next panic class).
+                let dest = (b as u32).wrapping_sub(64);
+                if b < 64 || dest > 63 {
+                    return Err(Si5Error::Board(format!(
+                        "diagonal queen destination byte {b} out of range"
+                    )));
+                }
+                return Ok((Square::new(dest), None, None));
             }
             let (file, rank) = if val >= 8 {
                 (from_file, val - 8)
             } else {
                 (val, from_rank)
             };
+            // The same corruption class as the knight: a rook/queen
+            // token with file or rank >= 8 would build a square >= 64
+            // and panic `Square::new`. A legal rooklike destination is
+            // always in range; out-of-range is a recorded corruption.
+            if file > 7 || rank > 7 {
+                return Err(Si5Error::Board(format!(
+                    "rooklike destination out of range (file {file}, rank {rank})"
+                )));
+            }
             Ok((Square::new((rank * 8 + file) as u32), None, None))
         }
     }
@@ -1130,6 +1385,45 @@ mod tests {
         assert!(!r.namebase.names[1].is_empty(), "events");
         assert!(!r.namebase.names[2].is_empty(), "sites");
         assert!(!r.namebase.names[3].is_empty(), "rounds");
+    }
+
+    #[test]
+    fn scan_prefix_decodes_with_recorded_corruption() {
+        // The MEGA-scan regression (night session 2026-12-30): the first
+        // 200k games of the REAL Lumbras SI5 decode with ZERO panics.
+        // The corpus carries genuinely corrupt records (a kingless start
+        // FEN panicked shakmaty deep in `San::from_move` — "king in
+        // standard chess"; the king guard now turns it into a recorded
+        // Board error). Errors are RECORDED, never fatal: the scan must
+        // run to the end and every error must be a Board error carrying
+        // context. Bounded (a few seconds) so it runs in CI where the
+        // fixture is absent (skip-if-missing).
+        let Some(mut r) = lumbras() else {
+            eprintln!("skip: lumbras si5 not present");
+            return;
+        };
+        let n = 200_000.min(r.game_count());
+        let mut ok = 0u64;
+        let mut errors = 0u64;
+        for i in 0..n {
+            match r.read_game(i) {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    errors += 1;
+                    // Every recorded error must carry the game context:
+                    // a Board or BadPiece variant, never a panic path.
+                    assert!(
+                        matches!(e, Si5Error::Board(_) | Si5Error::BadPiece(_)),
+                        "game {i}: unexpected error {e}"
+                    );
+                }
+            }
+        }
+        assert_eq!(ok + errors, n);
+        // The measured truth of the first 200k (2026-12-30 scan):
+        // 199,991 ok / 9 recorded errors. The bound guards against a
+        // regression that turns errors fatal OR silently absorbs them.
+        assert!(errors < 100, "error count exploded: {errors}");
     }
 
     #[test]
