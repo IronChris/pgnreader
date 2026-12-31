@@ -532,6 +532,14 @@ pub struct App {
         crate::si5_playeridx::NameIndex,
         crate::si5_playeridx::PlayerIndex,
     )>,
+    /// The status the name search reports when the player sidecars are
+    /// MISSING or STALE (the word-index pattern, mirrored): a weak line under
+    /// the filter row telling the user to build them (📂 File → 📇 Build
+    /// player index…). The silent fallback made a missing build INVISIBLE —
+    /// the search just ran slow (the gotcha the player-search docs record);
+    /// this makes it visible. `None` = the sidecars are loaded + fresh (or no
+    /// name search is running).
+    si5_playeridx_status: Option<String>,
     /// The player-index build job's progress channel (the tree/index job
     /// pattern: own thread, own channel, the frame-loop poll,
     /// `catch_unwind`). `None` when no build runs.
@@ -1164,6 +1172,7 @@ impl App {
             si5_word_index: None,
             si5_word_status: None,
             si5_player_sidecars: None,
+            si5_playeridx_status: None,
             si5_playeridx_rx: None,
             si5_playeridx_worker: None,
             si5_playeridx_started: None,
@@ -5771,6 +5780,16 @@ impl App {
                 ui.label(RichText::new(msg).weak());
             }
         }
+        // The player-search speedup: the name-search status line (a missing /
+        // stale player index) under the filter row — the word-index pattern,
+        // mirrored. The silent fallback made a missing build INVISIBLE (the
+        // search just ran slow — the gotcha the player-search docs record);
+        // this makes it visible so the user knows to build them.
+        if self.games_source == GamesSource::Si5 && self.si5_store.is_some() {
+            if let Some(msg) = self.si5_playeridx_status.clone() {
+                ui.label(RichText::new(msg).weak());
+            }
+        }
         ui.separator();
 
         // Phase 3a: in SI5 mode the games panel's filter box drives the NAME
@@ -6445,15 +6464,10 @@ impl App {
     /// the scan); the build job ("📦 Build player index…") rebuilds them.
     fn load_si5_player_sidecars(&mut self) {
         let Some(stem) = self.si5_path.clone() else {
+            self.si5_playeridx_status = Some("No SI5 store open.".to_string());
             return;
         };
-        // Already loaded + fresh? Leave it.
-        if let Some((name_idx, player_idx)) = self.si5_player_sidecars.as_ref() {
-            let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
-            if !name_idx.is_stale_for(games) && !player_idx.is_stale_for(games) {
-                return;
-            }
-        }
+        let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
         let name_path = crate::si5_playeridx::nameidx_path(&stem);
         let post_path = crate::si5_playeridx::playeridx_path(&stem);
         match (
@@ -6461,12 +6475,33 @@ impl App {
             crate::si5_playeridx::PlayerIndex::load(&post_path),
         ) {
             (Ok(name_idx), Ok(player_idx)) => {
-                self.si5_player_sidecars = Some((name_idx, player_idx));
+                // The staleness check (the word-index pattern): a sidecar
+                // built for a DIFFERENT game count is stale (the store grew —
+                // an import appended games). A stale sidecar is NOT used (the
+                // search falls back to the scan) + the status says to rebuild.
+                if name_idx.is_stale_for(games) || player_idx.is_stale_for(games) {
+                    self.si5_player_sidecars = None;
+                    self.si5_playeridx_status = Some(format!(
+                        "Player index is STALE (built for {} games, the store holds {}) — rebuild it (📂 File → 📇 Build player index…).",
+                        name_idx.games.min(player_idx.games),
+                        games
+                    ));
+                } else {
+                    self.si5_player_sidecars = Some((name_idx, player_idx));
+                    self.si5_playeridx_status = None;
+                }
             }
-            _ => {
-                // Absent / unreadable / stale — the sidecars stay unloaded;
-                // the search falls back to the scan (never wrong).
+            (Err(_), _) | (_, Err(_)) => {
+                // Absent / unreadable — the sidecars stay unloaded; the search
+                // falls back to the scan (never wrong). THE STATUS HINT (the
+                // word-index pattern, mirrored): the silent fallback made a
+                // missing build INVISIBLE — the search just ran slow (the
+                // gotcha the player-search docs record); this makes it
+                // visible so the user knows to build them.
                 self.si5_player_sidecars = None;
+                self.si5_playeridx_status = Some(
+                    "No player index yet — the name search is scanning the whole corpus (slow). Build one: 📂 File → 📇 Build player index… (or the CLI: --build-playeridx).".to_string(),
+                );
             }
         }
     }
@@ -6571,7 +6606,8 @@ impl App {
                 self.status = format!(
                     "Player index complete: {players} players over {games} games ({elapsed:.0}s). The name search now uses it."
                 );
-                // Reload the sidecars so the next name search sees them.
+                // Reload the sidecars so the next name search sees them (the
+                // reload clears the status hint — they are now built + fresh).
                 self.si5_player_sidecars = None;
                 self.load_si5_player_sidecars();
             }
@@ -10885,6 +10921,40 @@ mod tests {
         let scan = store2.find_by_name(crate::si5_library::NameField::Player, "smith", 0);
         let sidecar_hits: Vec<u64> = app.si5_rows.iter().map(|r| r.index).collect();
         assert_eq!(sidecar_hits, scan, "the sidecar == the scan");
+
+        // THE STATUS HINT (the word-index pattern, mirrored): with the
+        // sidecars built + fresh, the status is CLEAR (None).
+        assert!(
+            app.si5_playeridx_status.is_none(),
+            "fresh sidecars -> no status hint: {:?}",
+            app.si5_playeridx_status
+        );
+
+        // THE STATUS HINT fires when the sidecars are MISSING: delete them,
+        // reload, and the name search reports the slow-scan hint (the silent
+        // fallback made a missing build invisible — the hint makes it
+        // visible).
+        std::fs::remove_file(&name_path).ok();
+        std::fs::remove_file(&post_path).ok();
+        app.si5_player_sidecars = None;
+        app.si5_playeridx_status = None;
+        app.si5_name_query = "smith".to_string();
+        app.refresh_si5_rows();
+        assert!(
+            app.si5_playeridx_status.is_some(),
+            "missing sidecars -> the status hint fires: {:?}",
+            app.si5_playeridx_status
+        );
+        let hint = app.si5_playeridx_status.as_ref().unwrap();
+        assert!(
+            hint.contains("No player index yet") && hint.contains("Build player index"),
+            "the hint says to build: {hint}"
+        );
+        // The search STILL WORKS (the scan fallback — never wrong).
+        assert_eq!(
+            app.si5_rows_total, 2,
+            "the scan fallback still finds the games"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
