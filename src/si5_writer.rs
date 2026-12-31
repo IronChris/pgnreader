@@ -444,7 +444,9 @@ pub fn mat_sig_from_board(board: &Board) -> u32 {
 /// home), HPSIG_Empty = 0. (matsig.h's hpSig_make uses the INVERTED
 /// polarity for its own search purpose; mainlineInfo compares against
 /// HPSIG_StdStart, so GetHPSig's polarity is the one that matters.)
-fn hp_sig(board: &Board) -> u16 {
+/// `pub` so the 3b in-place patch (si5_patch.rs) recomputes the
+/// departure sequence through the SAME function the writer uses.
+pub fn hp_sig(board: &Board) -> u16 {
     let mut sig = 0u16;
     for fyle in 0..8 {
         let w = Square::new(8 + fyle as u32); // a2..h2

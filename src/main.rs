@@ -12,6 +12,7 @@ mod serializer;
 mod si5;
 mod si5_import;
 mod si5_library;
+mod si5_patch;
 mod si5_position;
 mod si5_wordindex;
 mod si5_writer;
@@ -221,6 +222,32 @@ fn main() -> eframe::Result<()> {
             }
             _ => {
                 eprintln!("usage: --find-position <stem> <fen> [filter-spec]");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Headless IN-PLACE PATCH of a store's derived home-pawn fields (the
+    // 3b Part 1 — docs/phase3b-hpsig-prefilter-proposal.md): rewrites
+    // EXACTLY 9 bytes per index record (byte 47 — the half-byte count +
+    // bytes 48..55 — the packed change list) by replaying each game's
+    // mainline with the FIXED writer logic (`99de4c2`). The .si5 is opened
+    // READ-WRITE (the ONLY file written); the .sg5/.sn5 are READ-ONLY.
+    // Custom-start records are skipped (the START flag, checked per
+    // record); corrupt games are skipped + counted. A single pass with a
+    // progress readout (the 3b sign-off's decision 3 — ~5-6 min at 13.5M
+    // games). No config is read or written (the stem is the argument) —
+    // the isolated discipline.
+    //   --patch-hpsig <stem>
+    if let Some(pos) = args.iter().position(|a| a == "--patch-hpsig") {
+        let stem = args.get(pos + 1).cloned();
+        match stem {
+            Some(stem) => {
+                patch_hpsig_job(&stem);
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --patch-hpsig <stem>");
                 std::process::exit(2);
             }
         }
@@ -1312,6 +1339,91 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
     }
     // A decode error is a RECORDED result, not a job failure: the exit code
     // stays 0 and the report is the deliverable (the store is READ-ONLY).
+}
+
+/// The headless in-place patch (the 3b Part 1): `--patch-hpsig <stem>`.
+/// Rewrites EXACTLY 9 bytes per index record (byte 47 + bytes 48..56 — the
+/// derived home-pawn fields) by replaying each game's mainline with the
+/// FIXED writer logic. The .si5 is opened READ-WRITE (the ONLY file
+/// written); the .sg5/.sn5 are READ-ONLY. After the pass, the post-patch
+/// sample re-read check runs over a spread of records (game 0 + every
+/// 100,000th + the last) — the ground-truth check (the 3b prompt's
+/// "the patch's own ground-truth check"). No config is read or written
+/// (the stem is the argument) — the isolated discipline.
+fn patch_hpsig_job(stem: &str) {
+    println!("== pgnreader --patch-hpsig ==");
+    println!("stem: {stem}");
+    println!("the .si5 is opened READ-WRITE (the only file written); the .sg5/.sn5 are read-only");
+
+    let report = match si5_patch::patch_store(
+        stem,
+        Some(&|done, total, rate| {
+            println!("  ... {done}/{total} ({rate:.0} games/s)");
+        }),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("PATCH FAILED: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    println!();
+    println!("== patch complete ==");
+    println!("{}", report.summary());
+    if report.corrupt > 0 {
+        println!(
+            "corrupt games skipped + counted (their bytes stay wrong but are INERT — \n\
+             the position search skips them; a best-effort patch is guessing)"
+        );
+    }
+
+    // The post-patch sample re-read check (the ground-truth check): game 0
+    // + every 100,000th record + the last. A corrupt game in the sample is
+    // reported but is NOT a failure (the skip + count is by design).
+    let total = report.total;
+    let mut indices: Vec<u64> = vec![0];
+    let mut n = 100_000u64;
+    while n < total {
+        indices.push(n);
+        n = n.saturating_add(100_000);
+    }
+    if total > 0 && !indices.contains(&(total - 1)) {
+        indices.push(total - 1);
+    }
+    match si5_patch::sample_check(stem, &indices) {
+        Ok(mismatches) => {
+            let corrupt_expected: Vec<_> = mismatches
+                .iter()
+                .filter(|(_, why)| why.contains("corrupt"))
+                .collect();
+            let real: Vec<_> = mismatches
+                .iter()
+                .filter(|(_, why)| !why.contains("corrupt"))
+                .collect();
+            println!();
+            println!("== sample re-read check ({} records) ==", indices.len());
+            if !corrupt_expected.is_empty() {
+                println!(
+                    "  {} corrupt (expected skips — their bytes stay wrong by design)",
+                    corrupt_expected.len()
+                );
+            }
+            if real.is_empty() {
+                println!("  ALL CHECKS PASSED (stored == recomputed)");
+            } else {
+                println!("  {} MISMATCHES:", real.len());
+                for (n, why) in real.iter().take(20) {
+                    println!("    game {n}: {why}");
+                }
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("SAMPLE CHECK FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn perf_import(pgn: &std::path::Path, db: &std::path::Path) {
