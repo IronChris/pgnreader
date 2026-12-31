@@ -362,6 +362,12 @@ enum GamesSource {
     File,
     /// The persistent library (`src/library.rs`).
     Library,
+    /// An SI5 CORPUS store (`src/si5_library.rs`) — the HYBRID model's
+    /// second source (Phase 3a). Browsable + searchable over the SI5
+    /// index; clicking a row loads the game on the board through the
+    /// `DecodedGame -> PgnGame` adapter. The SQLite library stays the
+    /// user's library, untouched.
+    Si5,
 }
 
 /// The Library-mode filter controls' state (phase 3.5: result / ECO / date
@@ -474,6 +480,44 @@ pub struct App {
     /// path and never touch the environment (see
     /// `docs/pgnreader-config-isolation.md`).
     library_path: Option<std::path::PathBuf>,
+    /// The SI5 corpus store (Phase 3a, the HYBRID model's second source).
+    /// `None` until "📚 Open SI5 library…" opens one. The reader's three
+    /// seekable file handles live inside; the index IS the pagination
+    /// structure (entry n at n*56), so a 13.5M-game store paginates for
+    /// free and only the visible rows decode.
+    si5_store: Option<crate::si5_library::Si5Store>,
+    /// The SI5 store's stem (the `<stem>.si5`/`.sg5`/`.sn5` triple's stem),
+    /// persisted in prefs (`si5_library_path=`) and reopened on launch.
+    si5_path: Option<String>,
+    /// The DISPLAYED SI5 rows (the current window of the filter/name-search
+    /// result set) — ALWAYS what the panel shows; `[`/`]` walk it.
+    si5_rows: Vec<crate::si5_library::Si5Row>,
+    /// The total number of SI5 rows matching the current filter / search
+    /// (the header's "(n)"; what `[`/`]` use to know when the set ends).
+    si5_rows_total: usize,
+    /// The first row index of the current SI5 window (offset into the
+    /// result set).
+    si5_rows_offset: usize,
+    /// The SI5 filter state (result / ECO / date bounds / comments /
+    /// variations) — the index-only filter (no blob reads).
+    si5_filter: crate::si5_library::Si5Filter,
+    /// The SI5 name-search query (the games panel's filter box drives it in
+    /// Si5 mode; empty = no name search). A non-empty query OVERRIDES the
+    /// index filter (the name search is the primary corpus query).
+    si5_name_query: String,
+    /// The SI5 ECO-prefix filter's text box (synced into `si5_filter.eco_prefix`
+    /// each frame; empty = no ECO constraint).
+    si5_eco_prefix: String,
+    /// The SI5 name-search field (the panel's combo: Player / Event / Site /
+    /// Round).
+    si5_name_field: crate::si5_library::NameField,
+    /// The SELECTED SI5 game's index (durable across filter edits — the row
+    /// INDEX means nothing once the list is filtered; the highlight is
+    /// derived from the index each frame).
+    si5_selected_index: Option<u64>,
+    /// The result combo's choice index into the SI5 panel's RESULTS table
+    /// (0 = Any).
+    si5_result_pick: usize,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -994,6 +1038,17 @@ impl App {
                 .and_then(|p| p.parent())
                 .map(|d| d.join("library.db"))
                 .or_else(|| crate::library::default_library_path().ok()),
+            si5_store: None,
+            si5_path: saved.si5_library_path.clone(),
+            si5_rows: Vec::new(),
+            si5_rows_total: 0,
+            si5_rows_offset: 0,
+            si5_filter: crate::si5_library::Si5Filter::default(),
+            si5_name_query: String::new(),
+            si5_eco_prefix: String::new(),
+            si5_name_field: crate::si5_library::NameField::Player,
+            si5_selected_index: None,
+            si5_result_pick: 0,
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -1098,6 +1153,17 @@ impl App {
         // Optional: first CLI argument is a PGN file to load at startup.
         if let Some(path) = args.into_iter().find(|a| !a.starts_with('-')) {
             app.load_path(&path);
+        }
+        // Phase 3a: reopen the persisted SI5 corpus store (if one was
+        // opened before) so the HYBRID model's second source is there on
+        // launch. A failed open (the store moved / was removed) leaves the
+        // app on its default source — the panel's SI5 button then prompts
+        // to reopen.
+        if let Some(stem) = app.si5_path.clone() {
+            if let Ok(store) = crate::si5_library::Si5Store::open(&stem) {
+                app.si5_store = Some(store);
+                app.refresh_si5_rows();
+            }
         }
         app
     }
@@ -3114,6 +3180,7 @@ impl App {
             sound_enabled: self.sound_enabled,
             tree_label_px: self.tree_label_px,
             show_tree_view: self.show_tree_view,
+            si5_library_path: self.si5_path.clone(),
         }
     }
 
@@ -3310,6 +3377,17 @@ impl App {
                         let cur = self.library_selected_abs_loose().unwrap_or(0);
                         (cur > 0, cur + 1 < self.library_rows_total)
                     }
+                    GamesSource::Si5 => {
+                        // The SI5 result set: the selected game's absolute
+                        // index (its position in the window + the offset) against
+                        // the total match count.
+                        let cur = self
+                            .si5_selected_index
+                            .and_then(|idx| self.si5_rows.iter().position(|r| r.index == idx))
+                            .map(|p| self.si5_rows_offset + p)
+                            .unwrap_or(0);
+                        (cur > 0, cur + 1 < self.si5_rows_total)
+                    }
                 };
                 if i.key_pressed(egui::Key::OpenBracket) && can_prev {
                     self.games_scroll_request = true;
@@ -3330,6 +3408,17 @@ impl App {
                             self.refresh_library_rows_filtered(&state);
                             self.select_library_game(abs);
                         }
+                        GamesSource::Si5 => {
+                            let cur = self
+                                .si5_selected_index
+                                .and_then(|idx| self.si5_rows.iter().position(|r| r.index == idx))
+                                .map(|p| self.si5_rows_offset + p)
+                                .unwrap_or(0);
+                            let abs = cur.saturating_sub(1);
+                            self.si5_rows_offset = abs;
+                            self.refresh_si5_rows();
+                            self.select_si5_game(abs);
+                        }
                     }
                 }
                 if i.key_pressed(egui::Key::CloseBracket) && can_next {
@@ -3345,6 +3434,17 @@ impl App {
                             let state = self.library_filter.clone();
                             self.refresh_library_rows_filtered(&state);
                             self.select_library_game(abs);
+                        }
+                        GamesSource::Si5 => {
+                            let cur = self
+                                .si5_selected_index
+                                .and_then(|idx| self.si5_rows.iter().position(|r| r.index == idx))
+                                .map(|p| self.si5_rows_offset + p)
+                                .unwrap_or(0);
+                            let abs = cur + 1;
+                            self.si5_rows_offset = abs;
+                            self.refresh_si5_rows();
+                            self.select_si5_game(abs);
                         }
                     }
                 }
@@ -3526,6 +3626,7 @@ impl App {
                 let mut open_clicked = false;
                 let mut add_lib_clicked = false;
                 let mut course_clicked = false;
+                let mut si5_open_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
@@ -3563,6 +3664,17 @@ impl App {
                             .clicked()
                         {
                             course_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("📚 Open SI5 library…")
+                            .on_hover_text(
+                                "Open an SI5 corpus store (the HYBRID model's second \n\
+                                 source) and browse / search its games",
+                            )
+                            .clicked()
+                        {
+                            si5_open_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -3682,6 +3794,22 @@ impl App {
                         .pick_file()
                     {
                         self.import_as_course(&path.to_string_lossy());
+                    }
+                }
+                if si5_open_clicked {
+                    // The SI5 store is a THREE-FILE triple (.si5/.sg5/.sn5);
+                    // the picker takes any one of them and derives the stem
+                    // (the reader opens the triple from the stem).
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("SI5", &["si5", "sg5", "sn5"])
+                        .pick_file()
+                    {
+                        let p = path.to_string_lossy().into_owned();
+                        let stem = std::path::Path::new(&p)
+                            .with_extension("")
+                            .to_string_lossy()
+                            .into_owned();
+                        self.open_si5_library(&stem);
                     }
                 }
                 if stats_clicked {
@@ -4882,6 +5010,15 @@ impl App {
                         format!("({})", self.library_rows_total)
                     }
                 }
+                GamesSource::Si5 => {
+                    if self.si5_store.is_none() {
+                        "(no SI5 corpus)".to_string()
+                    } else if self.si5_rows.len() < self.si5_rows_total {
+                        format!("({} of {})", self.si5_rows_offset + 1, self.si5_rows_total)
+                    } else {
+                        format!("({})", self.si5_rows_total)
+                    }
+                }
             };
             ui.label(RichText::new(count_label).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4893,6 +5030,17 @@ impl App {
                     && self.games_source != GamesSource::Library
                 {
                     to = Some(GamesSource::Library);
+                }
+                if ui
+                    .small_button("SI5")
+                    .on_hover_text(
+                        "List the games of the SI5 corpus store (the HYBRID model's \n\
+                         second source — open one via 📂 File → 📚 Open SI5 library…)",
+                    )
+                    .clicked()
+                    && self.games_source != GamesSource::Si5
+                {
+                    to = Some(GamesSource::Si5);
                 }
                 if ui
                     .small_button("File")
@@ -5006,8 +5154,108 @@ impl App {
                 }
             });
         }
+        // Phase 3a: in SI5 mode the filter row drives the corpus query — the
+        // name-search field + the index-only filter (result / ECO / date /
+        // comments / variations). The games panel's filter box drives the
+        // NAME SEARCH (a non-empty query overrides the index filter).
+        if self.games_source == GamesSource::Si5 {
+            if self.si5_store.is_none() {
+                ui.label(
+                    RichText::new("No SI5 corpus open — 📂 File → 📚 Open SI5 library…").weak(),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    // The name-search field.
+                    const FIELDS: [(&str, crate::si5_library::NameField); 4] = [
+                        ("Player", crate::si5_library::NameField::Player),
+                        ("Event", crate::si5_library::NameField::Event),
+                        ("Site", crate::si5_library::NameField::Site),
+                        ("Round", crate::si5_library::NameField::Round),
+                    ];
+                    egui::ComboBox::from_id_salt("si5_name_field")
+                        .selected_text(
+                            FIELDS
+                                .iter()
+                                .find(|(_, f)| *f == self.si5_name_field)
+                                .map(|(l, _)| *l)
+                                .unwrap_or("Player"),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (l, f) in FIELDS {
+                                if ui.selectable_label(self.si5_name_field == f, l).clicked() {
+                                    self.si5_name_field = f;
+                                    self.si5_rows_offset = 0;
+                                    self.refresh_si5_rows();
+                                }
+                            }
+                        });
+                    // Result (the index-only filter).
+                    const RESULTS: [(&str, u8); 5] = [
+                        ("Any result", 0),
+                        ("1-0", 1),
+                        ("0-1", 2),
+                        ("½-½", 3),
+                        ("Unfinished *", 4),
+                    ];
+                    let pick = self.si5_result_pick.min(RESULTS.len() - 1);
+                    egui::ComboBox::from_id_salt("si5_result")
+                        .selected_text(RESULTS[pick].0)
+                        .show_ui(ui, |ui| {
+                            for (i, (l, code)) in RESULTS.iter().enumerate() {
+                                if ui.selectable_label(i == pick, *l).clicked() {
+                                    self.si5_result_pick = i;
+                                    self.si5_filter.result =
+                                        if *code == 0 { None } else { Some(*code) };
+                                    self.si5_rows_offset = 0;
+                                    self.refresh_si5_rows();
+                                }
+                            }
+                        });
+                    // ECO prefix.
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.si5_eco_prefix)
+                            .hint_text("ECO")
+                            .desired_width(46.0),
+                    );
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("Clear the SI5 filters + name search")
+                        .clicked()
+                    {
+                        self.game_filter.clear();
+                        self.si5_name_query.clear();
+                        self.si5_result_pick = 0;
+                        self.si5_eco_prefix.clear();
+                        self.si5_filter = crate::si5_library::Si5Filter::default();
+                        self.si5_rows_offset = 0;
+                        self.refresh_si5_rows();
+                    }
+                });
+            }
+        }
         ui.separator();
 
+        // Phase 3a: in SI5 mode the games panel's filter box drives the NAME
+        // SEARCH and the ECO box drives the index filter — sync them into the
+        // query state and re-query when they ACTUALLY changed (the same
+        // whole-state discipline as the Library mode above).
+        if self.games_source == GamesSource::Si5 && self.si5_store.is_some() {
+            let new_query = self.game_filter.trim().to_string();
+            let new_eco = self.si5_eco_prefix.trim().to_string();
+            let eco_changed = self.si5_filter.eco_prefix.as_deref()
+                != Some(new_eco.as_str()).filter(|s| !s.is_empty());
+            let query_changed = self.si5_name_query != new_query;
+            if query_changed || eco_changed {
+                self.si5_name_query = new_query;
+                self.si5_filter.eco_prefix = if new_eco.is_empty() {
+                    None
+                } else {
+                    Some(new_eco)
+                };
+                self.si5_rows_offset = 0;
+                self.refresh_si5_rows();
+            }
+        }
         // Phase 3/3.5: in LIBRARY mode the filters are a DATABASE QUERY —
         // re-query only when the filter state ACTUALLY changed (compared as
         // a whole, so every control triggers it; `library_rows` then always
@@ -5046,6 +5294,10 @@ impl App {
             GamesSource::Library => self
                 .library_selected_id
                 .and_then(|id| self.library_rows.iter().position(|r| r.id == id))
+                .unwrap_or(0),
+            GamesSource::Si5 => self
+                .si5_selected_index
+                .and_then(|idx| self.si5_rows.iter().position(|r| r.index == idx))
                 .unwrap_or(0),
         };
         // Pagination (Build 1): size the window from the panel's available
@@ -5136,6 +5388,31 @@ impl App {
                     hay: format!("{} {} {}", r.white, r.black, r.event).to_lowercase(),
                 })
                 .collect(),
+            // SI5 rows are ALREADY filtered / name-searched by the query
+            // above; the in-memory `hay` pass below is a no-op for them.
+            GamesSource::Si5 => self
+                .si5_rows
+                .iter()
+                .map(|r| PanelRow {
+                    label: format!(
+                        "{}. {} – {} {}",
+                        r.index,
+                        trunc(&r.white, 22),
+                        trunc(&r.black, 22),
+                        r.result
+                    ),
+                    hover: format!(
+                        "{} vs {}\n{} · {} · {}{}",
+                        r.white,
+                        r.black,
+                        r.event,
+                        r.site,
+                        r.date.as_deref().unwrap_or("????"),
+                        r.eco.as_deref().unwrap_or(""),
+                    ),
+                    hay: format!("{} {} {}", r.white, r.black, r.event).to_lowercase(),
+                })
+                .collect(),
         };
         egui::ScrollArea::vertical()
             .id_salt("game_list")
@@ -5170,6 +5447,7 @@ impl App {
             match self.games_source {
                 GamesSource::File => self.select_game(i),
                 GamesSource::Library => self.select_library_game(i),
+                GamesSource::Si5 => self.select_si5_game(i),
             }
         }
     }
@@ -5247,6 +5525,16 @@ impl App {
                     self.select_library_game(0);
                 } else if let Some(abs) = self.library_selected_abs_loose() {
                     self.select_library_game(abs);
+                }
+            }
+            GamesSource::Si5 => {
+                // The SI5 corpus: refresh the window + keep (or fall back to)
+                // the selection. The store may be None (no corpus opened) —
+                // the panel then shows an empty list + the open prompt.
+                self.si5_rows_offset = 0;
+                self.refresh_si5_rows();
+                if self.si5_selected_index.is_none() && !self.si5_rows.is_empty() {
+                    self.select_si5_game(0);
                 }
             }
         }
@@ -5447,6 +5735,97 @@ impl App {
             }
             Err(e) => {
                 self.load_error = Some(format!("Library load failed: {}", e));
+            }
+        }
+    }
+
+    // ---- Phase 3a: the SI5 corpus source (the HYBRID model) ----
+
+    /// "📚 Open SI5 library…": open an SI5 corpus store from a stem and
+    /// switch the games panel to it. The stem is persisted (prefs) so the
+    /// corpus reopens on launch. Returns the status message.
+    fn open_si5_library(&mut self, stem: &str) {
+        match crate::si5_library::Si5Store::open(stem) {
+            Ok(store) => {
+                let n = store.count();
+                self.si5_store = Some(store);
+                self.si5_path = Some(stem.to_string());
+                self.si5_rows_offset = 0;
+                self.si5_selected_index = None;
+                self.refresh_si5_rows();
+                self.set_games_source(GamesSource::Si5);
+                self.status = format!("SI5 corpus: {n} games from {stem}");
+            }
+            Err(e) => {
+                self.status = format!("SI5 open failed: {e}");
+            }
+        }
+    }
+
+    /// Re-fetch the DISPLAYED SI5 rows for the current filter / name-search
+    /// state + window. The name search (a non-empty query) OVERRIDES the
+    /// index filter; otherwise the index filter pages the whole store.
+    fn refresh_si5_rows(&mut self) {
+        let Some(store) = self.si5_store.as_mut() else {
+            self.si5_rows = Vec::new();
+            self.si5_rows_total = 0;
+            return;
+        };
+        let query = self.si5_name_query.trim();
+        if !query.is_empty() {
+            // The name search: a bounded index scan (the cap is the design
+            // answer — page through on demand).
+            let hits = store.find_by_name(self.si5_name_field, query, 0);
+            self.si5_rows_total = hits.len();
+            let end = (self.si5_rows_offset + self.library_page_size).min(hits.len());
+            self.si5_rows = hits[self.si5_rows_offset.min(hits.len())..end]
+                .iter()
+                .filter_map(|&i| store.row(i).ok())
+                .collect();
+            return;
+        }
+        // The index filter: count + page (no blob reads).
+        self.si5_rows_total = store.filter_count(&self.si5_filter) as usize;
+        let offset = self.si5_rows_offset.min(self.si5_rows_total);
+        self.si5_rows =
+            store.page_filtered(&self.si5_filter, offset as u64, self.library_page_size);
+        self.si5_rows_offset = offset;
+    }
+
+    /// Load the SI5 game at `abs` (an index into the result set) onto the
+    /// board through the `DecodedGame -> PgnGame` adapter.
+    fn select_si5_game(&mut self, abs: usize) {
+        // Resolve the abs index to the game's store index: re-derive the
+        // result set's index at `abs` (the name search's hits or the filter
+        // window's row). The window already holds the rows; the abs index
+        // maps into the CURRENT window when the window is the whole set.
+        let Some(store) = self.si5_store.as_mut() else {
+            return;
+        };
+        let query = self.si5_name_query.trim();
+        let game_index = if !query.is_empty() {
+            let hits = store.find_by_name(self.si5_name_field, query, 0);
+            hits.get(abs).copied()
+        } else {
+            // The filter window: the row at `abs - offset` in the window.
+            self.si5_rows
+                .get(abs.saturating_sub(self.si5_rows_offset))
+                .map(|r| r.index)
+        };
+        let Some(gi) = game_index else {
+            return;
+        };
+        match store.read_game(gi) {
+            Ok(decoded) => {
+                let game = crate::si5_library::decoded_to_pgn_game(&decoded);
+                self.games = vec![game];
+                self.game_index = 0;
+                self.si5_selected_index = Some(gi);
+                self.rebuild_board();
+                self.load_error = None;
+            }
+            Err(e) => {
+                self.load_error = Some(format!("SI5 load failed: {e}"));
             }
         }
     }
@@ -7768,6 +8147,10 @@ struct Prefs {
     /// Whether the 🌳 tree-view panel is open (persisted so the toolbar
     /// toggle survives a restart; default false = panel hidden).
     show_tree_view: bool,
+    /// The SI5 corpus store's stem (Phase 3a, the HYBRID model's second
+    /// source) — persisted so the corpus reopens on launch. `None` until
+    /// "📚 Open SI5 library…" opens one.
+    si5_library_path: Option<String>,
 }
 
 impl Default for Prefs {
@@ -7791,6 +8174,7 @@ impl Default for Prefs {
             sound_enabled: true,
             tree_label_px: TREE_LABEL_PX_DEFAULT,
             show_tree_view: false,
+            si5_library_path: None,
         }
     }
 }
@@ -7845,6 +8229,13 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     prefs.tree_label_px = v.trim().parse().unwrap_or(prefs.tree_label_px);
                 } else if let Some(v) = line.strip_prefix("show_tree_view=") {
                     prefs.show_tree_view = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("si5_library_path=") {
+                    let v = v.trim();
+                    prefs.si5_library_path = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
                 }
             }
         }
@@ -7878,6 +8269,9 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     text += &format!("sound_enabled={}\n", prefs.sound_enabled);
     text += &format!("tree_label_px={:.1}\n", prefs.tree_label_px);
     text += &format!("show_tree_view={}\n", prefs.show_tree_view);
+    if let Some(p) = &prefs.si5_library_path {
+        text += &format!("si5_library_path={}\n", p);
+    }
     let _ = std::fs::write(path, text);
 }
 
@@ -8622,6 +9016,68 @@ mod tests {
 
         std::fs::remove_file(&src).ok();
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// Phase 3a: the SI5 corpus source — open a synthetic SI5 store, switch
+    /// the panel to it, the rows list, clicking a row loads the game on the
+    /// board through the adapter, the name search narrows the list, and the
+    /// stem persists to prefs.
+    #[test]
+    fn games_panel_si5_source_lists_and_loads_corpus_games() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "games_panel_si5");
+
+        // Build a synthetic SI5 store (two games) through the driver.
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-app-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        // Open the SI5 library through the App's own path.
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+        assert!(app.si5_store.is_some(), "the store opened");
+        assert_eq!(app.si5_rows_total, 2, "two games listed");
+        assert_eq!(app.si5_rows.len(), 2);
+        // The first row is selected + loaded onto the board.
+        assert!(app.si5_selected_index.is_some());
+        assert!(app.board.is_some(), "the game loaded on the board");
+        assert_eq!(app.board.as_ref().unwrap().current().ply, 0);
+        assert!(
+            app.load_error.is_none(),
+            "no load error: {:?}",
+            app.load_error
+        );
+
+        // The name search narrows the list (alice matches game 0 only).
+        app.si5_name_query = "alice".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the name search narrows to one");
+        assert_eq!(app.si5_rows[0].white, "alice");
+
+        // The stem persisted to prefs.
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let saved_text = std::fs::read_to_string(&cfg).expect("read config");
+        assert!(
+            saved_text.contains("si5_library_path="),
+            "the SI5 stem persists: {saved_text}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Phase 3: in Library mode the filter bar is a DATABASE QUERY. Two
@@ -10303,6 +10759,7 @@ mod tests {
             sound_enabled: false,
             tree_label_px: 11.5,
             show_tree_view: true,
+            si5_library_path: Some("/tmp/si5-corpus/lumbras_mega".to_string()),
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
