@@ -470,14 +470,18 @@ fn build_wordindex_job(stem: &str, full: bool, limit: Option<u64>) {
     };
     let n = reader.game_count();
     println!("games: {n}");
-    let (tx, rx) = std::sync::mpsc::channel::<u64>();
+    let (tx, rx) = std::sync::mpsc::channel::<si5_wordindex::BuildProgress>();
     // The progress printer on a thread (the build job's pattern).
     let handle = std::thread::spawn(move || {
         let mut last = 0u64;
-        while let Ok(done) = rx.recv() {
-            if done != last {
-                println!("  ... {done}/{n} games indexed");
-                last = done;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                si5_wordindex::BuildProgress::Tick(done) if done != last => {
+                    println!("  ... {done}/{n} games indexed");
+                    last = done;
+                }
+                si5_wordindex::BuildProgress::Done { .. } => break,
+                _ => {}
             }
         }
     });
@@ -485,7 +489,7 @@ fn build_wordindex_job(stem: &str, full: bool, limit: Option<u64>) {
     let result = if full {
         si5_wordindex::build_full(&mut reader, stem, Some(tx), limit)
     } else {
-        si5_wordindex::build_fast(&mut reader, stem, Some(tx))
+        si5_wordindex::build_fast(&mut reader, stem, Some(tx), limit)
     };
     let _ = handle.join();
     match result {

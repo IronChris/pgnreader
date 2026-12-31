@@ -543,6 +543,20 @@ pub struct App {
     /// The SI5 import's target stem (the store being appended to, or the
     /// new store being created).
     si5_import_stem: Option<String>,
+    /// The SI5 word-index build job's progress channel (Phase 3b, commit 4:
+    /// "🔤 Build word index…" — the tree/index job pattern: own thread, own
+    /// channel, the frame-loop poll, `catch_unwind`). `None` when no build
+    /// runs. Fast by default, full on demand (the menu offers both).
+    si5_wordindex_rx: Option<std::sync::mpsc::Receiver<WordIndexBuildMsg>>,
+    /// Whether a word-index build worker is running (the status metric).
+    si5_wordindex_worker: Option<bool>,
+    /// The word-index build's start instant (the elapsed readout).
+    si5_wordindex_started: Option<std::time::Instant>,
+    /// The word-index build's games-done count this run (the progress
+    /// window's readout).
+    si5_wordindex_done: u64,
+    /// The word-index build's mode this run ("fast" / "full").
+    si5_wordindex_mode: String,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1081,6 +1095,11 @@ impl App {
             si5_import_worker: None,
             si5_import_started: None,
             si5_import_stem: None,
+            si5_wordindex_rx: None,
+            si5_wordindex_worker: None,
+            si5_wordindex_started: None,
+            si5_wordindex_done: 0,
+            si5_wordindex_mode: String::new(),
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -3262,6 +3281,12 @@ impl App {
             self.poll_si5_import();
             ctx.request_repaint();
         }
+        // The SI5 word-index build's progress (Phase 3b, commit 4): poll
+        // the worker's channel every frame while it runs (the same pattern).
+        if self.si5_wordindex_rx.is_some() {
+            self.poll_si5_wordindex_build();
+            ctx.request_repaint();
+        }
         // The "📊 Index library" job's progress (the import/indexing
         // split): poll the worker's channel every frame while it runs.
         if self.index_rx.is_some() {
@@ -3667,6 +3692,8 @@ impl App {
                 let mut si5_open_clicked = false;
                 let mut si5_add_clicked = false;
                 let mut si5_export_clicked = false;
+                let mut si5_wordindex_fast_clicked = false;
+                let mut si5_wordindex_full_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
                 let mut export_all_clicked = false;
@@ -3737,6 +3764,36 @@ impl App {
                             .clicked()
                         {
                             si5_export_clicked = true;
+                            ui.close_menu();
+                        }
+                        // Phase 3b (the sign-off's answer 1): the word-index
+                        // build — FAST by default (the namebase text, no
+                        // decode, seconds at corpus scale — the Lumbras
+                        // answer), FULL on demand (one decode pass over the
+                        // extra tags + comments — the annotated-store answer).
+                        if ui
+                            .button("🔤 Build word index… (fast)")
+                            .on_hover_text(
+                                "Build the word-search index over the open SI5 store's \n\
+                                 namebase text (Event / Site / players / Round — no decode, \n\
+                                 seconds at corpus scale). The index is a DERIVED sidecar; \n\
+                                 the store is read-only.",
+                            )
+                            .clicked()
+                        {
+                            si5_wordindex_fast_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .button("🔤 Build word index… (full)")
+                            .on_hover_text(
+                                "Build the word-search index over EVERYTHING textual: the \n\
+                                 extra blob tags + the comments + the Opening (one decode \n\
+                                 pass — minutes at corpus scale). The annotated-store answer.",
+                            )
+                            .clicked()
+                        {
+                            si5_wordindex_full_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -3884,6 +3941,12 @@ impl App {
                 }
                 if si5_export_clicked {
                     self.export_si5_selected();
+                }
+                if si5_wordindex_fast_clicked {
+                    self.start_si5_wordindex_build(false);
+                }
+                if si5_wordindex_full_clicked {
+                    self.start_si5_wordindex_build(true);
                 }
                 if stats_clicked {
                     self.trainer_stats_open = true;
@@ -5119,6 +5182,16 @@ impl App {
                 {
                     to = Some(GamesSource::Si5);
                 }
+                // Phase 3b: the word-index build's progress readout (the
+                // games-done count + the mode) while a build runs — the
+                // progress window's compact form on the panel header.
+                if self.games_source == GamesSource::Si5 && self.si5_wordindex_rx.is_some() {
+                    ui.label(RichText::new(format!(
+                        "🔤 {} … {} games",
+                        self.si5_wordindex_mode, self.si5_wordindex_done
+                    ))
+                    .weak());
+                }
                 if ui
                     .small_button("File")
                     .on_hover_text("List the games of the currently loaded PGN file")
@@ -6178,6 +6251,188 @@ impl App {
                         self.refresh_si5_rows();
                     }
                 }
+            }
+        }
+    }
+
+    // -- Phase 3b: the word-index build job ("🔤 Build word index…") -------
+
+    /// Start the word-index builder on a background worker (the tree/index
+    /// job pattern — own thread, own channel, the frame-loop poll,
+    /// `catch_unwind`). Fast by default, full on demand (the sign-off's
+    /// answer 1 — the menu offers both). Writes the `<stem>.si5wordindex`
+    /// sidecar; the store is READ-ONLY (the index is DERIVED + REBUILDABLE,
+    /// the SI5 triple is never touched).
+    fn start_si5_wordindex_build(&mut self, full: bool) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Word index: no SI5 store open.".to_string();
+            return;
+        };
+        if self.si5_wordindex_worker.is_some() {
+            self.status = "A word-index build is already running.".to_string();
+            return;
+        }
+        // ONE channel the App polls: the builder's ticks relay through as
+        // WordIndexBuildMsg::Tick; the worker's result (its own channel —
+        // the builder only ever sends ticks) lands as Done/Failed.
+        let (tx, rx) = std::sync::mpsc::channel::<WordIndexBuildMsg>();
+        let (tick_tx, tick_rx) = std::sync::mpsc::channel::<crate::si5_wordindex::BuildProgress>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<Result<(u64, u64), String>>();
+        let stem_owned = stem.clone();
+        // The worker: the build runs here (its ticks go to tick_tx, its
+        // result to res_tx).
+        std::thread::spawn(move || {
+            // THE WORKER-CRASH FIX (the same discipline as the import):
+            // `catch_unwind` so a panic is REPORTED, never a silent
+            // channel disconnect.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reader = match crate::si5::Si5Reader::open(&stem_owned) {
+                    Ok(r) => r,
+                    Err(e) => return Err(format!("open {stem_owned}: {e}")),
+                };
+                let r = if full {
+                    crate::si5_wordindex::build_full(&mut reader, &stem_owned, Some(tick_tx), None)
+                } else {
+                    crate::si5_wordindex::build_fast(&mut reader, &stem_owned, Some(tick_tx), None)
+                };
+                r.map(|idx| (idx.built_for_games, idx.terms.len() as u64))
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(payload) => Err(format!(
+                    "the word-index builder panicked: {}",
+                    panic_message(&*payload)
+                )),
+            };
+            let _ = res_tx.send(out);
+        });
+        // The forwarder: relay the ticks AND the result into ONE channel.
+        std::thread::spawn(move || {
+            let tx_ticks = tx.clone();
+            let tick_thread = std::thread::spawn(move || {
+                for m in tick_rx {
+                    match m {
+                        crate::si5_wordindex::BuildProgress::Tick(done) => {
+                            if tx_ticks.send(WordIndexBuildMsg::Tick(done)).is_err() {
+                                break;
+                            }
+                        }
+                        crate::si5_wordindex::BuildProgress::Done { .. } => break,
+                    }
+                }
+            });
+            match res_rx.recv() {
+                Ok(Ok((games, terms))) => {
+                    let _ = tx.send(WordIndexBuildMsg::Done { games, terms });
+                }
+                Ok(Err(e)) => {
+                    let _ = tx.send(WordIndexBuildMsg::Failed(e));
+                }
+                Err(_) => {
+                    let _ = tx.send(WordIndexBuildMsg::Failed(
+                        "the worker stopped without reporting.".to_string(),
+                    ));
+                }
+            }
+            let _ = tick_thread.join();
+        });
+        self.si5_wordindex_rx = Some(rx);
+        self.si5_wordindex_worker = Some(true);
+        self.si5_wordindex_started = Some(std::time::Instant::now());
+        self.si5_wordindex_done = 0;
+        self.si5_wordindex_mode = if full { "full" } else { "fast" }.to_string();
+        self.status = format!("Building the word index ({}) …", self.si5_wordindex_mode);
+    }
+
+    /// Run the word-index build SYNCHRONOUSLY (the tests' path): the same
+    /// worker logic on the calling thread — deterministic, no channel to
+    /// race (the `import_to_si5_sync` pattern). Builds, then reloads the
+    /// index so the word mode sees the fresh sidecar + the stale marker
+    /// clears.
+    fn build_si5_wordindex_sync(&mut self, full: bool) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Word index: no SI5 store open.".to_string();
+            return;
+        };
+        let mut reader = match crate::si5::Si5Reader::open(&stem) {
+            Ok(r) => r,
+            Err(e) => {
+                self.status = format!("Word index build failed: open {stem}: {e}");
+                return;
+            }
+        };
+        let mode = if full { "full" } else { "fast" };
+        let r = if full {
+            crate::si5_wordindex::build_full(&mut reader, &stem, None, None)
+        } else {
+            crate::si5_wordindex::build_fast(&mut reader, &stem, None, None)
+        };
+        match r {
+            Ok(idx) => {
+                self.status = format!(
+                    "Word index complete ({mode}): {} terms, built for {} games.",
+                    idx.terms.len(),
+                    idx.built_for_games
+                );
+                self.load_si5_word_index();
+            }
+            Err(e) => {
+                self.status = format!("Word index build failed: {e}");
+            }
+        }
+    }
+
+    /// Poll the word-index build worker's channel (the frame loop calls it
+    /// while a build runs — the farm's pattern; the UI never blocks).
+    fn poll_si5_wordindex_build(&mut self) {
+        let Some(rx) = self.si5_wordindex_rx.as_ref() else {
+            return;
+        };
+        let mut finished: Option<Result<(u64, u64), String>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(WordIndexBuildMsg::Tick(done)) => {
+                    self.si5_wordindex_done = done;
+                }
+                Ok(WordIndexBuildMsg::Done { games, terms }) => {
+                    finished = Some(Ok((games, terms)));
+                }
+                Ok(WordIndexBuildMsg::Failed(e)) => {
+                    finished = Some(Err(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("the worker stopped without reporting.".to_string()));
+                    break;
+                }
+            }
+        }
+        let elapsed = self
+            .si5_wordindex_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        match finished {
+            None => {
+                self.status = format!(
+                    "Building the word index ({}) … {} game(s) ({elapsed:.0}s elapsed)",
+                    self.si5_wordindex_mode, self.si5_wordindex_done
+                );
+            }
+            Some(Ok((games, terms))) => {
+                self.si5_wordindex_rx = None;
+                self.si5_wordindex_worker = None;
+                self.status = format!(
+                    "Word index complete ({}): {} terms, built for {games} games ({elapsed:.0}s).",
+                    self.si5_wordindex_mode, terms
+                );
+                // Reload the index so the word mode sees the fresh sidecar
+                // (the stale marker clears).
+                self.load_si5_word_index();
+            }
+            Some(Err(e)) => {
+                self.si5_wordindex_rx = None;
+                self.si5_wordindex_worker = None;
+                self.status = format!("Word index build failed: {e}");
             }
         }
     }
@@ -7900,6 +8155,20 @@ enum ImportProgress {
     Failed(String),
 }
 
+/// One update from the SI5 word-index build job's worker thread (Phase 3b,
+/// commit 4 — the tree/index job pattern): a window-boundary TICK (games
+/// indexed so far) or the final DONE / FAILED. Sent over an mpsc channel;
+/// the frame loop polls it (`poll_si5_wordindex_build`) — the UI never
+/// blocks on the build.
+enum WordIndexBuildMsg {
+    /// A window committed: games indexed so far this run.
+    Tick(u64),
+    /// The build finished: (the store's game count, the term count).
+    Done { games: u64, terms: u64 },
+    /// The build failed: the error message.
+    Failed(String),
+}
+
 /// Games per indexing window (the "📊 Index library" job's batch size —
 /// the import's `IMPORT_BATCH` discipline: big enough to amortize the
 /// per-game work, small enough that a stop loses one window at most).
@@ -9558,6 +9827,88 @@ mod tests {
         // The store opens with the two good games.
         let store = crate::si5_library::Si5Store::open(&stem).expect("open store");
         assert_eq!(store.count(), 2, "the two good games stored");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Phase 3b, commit 4: the word-index build job's SYNC TWIN (the
+    /// `import_to_si5_sync` pattern) builds the index over the open store
+    /// (fast + full modes), the sidecar is written, and the index is
+    /// QUERYABLE through the word-search mode (the lazy load + the query
+    /// path of commit 3).
+    #[test]
+    fn si5_wordindex_build_sync_builds_a_queryable_index() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_wordindex_build");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-wi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A store with a COMMENT + an EXTRA tag (the full build's payload).
+        let text = "[Event \"Chennai Open\"]\n[Site \"Chennai\"]\n[Date \"2026.01.01\"]\n\
+                    [Round \"-\"]\n[White \"alice\"]\n[Black \"bob\"]\n[Annotator \"silman\"]\n\
+                    [Result \"1-0\"]\n\n1. e4 e5 {a brilliant save} 2. Nf3 Nc6 1-0\n\n\
+                    [Event \"Memorial\"]\n[Site \"Berlin\"]\n[Date \"2026.01.02\"]\n\
+                    [Round \"-\"]\n[White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n\
+                    1. d4 d5 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        // Import + open through the App's own paths.
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+        assert_eq!(app.si5_rows_total, 2);
+
+        // The FAST build (the sync twin): the sidecar is written, the index
+        // loads fresh, the namebase text is queryable.
+        app.build_si5_wordindex_sync(false);
+        assert!(
+            app.status.contains("Word index complete (fast)"),
+            "fast build reported: {}",
+            app.status
+        );
+        assert!(app.si5_word_index.is_some(), "the index loaded");
+        assert!(app.si5_word_status.is_none(), "fresh, not stale");
+        assert!(
+            crate::si5_wordindex::wordindex_path(&stem).exists(),
+            "the sidecar written"
+        );
+        // The word-search mode finds the namebase text.
+        app.si5_word_mode = true;
+        app.si5_name_query = "chennai".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the fast index finds chennai");
+        // A COMMENT's term is NOT in the fast index (the fast build never
+        // decodes) — the full build's payload.
+        assert_eq!(app.si5_rows_total, 1);
+        app.si5_name_query = "brilliant".to_string();
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 0, "the fast index has no comments");
+
+        // The FULL build: the comment + the extra tag become queryable.
+        app.build_si5_wordindex_sync(true);
+        assert!(
+            app.status.contains("Word index complete (full)"),
+            "full build reported: {}",
+            app.status
+        );
+        app.si5_name_query = "brilliant".to_string();
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the full index finds the comment");
+        app.si5_name_query = "silman".to_string();
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the full index finds the extra tag");
+        // The mode header says full.
+        assert_eq!(app.si5_word_index.as_ref().unwrap().mode, "full");
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -258,6 +258,17 @@ impl WordIndex {
     }
 }
 
+/// The build job's progress message (Phase 3b, commit 4 — the worker's
+/// channel): the games indexed so far + the mode being built. The frame
+/// loop's poll renders it in the progress window.
+#[derive(Debug, Clone, Copy)]
+pub enum BuildProgress {
+    /// `done` games indexed so far (the window boundaries + the end).
+    Tick(u64),
+    /// The build finished: the game count it was keyed to + the mode.
+    Done { games: u64, mode: &'static str },
+}
+
 /// The FAST builder (the sign-off's answer 1, fast mode): index ONLY the
 /// namebase text (Event / Site / White / Black / Round) — NO blob read,
 /// the namebase + the index records suffice. The Lumbras answer (the
@@ -268,13 +279,16 @@ impl WordIndex {
 /// computed ONCE and memoised by name id — the namebase is small), counts
 /// each term's occurrences per game, and writes the term-sorted posting
 /// file. `progress` is polled at window boundaries (the build job's
-/// pattern; `None` for the headless CLI).
+/// pattern; `None` for the headless CLI). `limit` bounds the games
+/// indexed (`None` = the whole store; a prefix build is for tests).
 pub fn build_fast(
     reader: &mut Si5Reader,
     stem: &str,
-    progress: Option<std::sync::mpsc::Sender<u64>>,
+    progress: Option<std::sync::mpsc::Sender<BuildProgress>>,
+    limit: Option<u64>,
 ) -> Result<WordIndex, String> {
-    let n = reader.game_count();
+    let total = reader.game_count();
+    let n = limit.unwrap_or(total).min(total);
     // term -> the postings (game indices in order, tf per game).
     let mut terms: HashMap<String, Vec<Posting>> = HashMap::new();
     let window = 100_000u64;
@@ -305,18 +319,24 @@ pub fn build_fast(
         }
         if progress.is_some() && game % window == 0 && game > 0 {
             if let Some(tx) = progress.as_ref() {
-                let _ = tx.send(game);
+                let _ = tx.send(BuildProgress::Tick(game));
             }
         }
     }
     if let Some(tx) = progress.as_ref() {
-        let _ = tx.send(n);
+        let _ = tx.send(BuildProgress::Tick(n));
     }
     let idx = WordIndex {
-        built_for_games: n,
+        built_for_games: total,
         mode: "fast".to_string(),
         terms,
     };
+    if let Some(tx) = progress.as_ref() {
+        let _ = tx.send(BuildProgress::Done {
+            games: total,
+            mode: "fast",
+        });
+    }
     idx.save(stem)?;
     Ok(idx)
 }
@@ -341,7 +361,7 @@ pub fn build_fast(
 pub fn build_full(
     reader: &mut Si5Reader,
     stem: &str,
-    progress: Option<std::sync::mpsc::Sender<u64>>,
+    progress: Option<std::sync::mpsc::Sender<BuildProgress>>,
     limit: Option<u64>,
 ) -> Result<WordIndex, String> {
     let total = reader.game_count();
@@ -423,7 +443,7 @@ pub fn build_full(
         }
         if progress.is_some() && game % window == 0 && game > 0 {
             if let Some(tx) = progress.as_ref() {
-                let _ = tx.send(game);
+                let _ = tx.send(BuildProgress::Tick(game));
             }
         }
     }
@@ -431,13 +451,19 @@ pub fn build_full(
         eprintln!("build_full: skipped {decode_errors} corrupt game(s)");
     }
     if let Some(tx) = progress.as_ref() {
-        let _ = tx.send(n);
+        let _ = tx.send(BuildProgress::Tick(n));
     }
     let idx = WordIndex {
         built_for_games: total,
         mode: "full".to_string(),
         terms,
     };
+    if let Some(tx) = progress.as_ref() {
+        let _ = tx.send(BuildProgress::Done {
+            games: total,
+            mode: "full",
+        });
+    }
     idx.save(stem)?;
     Ok(idx)
 }
@@ -688,7 +714,7 @@ mod tests {
         crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
 
         let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
-        let idx = build_fast(&mut reader, &stem, None).expect("build");
+        let idx = build_fast(&mut reader, &stem, None, None).expect("build");
         assert_eq!(idx.built_for_games, 2);
         assert_eq!(idx.mode, "fast");
 
