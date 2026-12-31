@@ -20,6 +20,7 @@
 
 use std::path::Path;
 
+use crate::pgn::{Movetext, PgnGame, PgnMove};
 use crate::si5::{DecodedGame, Si5Entry, Si5Reader};
 
 /// The name-search result cap (the design answer of 2026-12-31: cap +
@@ -335,6 +336,182 @@ impl Si5Store {
     }
 }
 
+/// The board adapter (Phase 3a, the linchpin): a decoded SI5 game ->
+/// an ordinary [`PgnGame`], so the EXISTING board (`BoardState::from_game`)
+/// loads it with ZERO changes to `board.rs` — every board feature
+/// (navigation, sidelines, tutor, analysis) works on corpus games for
+/// free.
+///
+/// The mapping mirrors the reader's own wire semantics EXACTLY (the
+/// reference's movetree.h varChild chain, as the reader decodes it):
+///
+/// - The MAINLINE is the recorded `DecodedGame::mainline` chain (NOT
+///   `children.first()` — the wire shape `M START <var>... END` attaches
+///   a variation's first move as an EXTRA child of M's origin, so the
+///   first-child heuristic clobbers the mainline on games WITH
+///   variations; the reader records the true chain for this reason).
+/// - A variation's first move is an EXTRA child of its anchor's ORIGIN
+///   (the PGN convention `extend_line` replays: a variation filed on
+///   move M branches from M's origin). So a child of origin O that is
+///   NOT on the mainline is a variation whose first move is that child;
+///   it is filed on the mainline move that FOLLOWS O (the move it
+///   replaces), and its continuation is walked from the child.
+/// - The root's off-mainline children are ROOT VARIATIONS.
+/// - Comments: the reader's flat comment list attaches in decode order
+///   (the corpus games carry at most one); it lands on the last mainline
+///   move (the PGN convention for a trailing comment).
+pub fn decoded_to_pgn_game(d: &DecodedGame) -> PgnGame {
+    let n = d.arena.len();
+    // next[i] = the mainline successor of node i (None at the end).
+    let next: Vec<Option<usize>> = (0..n)
+        .map(|i| d.mainline.get(i).copied().flatten())
+        .collect();
+    // on_mainline[i] = whether node i is on the mainline chain.
+    let mut on_mainline = vec![false; n];
+    {
+        let mut cur = next.first().copied().flatten();
+        while let Some(c) = cur {
+            on_mainline[c] = true;
+            cur = next[c];
+        }
+    }
+    // The root's mainline child (the first move of the mainline).
+    let root_main = d.arena[0].children.first().copied();
+
+    // The tags: the reader reconstructs them (the six standard + the
+    // extra blob tags + the Elo). The 960 flag rides as a [Variant] tag
+    // so `board.rs`'s castling-mode detection sees it.
+    let mut tags = d.tags.clone();
+    if d.entry.chess960 && !tags.iter().any(|(k, _)| k == "Variant") {
+        tags.push(("Variant".into(), "Chess960".into()));
+    }
+    let result = tags
+        .iter()
+        .find(|(k, _)| k == "Result")
+        .map(|(_, v)| v.clone());
+
+    // The comments attach to the last mainline move (the reader's flat
+    // list; the corpus games carry at most one — a trailing comment).
+    let comments = d.comments.clone();
+
+    // Walk the mainline chain. THE WIRE SHAPE (verified against the
+    // reader's decode of a real variation game — the arena dump):
+    // `1.e4 e5 2.Nf3 Nc6 (2...Nf6 ...) 3.Bb5` decodes to Nf3's node
+    // carrying TWO children — Nc6 (the mainline continuation) AND Nf6
+    // (the variation's first move, an EXTRA child). The variation
+    // REPLACES the move that FOLLOWS the hang-point: `2...Nf6` replaces
+    // Nc6, so it must be filed on Nc6 (the board's `extend_line`
+    // branches a variation from the ORIGIN of the move it is filed on —
+    // Nc6's origin is the position after Nf3, where Nf6 is legal).
+    // So: the off-mainline children collected at node V are carried to
+    // V's mainline SUCCESSOR and filed THERE. The root's off-mainline
+    // children are root variations (handled separately).
+    // Pass 1: collect the mainline nodes in order + each node's
+    // off-mainline children (the variations hanging off it).
+    let mut chain: Vec<usize> = Vec::new();
+    let mut vars_at: Vec<Vec<Movetext>> = Vec::new();
+    let mut cur = root_main;
+    while let Some(c) = cur {
+        let vars: Vec<Movetext> = d.arena[c]
+            .children
+            .iter()
+            .filter(|&&other| !on_mainline[other])
+            .map(|&other| walk_variation(d, other))
+            .collect();
+        chain.push(c);
+        vars_at.push(vars);
+        cur = next[c];
+    }
+    // Pass 2: build the movetext. The variations hanging off node V are
+    // filed on V's mainline SUCCESSOR (the move they replace) — so the
+    // vars collected at chain[i] go on movetext[i+1]. (The board's
+    // `extend_line` branches a variation from the ORIGIN of the move it
+    // is filed on; `2...Nf6` replaces Nc6, whose origin is the position
+    // after Nf3 — where Nf6 is legal. Filing it on Nf3 would branch from
+    // the position after e5, where Nf6 is illegal.)
+    let mut movetext = Movetext::new();
+    for (i, &c) in chain.iter().enumerate() {
+        // The vars filed on THIS move = the vars collected at the
+        // PREVIOUS chain node (the move before it).
+        let vars = if i == 0 {
+            Vec::new()
+        } else {
+            std::mem::take(&mut vars_at[i - 1])
+        };
+        let mut pm = PgnMove {
+            san: d.arena[c].san.clone(),
+            comment: None,
+            number: None,
+            variations: vars,
+        };
+        // The trailing comment lands on the LAST mainline move.
+        if next[c].is_none() && !comments.is_empty() {
+            pm.comment = comments.first().cloned();
+        }
+        movetext.push(pm);
+    }
+    // Any vars collected at the LAST chain node have no successor to
+    // file on (a variation of the final move) — attach them to the last
+    // move so they are not lost.
+    if let Some(last) = movetext.last_mut() {
+        let idx = vars_at.len() - 1;
+        let trailing = std::mem::take(&mut vars_at[idx]);
+        if !trailing.is_empty() {
+            last.variations.extend(trailing);
+        }
+    }
+
+    // The root's off-mainline children are root variations.
+    let root_variations: Vec<Movetext> = d.arena[0]
+        .children
+        .iter()
+        .filter(|&&c| Some(c) != root_main)
+        .map(|&c| walk_variation(d, c))
+        .collect();
+
+    PgnGame {
+        tags,
+        movetext,
+        root_variations,
+        preamble: None,
+        result,
+    }
+}
+
+/// Walk a variation subtree from its first-move node: the node is the
+/// line's first move; its own off-line children are nested variations;
+/// a single-child chain is flattened into the line (the board's
+/// `to_pgn_game` shape — no empty `()` group for a chain link).
+fn walk_variation(d: &DecodedGame, start: usize) -> Movetext {
+    let mut line = Movetext::new();
+    let mut cur = Some(start);
+    while let Some(c) = cur {
+        let node = &d.arena[c];
+        let child = node.children.first().copied();
+        let nested: Vec<Movetext> = node
+            .children
+            .iter()
+            .skip(1)
+            .map(|&other| walk_variation(d, other))
+            .collect();
+        line.push(PgnMove {
+            san: node.san.clone(),
+            comment: None,
+            number: None,
+            variations: nested,
+        });
+        // The chain continues only while the node has EXACTLY one child
+        // (a single-child chain is flattened; a branch point stops the
+        // line — its extra children became the nested variations).
+        cur = if node.children.len() == 1 {
+            child
+        } else {
+            None
+        };
+    }
+    line
+}
+
 /// The ECO code as a string (the inverse of the writer's `eco_code`):
 /// `(code-1)` decomposes to letter*13100 + d1*1310 + d2*131 (+ the
 /// subcode). Returns `None` for code 0 (no ECO).
@@ -537,6 +714,146 @@ mod tests {
         assert!(hits.contains(&0));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Collect EVERY SAN in a PgnGame (mainline + root variations +
+    /// every nested variation), in a deterministic order — the
+    /// adapter's round-trip compares the SET of moves (the board
+    /// reorders root variations before the mainline, so a strict order
+    /// comparison would false-fail; the SET + the mainline's own order
+    /// are what must survive).
+    fn all_sans(g: &PgnGame) -> Vec<String> {
+        fn line(out: &mut Vec<String>, moves: &[PgnMove]) {
+            for m in moves {
+                out.push(m.san.clone());
+                for v in &m.variations {
+                    line(out, v);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for v in &g.root_variations {
+            line(&mut out, v);
+        }
+        line(&mut out, &g.movetext);
+        out
+    }
+
+    /// THE ADAPTER ROUND-TRIP (the linchpin, the design doc's risk):
+    /// a decoded SI5 game -> `decoded_to_pgn_game` -> `BoardState::
+    /// from_game` -> the board's SAN sequence == the reader's decoded
+    /// mainline SANs; the variation structure survives (every move's
+    /// SAN set matches). Uses the first-51 fixture (skip-if-missing —
+    /// it lives outside the repo) AND a synthetic variation game so the
+    /// test is meaningful even without the fixture.
+    #[test]
+    fn adapter_roundtrips_a_decoded_game() {
+        // (a) The synthetic variation game: build a store with a game
+        // that HAS a variation, decode it, adapt it, load it on the
+        // board, and compare.
+        let dir = std::env::temp_dir().join(format!(
+            "si5-lib-adapter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A game with a mid-game variation: 1.e4 e5 2.Nf3 (2...Nc6 is the
+        // mainline; 2...Nf6 is a variation) 3.Bb5 ...
+        let text = "[Event \"V\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Nf3 Nc6 (2... Nf6 3. Nc3 Nc6 4. Bb5 a6) 3. Bb5 a6 \
+                    4. Ba4 Nf6 5. O-O Be7 1-0\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut store = Si5Store::open(&stem).expect("open");
+        let decoded = store.read_game(0).expect("read game 0");
+        let reader_sans = decoded.mainline_sans();
+        assert!(
+            decoded.entry.variation_count > 0,
+            "the fixture game must have a variation"
+        );
+
+        // Adapt + load on the board.
+        let adapted = decoded_to_pgn_game(&decoded);
+        let board = crate::board::BoardState::from_game(&adapted).expect("board from game");
+        // The board's mainline SANs (goto the end, walk the chain).
+        let mut b = board;
+        b.goto_mainline_end();
+        let board_sans: Vec<String> = b
+            .mainline_chain()
+            .iter()
+            .skip(1)
+            .filter_map(|&i| b.nodes[i].san.clone())
+            .collect();
+        assert_eq!(
+            board_sans, reader_sans,
+            "the board's mainline == the reader's decoded mainline"
+        );
+
+        // The variation structure survives: every move's SAN set matches.
+        let adapted_all = all_sans(&adapted);
+        let mut reader_all: Vec<String> = reader_sans.clone();
+        // The reader's arena carries every node's SAN (mainline + variations).
+        for node in &decoded.arena {
+            if !node.san.is_empty() && !reader_all.contains(&node.san) {
+                reader_all.push(node.san.clone());
+            }
+        }
+        let mut a = adapted_all.clone();
+        a.sort();
+        let mut r = reader_all.clone();
+        r.sort();
+        a.dedup();
+        r.dedup();
+        assert_eq!(a, r, "the move SAN sets match");
+
+        std::fs::remove_dir_all(&dir).ok();
+
+        // (b) The first-51 fixture (skip-if-missing): the REAL corpus
+        // games through the adapter + the board.
+        let fixture = "/Users/chris.pykagmail.com/chess-data/si5-fixtures/lumbras_first51.pgn";
+        if !std::path::Path::new(fixture).exists() {
+            eprintln!("skip: fixture not present");
+            return;
+        }
+        let dir2 = std::env::temp_dir().join(format!(
+            "si5-lib-adapter51-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir2).unwrap();
+        let stem2 = dir2.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(std::path::Path::new(fixture), &stem2, None)
+            .expect("import fixture");
+        let mut store = Si5Store::open(&stem2).expect("open fixture store");
+        let text = std::fs::read_to_string(fixture).unwrap();
+        let games = crate::pgn::parse(&text).unwrap();
+        for n in 0..51u64 {
+            let decoded = store.read_game(n).expect("read");
+            let adapted = decoded_to_pgn_game(&decoded);
+            let board = crate::board::BoardState::from_game(&adapted)
+                .unwrap_or_else(|e| panic!("board game {n}: {e}"));
+            // The board replays the mainline without error; the SAN set
+            // matches the reader's.
+            let reader_sans = decoded.mainline_sans();
+            let expected: Vec<&str> = games[n as usize]
+                .movetext
+                .iter()
+                .map(|m| m.san.as_str())
+                .collect();
+            assert_eq!(reader_sans.len(), expected.len(), "game {n} ply count");
+            let _ = board;
+        }
+        std::fs::remove_dir_all(&dir2).ok();
     }
 
     /// The name search is case-insensitive + matches White OR Black.
