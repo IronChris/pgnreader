@@ -511,6 +511,19 @@ pub struct App {
     /// The SI5 name-search field (the panel's combo: Player / Event / Site /
     /// Round).
     si5_name_field: crate::si5_library::NameField,
+    /// The SI5 search mode (Phase 3b, the sign-off's answer 5): the games
+    /// panel's filter box is a NAME search (the 3a default) or a WORD
+    /// search over the persisted inverted index. The toggle sits on the
+    /// filter row; word search reuses the 3a row rendering + the board
+    /// path (a hit IS a 3a row).
+    si5_word_mode: bool,
+    /// The loaded word-search index (Phase 3b), loaded LAZILY when the
+    /// word mode toggles on (`None` = not loaded / no index yet).
+    si5_word_index: Option<crate::si5_wordindex::WordIndex>,
+    /// The status the word-search mode reports: a stale index (the store
+    /// grew since the build) or a missing index (build one first). The
+    /// filter row shows it + offers a rebuild.
+    si5_word_status: Option<String>,
     /// The SELECTED SI5 game's index (durable across filter edits — the row
     /// INDEX means nothing once the list is filtered; the highlight is
     /// derived from the index each frame).
@@ -1059,6 +1072,9 @@ impl App {
             si5_name_query: String::new(),
             si5_eco_prefix: String::new(),
             si5_name_field: crate::si5_library::NameField::Player,
+            si5_word_mode: false,
+            si5_word_index: None,
+            si5_word_status: None,
             si5_selected_index: None,
             si5_result_pick: 0,
             si5_import_rx: None,
@@ -5072,6 +5088,10 @@ impl App {
                         "(no SI5 corpus)".to_string()
                     } else if self.si5_rows.len() < self.si5_rows_total {
                         format!("({} of {})", self.si5_rows_offset + 1, self.si5_rows_total)
+                    } else if self.si5_word_mode && !self.si5_name_query.trim().is_empty() {
+                        // Phase 3b: the word search's MATCH COUNT (the
+                        // sign-off's answer 3) in the header.
+                        format!("({} matches)", self.si5_rows_total)
                     } else {
                         format!("({})", self.si5_rows_total)
                     }
@@ -5127,10 +5147,13 @@ impl App {
                 }
             });
         });
-        ui.add(
-            egui::TextEdit::singleline(&mut self.game_filter)
-                .hint_text("Filter by name / event / result…"),
-        );
+        // Phase 3b: the filter box's hint follows the SI5 search mode.
+        let filter_hint = if self.games_source == GamesSource::Si5 && self.si5_word_mode {
+            "Word search — e.g. sicilian defensive…"
+        } else {
+            "Filter by name / event / result…"
+        };
+        ui.add(egui::TextEdit::singleline(&mut self.game_filter).hint_text(filter_hint));
 
         // Phase 3.5: in LIBRARY mode a second row of filter controls joins
         // the text box — result combo, ECO prefix box, date bounds — all
@@ -5287,7 +5310,41 @@ impl App {
                         self.si5_rows_offset = 0;
                         self.refresh_si5_rows();
                     }
+                    // Phase 3b (the sign-off's answer 5): the search-mode
+                    // toggle on the filter row — NAME (the 3a default) <->
+                    // WORD (the inverted index). Toggling on loads the index
+                    // lazily (a missing / stale index sets the status line
+                    // below); the mode switch re-queries with the current
+                    // query text.
+                    let mode_label = if self.si5_word_mode {
+                        "🔤 Word"
+                    } else {
+                        "🔎 Name"
+                    };
+                    if ui
+                        .small_button(mode_label)
+                        .on_hover_text(
+                            "Toggle the games panel's filter box between the NAME search \n\
+                             (player / event / site / round) and the WORD search (the \n\
+                             persisted inverted index — build one via 📂 File → 🔤)",
+                        )
+                        .clicked()
+                    {
+                        self.si5_word_mode = !self.si5_word_mode;
+                        if self.si5_word_mode {
+                            self.load_si5_word_index();
+                        }
+                        self.si5_rows_offset = 0;
+                        self.refresh_si5_rows();
+                    }
                 });
+            }
+        }
+        // Phase 3b: the word-search status line (a missing / stale index)
+        // under the filter row.
+        if self.games_source == GamesSource::Si5 && self.si5_word_mode && self.si5_store.is_some() {
+            if let Some(msg) = self.si5_word_status.clone() {
+                ui.label(RichText::new(msg).weak());
             }
         }
         ui.separator();
@@ -5336,7 +5393,17 @@ impl App {
                 self.ensure_window_covers(abs);
             }
         }
-        let filter = self.game_filter.trim().to_lowercase();
+        // Phase 3b: in SI5 WORD mode the filter box drives the inverted
+        // index — its text is NOT a second in-memory row filter (the query
+        // already did the filtering); the row `hay` pass stays a no-op.
+        let si5_word_active = self.games_source == GamesSource::Si5
+            && self.si5_word_mode
+            && !self.si5_name_query.trim().is_empty();
+        let filter = if si5_word_active {
+            String::new()
+        } else {
+            self.game_filter.trim().to_lowercase()
+        };
         let mut clicked: Option<usize> = None;
         let mut current_resp: Option<egui::Response> = None;
         // Consumed inside the content pass below (the ScrollArea picks up
@@ -5819,9 +5886,11 @@ impl App {
         }
     }
 
-    /// Re-fetch the DISPLAYED SI5 rows for the current filter / name-search
-    /// state + window. The name search (a non-empty query) OVERRIDES the
-    /// index filter; otherwise the index filter pages the whole store.
+    /// Re-fetch the DISPLAYED SI5 rows for the current filter / search
+    /// state + window. Three result sets, in priority order: the WORD
+    /// search (Phase 3b — the filter box drives the inverted index when
+    /// the word mode is on), the NAME search (a non-empty query), and the
+    /// index filter (pages the whole store).
     fn refresh_si5_rows(&mut self) {
         let Some(store) = self.si5_store.as_mut() else {
             self.si5_rows = Vec::new();
@@ -5829,6 +5898,25 @@ impl App {
             return;
         };
         let query = self.si5_name_query.trim();
+        if self.si5_word_mode && !query.is_empty() {
+            // The WORD search (Phase 3b): tokenize -> the index's query
+            // (AND by default, the OR fallback, ranked — the sign-off's
+            // answer 3). The hits ARE 3a rows (the same rendering + the
+            // board path — NO new board path). A missing or stale index
+            // lists nothing; the filter row says why + offers a rebuild.
+            let hits: Vec<u64> = match self.si5_word_index.as_ref() {
+                // usize::MAX = no cap (the window pagination slices below).
+                Some(idx) => idx.query(query, usize::MAX),
+                None => Vec::new(),
+            };
+            self.si5_rows_total = hits.len();
+            let end = (self.si5_rows_offset + self.library_page_size).min(hits.len());
+            self.si5_rows = hits[self.si5_rows_offset.min(hits.len())..end]
+                .iter()
+                .filter_map(|&i| store.row(i).ok())
+                .collect();
+            return;
+        }
         if !query.is_empty() {
             // The name search: a bounded index scan (the cap is the design
             // answer — page through on demand).
@@ -5849,6 +5937,43 @@ impl App {
         self.si5_rows_offset = offset;
     }
 
+    /// Load (or reload) the word-search index sidecar for the open store
+    /// (Phase 3b) and refresh the word-status line: a missing index says
+    /// so (build one via the 🔤 menu / the CLI), a stale index (the store's
+    /// game count changed since the build) offers a rebuild. Called when
+    /// the word mode toggles on + after a build.
+    fn load_si5_word_index(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.si5_word_index = None;
+            self.si5_word_status = Some("No SI5 store open.".to_string());
+            return;
+        };
+        match crate::si5_wordindex::WordIndex::load(&stem) {
+            Ok(Some(idx)) => {
+                let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+                if idx.is_stale_for(games) {
+                    self.si5_word_status = Some(format!(
+                        "Word index is STALE (built for {} games, the store holds {}) — rebuild it.",
+                        idx.built_for_games, games
+                    ));
+                } else {
+                    self.si5_word_status = None;
+                }
+                self.si5_word_index = Some(idx);
+            }
+            Ok(None) => {
+                self.si5_word_index = None;
+                self.si5_word_status = Some(
+                    "No word index yet — build one (📂 File → 🔤 Build word index…).".to_string(),
+                );
+            }
+            Err(e) => {
+                self.si5_word_index = None;
+                self.si5_word_status = Some(format!("Word index unreadable: {e} — rebuild it."));
+            }
+        }
+    }
+
     /// Load the SI5 game at `abs` (an index into the result set) onto the
     /// board through the `DecodedGame -> PgnGame` adapter.
     fn select_si5_game(&mut self, abs: usize) {
@@ -5860,7 +5985,17 @@ impl App {
             return;
         };
         let query = self.si5_name_query.trim();
-        let game_index = if !query.is_empty() {
+        // Resolve the abs index to the game's store index: the WORD search
+        // re-derives the index query (same path as `refresh_si5_rows`), the
+        // name search re-derives the name hits, the filter window reads the
+        // row at `abs - offset` in the window.
+        let game_index = if self.si5_word_mode && !query.is_empty() {
+            let hits: Vec<u64> = match self.si5_word_index.as_ref() {
+                Some(idx) => idx.query(query, usize::MAX),
+                None => Vec::new(),
+            };
+            hits.get(abs).copied()
+        } else if !query.is_empty() {
             let hits = store.find_by_name(self.si5_name_field, query, 0);
             hits.get(abs).copied()
         } else {
@@ -9327,6 +9462,41 @@ mod tests {
         app.refresh_si5_rows();
         assert_eq!(app.si5_rows_total, 1, "the name search narrows to one");
         assert_eq!(app.si5_rows[0].white, "alice");
+
+        // Phase 3b: the WORD-search mode — build the index (the full build
+        // over the synthetic store), toggle the mode on (the lazy load),
+        // the query narrows the list, a hit loads on the board, and the
+        // stale check fires when the store grows past the build.
+        app.si5_word_mode = true;
+        app.load_si5_word_index();
+        assert!(
+            app.si5_word_status.is_some(),
+            "a missing index reports: {:?}",
+            app.si5_word_status
+        );
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        crate::si5_wordindex::build_full(&mut reader, &stem, None, None).expect("build");
+        app.load_si5_word_index();
+        assert!(app.si5_word_index.is_some(), "the index loaded");
+        assert!(app.si5_word_status.is_none(), "fresh index, no status");
+        app.si5_name_query = "alice".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the word search narrows to one");
+        assert_eq!(app.si5_rows[0].white, "alice");
+        // A hit loads on the board through the 3a path (NO new board path).
+        app.select_si5_game(0);
+        assert_eq!(app.si5_selected_index, Some(0), "the hit loaded");
+        assert!(app.board.is_some());
+        // The stale check: the index records the game count it was built
+        // for; a store that grew is stale.
+        assert!(!app.si5_word_index.as_ref().unwrap().is_stale_for(2));
+        assert!(app.si5_word_index.as_ref().unwrap().is_stale_for(3));
+        // Toggling the mode back off restores the name search.
+        app.si5_word_mode = false;
+        app.si5_name_query = "alice".to_string();
+        app.refresh_si5_rows();
+        assert_eq!(app.si5_rows_total, 1, "the name search still works");
 
         // The stem persisted to prefs.
         run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
