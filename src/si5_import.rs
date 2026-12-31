@@ -14,7 +14,8 @@
 //! - **Resumable**: the namebase is append-only per the spec, so a
 //!   resume = append the new names + continue the index. The driver
 //!   records the PGN byte offset, the .sg5 size, the game count and the
-//!   content hashes at every batch boundary in a sidecar
+//!   content hashes at every batch boundary in an append-only hashes
+//!   file `<stem>.si5import.hashes` + the four scalars in a sidecar
 //!   `<stem>.si5import`; a restart SEEKS the PGN to the recorded byte
 //!   offset (the games before it are already stored — no re-parse at
 //!   all), re-interns the namebase, and continues the append.
@@ -41,7 +42,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::si5_writer::{Si5WriteError, Si5Writer};
@@ -52,21 +53,40 @@ use crate::si5_writer::{Si5WriteError, Si5Writer};
 const SI5_IMPORT_BATCH: usize = 500;
 
 /// The sidecar's on-disk format (line-based, human-readable, the
-/// library's resume-marker discipline):
+/// library's resume-marker discipline). v2: the CONTENT HASHES moved to
+/// a SEPARATE append-only file (`<stem>.si5import.hashes`, one hash per
+/// line) — the v1 shape carried every hash on ONE line and rewrote the
+/// whole sidecar at every checkpoint, which at MEGA scale is O(n^2):
+/// ~65 B/game, ~320 MB at 4.9M games, a full rewrite every 500 games
+/// (~8-14 h of pure sidecar writing projected over the last ~17,100
+/// checkpoints, growing per checkpoint to the end). v2 keeps only the
+/// four scalars here (a tiny, constant-cost rewrite); the hashes file
+/// is APPEND-ONLY and never rewritten. The resume-authority ordering
+/// (the flush-order fix, `8f14759`) extends to the hashes file: it is
+/// flushed FIRST at every checkpoint, the sidecar second — a crash
+/// between the two leaves extra hashes in the file (harmless: they only
+/// make the dedup set slightly over-inclusive for games that were never
+/// stored), never a sidecar claiming hashes that are not on disk.
 ///
 /// ```text
-/// pgnreader-si5-import v1
+/// pgnreader-si5-import v2
 /// games <n>            # games already stored (the index count)
 /// sg5_bytes <n>        # the .sg5 size at that point
 /// pgn_offset <n>       # the PGN byte offset to resume at
-/// hashes <sha>...      # the content hashes of the stored games
+/// ```
+///
+/// The hashes file (`<stem>.si5import.hashes`), one line per stored game:
+///
+/// ```text
+/// <sha256-hex>
+/// <sha256-hex>
+/// ...
 /// ```
 #[derive(Debug, Default)]
 pub struct ImportProgress {
     pub games: u64,
     pub sg5_bytes: u64,
     pub pgn_offset: u64,
-    pub hashes: Vec<String>,
 }
 
 impl ImportProgress {
@@ -80,9 +100,6 @@ impl ImportProgress {
                 (Some("games"), Some(n)) => p.games = n.parse().ok()?,
                 (Some("sg5_bytes"), Some(n)) => p.sg5_bytes = n.parse().ok()?,
                 (Some("pgn_offset"), Some(n)) => p.pgn_offset = n.parse().ok()?,
-                (Some("hashes"), _) => {
-                    p.hashes.extend(it.map(|s| s.to_string()));
-                }
                 _ => {}
             }
         }
@@ -91,18 +108,70 @@ impl ImportProgress {
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut out = String::new();
-        out.push_str("pgnreader-si5-import v1\n");
+        out.push_str("pgnreader-si5-import v2\n");
         out.push_str(&format!("games {}\n", self.games));
         out.push_str(&format!("sg5_bytes {}\n", self.sg5_bytes));
         out.push_str(&format!("pgn_offset {}\n", self.pgn_offset));
-        out.push_str("hashes");
-        for h in &self.hashes {
-            out.push(' ');
-            out.push_str(h);
-        }
-        out.push('\n');
         std::fs::write(path, out)
     }
+}
+
+/// The path of the append-only hashes file for a stem.
+fn hashes_path(stem: &str) -> PathBuf {
+    PathBuf::from(format!("{stem}.si5import.hashes"))
+}
+
+/// Load the dedup set by STREAMING the hashes file once (the resume
+/// path — a single sequential read; the file is ~65 B/game, ~880 MB at
+/// 13.5M games, a few seconds). A file with FEWER lines than the
+/// sidecar claims stored games is INCONSISTENT — the resume refuses
+/// (the wipe-and-restart path is the recovery; never guess).
+fn load_seen_set(path: &Path, expected: u64) -> std::io::Result<HashSet<String>> {
+    let f = File::open(path)?;
+    let mut reader = BufReader::with_capacity(1 << 20, f);
+    let mut set = HashSet::with_capacity((expected / 2) as usize + 16);
+    let mut line: Vec<u8> = Vec::new();
+    let mut count = 0u64;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        let s = String::from_utf8_lossy(&line);
+        let s = s.trim_end_matches(['\n', '\r']);
+        if !s.is_empty() {
+            set.insert(s.to_string());
+            count += 1;
+        }
+    }
+    if count < expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "hashes file holds {count} records but the sidecar claims {expected} stored games"
+            ),
+        ));
+    }
+    Ok(set)
+}
+
+/// Append the new hashes to the hashes file (the checkpoint path).
+/// The file is opened in append mode and the batch's hashes written
+/// as ONE line-per-hash write — append-only, never rewritten.
+fn append_hashes(path: &Path, batch: &[String]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .truncate(false)
+        .open(path)?;
+    let mut out = String::new();
+    for h in batch {
+        out.push_str(h);
+        out.push('\n');
+    }
+    f.write_all(out.as_bytes())?;
+    f.flush()
 }
 
 /// The sha256 of a game's original PGN text (the library's dedup hash —
@@ -151,6 +220,7 @@ pub fn import_pgn_to_si5(
     progress: Option<std::sync::mpsc::Sender<(usize, usize)>>,
 ) -> Result<ImportStats, Si5ImportError> {
     let sidecar = PathBuf::from(format!("{stem}.si5import"));
+    let hashes = hashes_path(stem);
     let prev = ImportProgress::load(&sidecar);
 
     // The writer: an EXISTING database keeps its bytes (the writer's
@@ -159,7 +229,10 @@ pub fn import_pgn_to_si5(
     let mut writer = Si5Writer::open(stem).map_err(Si5ImportError::Io)?;
     let mut stats = ImportStats::default();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut hashes: Vec<String> = Vec::new();
+    // The hashes appended since the last checkpoint (the checkpoint
+    // flushes this batch to the append-only hashes file; the sidecar
+    // never carries hashes).
+    let mut pending_hashes: Vec<String> = Vec::new();
     let mut stored = 0u64;
     let mut resume_offset = 0u64;
     if let Some(p) = prev.as_ref() {
@@ -181,8 +254,10 @@ pub fn import_pgn_to_si5(
             // only the NEW names.
             writer.namebase().flush();
             let _ = disk_len;
-            seen = p.hashes.iter().cloned().collect();
-            hashes = p.hashes.clone();
+            // The dedup set: STREAM the append-only hashes file once.
+            // Fewer records than the sidecar claims = an inconsistent
+            // resume; refuse rather than guess.
+            seen = load_seen_set(&hashes, p.games).map_err(Si5ImportError::Io)?;
             stored = p.games;
             resume_offset = p.pgn_offset;
             stats.resumed_from = p.games;
@@ -241,7 +316,7 @@ pub fn import_pgn_to_si5(
                 &mut writer,
                 &mut stats,
                 &mut seen,
-                &mut hashes,
+                &mut pending_hashes,
                 &mut stored,
                 &mut stored_bytes,
                 stem,
@@ -274,6 +349,13 @@ pub fn import_pgn_to_si5(
             // only the records since the last flush, so repeated checkpoints
             // never duplicate.
             writer.flush_namebase().map_err(Si5ImportError::Io)?;
+            // The resume-authority ordering (the `8f14759` discipline,
+            // extended): the HASHES FILE is flushed FIRST (append-only,
+            // never rewritten), the sidecar SECOND — a crash between
+            // the two leaves extra hashes on disk (harmless for dedup),
+            // never a sidecar pointing at hashes that are not there.
+            append_hashes(&hashes, &pending_hashes).map_err(Si5ImportError::Io)?;
+            pending_hashes.clear();
             let prog = ImportProgress {
                 games: stored,
                 sg5_bytes: stored_bytes,
@@ -282,7 +364,6 @@ pub fn import_pgn_to_si5(
                 } else {
                     pos
                 },
-                hashes: hashes.clone(),
             };
             prog.save(&sidecar).map_err(Si5ImportError::Io)?;
             if let Some(tx) = progress.as_ref() {
@@ -297,7 +378,7 @@ pub fn import_pgn_to_si5(
             &mut writer,
             &mut stats,
             &mut seen,
-            &mut hashes,
+            &mut pending_hashes,
             &mut stored,
             &mut stored_bytes,
             stem,
@@ -314,11 +395,12 @@ pub fn import_pgn_to_si5(
     // mid-name). `finish()` flushes the namebase; a second flush after it
     // is a no-op (no records remain).
     writer.finish().map_err(Si5ImportError::Write)?;
+    append_hashes(&hashes, &pending_hashes).map_err(Si5ImportError::Io)?;
+    pending_hashes.clear();
     let prog = ImportProgress {
         games: stored,
         sg5_bytes: stored_bytes,
         pgn_offset: pos,
-        hashes,
     };
     prog.save(&sidecar).map_err(Si5ImportError::Io)?;
     Ok(stats)
@@ -331,7 +413,7 @@ fn handle_game(
     writer: &mut Si5Writer,
     stats: &mut ImportStats,
     seen: &mut HashSet<String>,
-    hashes: &mut Vec<String>,
+    pending_hashes: &mut Vec<String>,
     stored: &mut u64,
     stored_bytes: &mut u64,
     stem: &str,
@@ -368,7 +450,7 @@ fn handle_game(
             let after = writer.game_count();
             if after > before {
                 seen.insert(sha.clone());
-                hashes.push(sha);
+                pending_hashes.push(sha);
                 *stored = after;
                 // The .sg5 size: re-read the file's length (the writer
                 // appends through its own handle; the metadata is the
@@ -476,6 +558,29 @@ impl std::error::Error for Si5ImportError {}
 mod tests {
     use super::*;
 
+    /// A UNIQUE temp dir per call. The tests' dirs used to be keyed by
+    /// `std::process::id()` alone — on macOS `std::env::temp_dir()` is
+    /// `/tmp`, which is SHARED with everything else on the machine (the
+    /// MEGA import runs out of the same /tmp): a PID-keyed dir could
+    /// collide with a concurrent run's files and the sidecar/hashes
+    /// files would interleave (this actually bit once — the test's
+    /// hashes file got appended to by a live import's checkpoints).
+    /// PID + nanos + a monotonic counter makes a collision effectively
+    /// impossible even within one process.
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("si5-{tag}-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// The round-trip driver test: PGN file -> SI5 (via the driver) ->
     /// the Phase 1 reader, move-for-move — the acceptance test the
     /// sign-off names, at the driver level.
@@ -484,8 +589,7 @@ mod tests {
         let text = include_str!("../examples/test_games.pgn");
         let games = crate::pgn::parse(text).unwrap();
 
-        let dir = std::env::temp_dir().join(format!("si5-import-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("import-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -515,8 +619,7 @@ mod tests {
         let text = include_str!("../examples/test_games.pgn");
         let games = crate::pgn::parse(text).unwrap();
 
-        let dir = std::env::temp_dir().join(format!("si5-resume-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("resume-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -583,8 +686,7 @@ mod tests {
                     1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Nf3 Be7 5. Bg5 O-O \
                     1/2-1/2\n\n";
 
-        let dir = std::env::temp_dir().join(format!("si5-corrupt-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("corrupt-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -616,18 +718,19 @@ mod tests {
     }
 
     /// The resume MID-FILE: a REAL first run stores both games; the
-    /// interruption is simulated by rewriting the sidecar to the state
-    /// a batch checkpoint would have left (game 0 stored, the offset at
-    /// game 1's start, game 0's hash) — then a fresh run over the same
-    /// directory must complete the store without re-storing game 0.
+    /// interruption is simulated by rewinding the sidecar + the
+    /// append-only hashes file to the state a batch checkpoint would
+    /// have left (game 0 stored, the offset at game 1's start, game 0's
+    /// hash as the hashes file's first line) — then a fresh run over
+    /// the same directory must complete the store without re-storing
+    /// game 0.
     #[test]
     fn driver_resume_mid_file_completes() {
         let text = include_str!("../examples/test_games.pgn");
         let games = crate::pgn::parse(text).unwrap();
         assert!(games.len() >= 2, "the fixture has 2 games");
 
-        let dir = std::env::temp_dir().join(format!("si5-midresume-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("midresume-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -645,11 +748,6 @@ mod tests {
             .rfind("\n[Event ")
             .map(|i| (i + 1) as u64)
             .expect("second game");
-        // Game 0's stored text: the driver's accumulator runs from the
-        // first byte to the boundary line's start (the boundary line
-        // itself starts game 1).
-        let first_text = &text[..(i - 1) as usize];
-        let first_sha = content_sha256(first_text);
         // Rewind the database: the index keeps 1 record; the .sg5 keeps
         // game 0's blob (the index record carries its length).
         {
@@ -670,9 +768,21 @@ mod tests {
             games: 1,
             sg5_bytes: games[0].tags.len() as u64, // re-read at the next store
             pgn_offset: i,
-            hashes: vec![first_sha],
         };
         prog.save(&sidecar).unwrap();
+        // The v2 shape: the hashes file is APPEND-ONLY — the first run's
+        // final checkpoint appended BOTH games' hashes (one line each,
+        // in order). Rewinding to the checkpoint state means truncating
+        // it to game 0's line — the driver's OWN hash for game 0, not a
+        // recomputed one (the accumulator's text slice differs from a
+        // naive byte slice by the trailing newline, so a recomputed
+        // hash would not match and the seen-set would be wrong).
+        {
+            let hp = format!("{stem}.si5import.hashes");
+            let all = std::fs::read_to_string(&hp).unwrap();
+            let first_line = all.lines().next().expect("game 0's hash").to_string();
+            std::fs::write(&hp, format!("{first_line}\n")).unwrap();
+        }
 
         // The resumed run: stores game 1, skips nothing.
         let stats = import_pgn_to_si5(&pgn, &stem, None).expect("resumed import");
@@ -691,6 +801,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The v2 sidecar shape (the append-only hashes-file change):
+    /// the sidecar holds ONLY the four scalars (no `hashes` line — the
+    /// O(n^2) rewrite is gone), the hashes live in the separate
+    /// append-only `<stem>.si5import.hashes` file (one line per stored
+    /// game), and a resume whose hashes file holds FEWER records than
+    /// the sidecar claims REFUSES (the inconsistent-state rule: never
+    /// guess, wipe and restart).
+    #[test]
+    fn driver_v2_sidecar_shape_and_hashes_file() {
+        let text = include_str!("../examples/test_games.pgn");
+        let games = crate::pgn::parse(text).unwrap();
+        assert!(games.len() >= 2, "the fixture has >= 2 games");
+
+        let dir = unique_test_dir("v2shape-test");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        let s1 = import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        assert_eq!(s1.imported, games.len() as u64);
+
+        // The sidecar: v2, the four scalars, NO hashes line, tiny.
+        let sidecar_text = std::fs::read_to_string(format!("{stem}.si5import")).unwrap();
+        assert!(
+            sidecar_text.starts_with("pgnreader-si5-import v2\n"),
+            "v2 header"
+        );
+        assert!(
+            sidecar_text.contains(&format!("games {}\n", games.len())),
+            "the count"
+        );
+        assert!(
+            !sidecar_text.contains("hashes"),
+            "the sidecar carries NO hashes"
+        );
+        assert!(
+            sidecar_text.len() < 200,
+            "the sidecar stays tiny: {} B",
+            sidecar_text.len()
+        );
+
+        // The hashes file: one line per stored game, every line a
+        // sha256 hex, and it is the ONLY place the hashes live.
+        let hashes_text = std::fs::read_to_string(format!("{stem}.si5import.hashes")).unwrap();
+        let lines: Vec<&str> = hashes_text.lines().collect();
+        assert_eq!(lines.len(), games.len(), "one hash per stored game");
+        for l in &lines {
+            assert_eq!(l.len(), 64, "sha256 hex");
+            assert!(l.chars().all(|c| c.is_ascii_hexdigit()), "hex digits");
+        }
+
+        // The resume loads the dedup set by streaming the file: a
+        // COMPLETE pair resumes storing nothing new.
+        let s2 = import_pgn_to_si5(&pgn, &stem, None).expect("resume");
+        assert_eq!(s2.imported, 0);
+        assert_eq!(s2.resumed_from, games.len() as u64);
+
+        // An INCONSISTENT pair (the hashes file truncated below the
+        // claimed count) REFUSES rather than guessing.
+        std::fs::write(format!("{stem}.si5import.hashes"), "deadbeef\n").unwrap();
+        let err = import_pgn_to_si5(&pgn, &stem, None).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("records but the sidecar claims"),
+            "refuses: {msg}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The dedup WITHIN one run: a file with the same game twice
     /// stores it once.
     #[test]
@@ -698,8 +878,7 @@ mod tests {
         let one = include_str!("../examples/opera_game.pgn");
         let text = format!("{one}{one}");
 
-        let dir = std::env::temp_dir().join(format!("si5-dedup-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("dedup-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, &text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -719,8 +898,7 @@ mod tests {
     #[test]
     fn driver_progress_channel_is_wired() {
         let text = include_str!("../examples/test_games.pgn");
-        let dir = std::env::temp_dir().join(format!("si5-prog-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("prog-test");
         let pgn = dir.join("in.pgn");
         std::fs::write(&pgn, text).unwrap();
         let stem = dir.join("db").to_string_lossy().to_string();
@@ -744,8 +922,7 @@ mod tests {
             eprintln!("skip: fixture not present");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("si5-driver51-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("driver51");
         let stem = dir.join("db").to_string_lossy().to_string();
         let stats =
             import_pgn_to_si5(std::path::Path::new(fixture), &stem, None).expect("driver import");
