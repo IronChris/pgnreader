@@ -1409,9 +1409,20 @@ impl Si5Writer {
 
     /// Append the namebase records written so far to the .sn5 (the
     /// namebase file is written LAST — the index's ids point into it).
+    ///
+    /// THE EXPLICIT SEEK TO THE END IS THE FIX for the MEGA import's
+    /// namebase corruption: `open_append` opens WITHOUT O_APPEND (the
+    /// .si5/.sg5 writes seek explicitly, so they never needed it), and
+    /// a fresh `File` starts at offset 0 — every checkpoint used to
+    /// OVERWRITE the .sn5 from byte 0 instead of appending (the file
+    /// ended up as the largest single batch with the first batch's tail
+    /// left over — 1,453 B, mid-name, at 4.9M AND 13.5M games). The
+    /// seek makes the append what the doc always claimed.
     pub fn flush_namebase(&mut self) -> std::io::Result<()> {
+        use std::io::Seek;
         let path = format!("{}.sn5", self.stem);
         let mut f = open_append(&path)?;
+        f.seek(std::io::SeekFrom::End(0))?;
         f.write_all(self.namebase.records())?;
         self.namebase.flush();
         Ok(())
@@ -1712,6 +1723,71 @@ mod tests {
         assert_eq!(
             nb_read.names[0],
             vec!["Alice".to_string(), "Bob".to_string()]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// THE NAMEBASE APPEND REGRESSION (the MEGA import's namebase
+    /// corruption): `flush_namebase` must APPEND to the .sn5 across
+    /// checkpoints, never overwrite from byte 0. The bug: `open_append`
+    /// opens WITHOUT O_APPEND (the .si5/.sg5 writes seek explicitly, so
+    /// they never needed it) and a fresh `File` starts at offset 0 —
+    /// every checkpoint overwrote the file's head, leaving the largest
+    /// single batch with the first batch's tail (1,453 B, mid-name, at
+    /// both 4.9M and 13.5M games). Two checkpoints with disjoint new
+    /// names must produce a .sn5 the reader walks COMPLETELY, holding
+    /// every name in order.
+    #[test]
+    fn namebase_flush_appends_across_checkpoints() {
+        let dir = std::env::temp_dir().join(format!(
+            "si5-nb-append-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        let sn5 = format!("{stem}.sn5");
+
+        let mut w = Si5Writer::open(&stem).expect("open writer");
+        // Checkpoint 1: three players + an event.
+        assert_eq!(w.namebase().player("Alice"), 0);
+        assert_eq!(w.namebase().player("Bob"), 1);
+        assert_eq!(w.namebase().player("Cara"), 2);
+        assert_eq!(w.namebase().event("Tal Memorial"), 0);
+        w.flush_namebase().expect("flush 1");
+        let after_one = std::fs::metadata(&sn5).unwrap().len();
+
+        // Checkpoint 2: MORE players + an event — the flush must APPEND
+        // these after checkpoint 1's records, not overwrite them.
+        assert_eq!(w.namebase().player("Dane"), 3);
+        assert_eq!(w.namebase().player("Erik"), 4);
+        assert_eq!(w.namebase().event("Wijk aan Zee"), 1);
+        w.flush_namebase().expect("flush 2");
+        let after_two = std::fs::metadata(&sn5).unwrap().len();
+        assert!(
+            after_two > after_one,
+            "the second flush must GROW the .sn5 ({after_one} -> {after_two})"
+        );
+
+        // The reader must walk the WHOLE file (no truncated record) and
+        // see every name in interning order.
+        let nb = read_namebase_via_reader(std::path::Path::new(&sn5));
+        assert_eq!(
+            nb.names[0],
+            vec![
+                "Alice".to_string(),
+                "Bob".to_string(),
+                "Cara".to_string(),
+                "Dane".to_string(),
+                "Erik".to_string()
+            ]
+        );
+        assert_eq!(
+            nb.names[1],
+            vec!["Tal Memorial".to_string(), "Wijk aan Zee".to_string()]
         );
         std::fs::remove_dir_all(&dir).ok();
     }
