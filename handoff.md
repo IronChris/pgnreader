@@ -4,6 +4,129 @@ Desktop chess **PGN reader + lichess-style analysis board** in Rust (egui + shak
 hand-rolled UCI/Stockfish client). This file is the context dump for a fresh session — read it
 before touching the code.
 
+- **V2 DESIGN — VARIATIONS IN THE POSITION SEARCH (DESIGN-ONLY, 2026-12-31
+  ~19:20 local, user: "#1, design-first. Write the scope, the multi-branch hit
+  rule, and the test plan into handoff.md and show it to me before any code").
+  NO CODE until the sign-off is recorded HERE (rule 1). Grounded in the actual
+  arena structure (si5.rs:1061-1128 — `DecodedGame { arena, mainline, ... }`,
+  `TreeNode { san, children, nags }`, node 0 = root, `mainline` = the recorded
+  true-chain successor per node; a variation's first move hangs off an ANCESTOR
+  as an EXTRA child — the 3a wire-shape subtlety).**
+
+  **SCOPE.** Extend `si5_position::replay_decoded` from a mainline-chain walk
+  to a FULL-TREE walk: visit every arena node reachable from the root (DFS;
+  each path from the root is a game line), compare every position against the
+  query, and report the first (earliest-PLY) match. The pre-filter passes and
+  the report shape (`find_positions`, the CLI, the App) are UNCHANGED except
+  for the one pre-filter correction below. The corpus impact: 54,189 games
+  (0.4%) carry variations — the other 99.6% walk exactly the chain they walk
+  today, so the full-corpus scan cost is essentially unchanged (the walk for
+  a variation-free game IS the chain walk). NO store writes; the SI5 triple
+  stays read-only; library.db + board.rs untouched; the change is additive in
+  si5_position.rs (+ its tests).
+
+  **THE PRE-FILTER CORRECTION (the design's one real trap — recorded BEFORE
+  code).** The index record's `homePawnData` (the hpSig pre-filter's input)
+  and `finalMatSig` (matsig's) are BOTH derived from the game's MAINLINE —
+  the writer's `update_hp_change_list` runs on the mainline replay, and the
+  patch recomputes it the same way (the 3b records). A position inside a
+  VARIATION can therefore have home-pawn departures (or a promotion) that the
+  mainline-derived fields never recorded — so on a game WITH variations the
+  hpSig early-exit (and, for a variation promotion, matsig) could produce a
+  WRONG REJECTION once the replay starts visiting variations. The fix, per
+  the pre-filter's own defensive rule ("a malformed derived field is a
+  POSSIBLE match, NEVER a wrong rejection" — extended here to "a field that
+  does not COVER the searched space is a possible match"): **a game with
+  variations (the index record's has-variations flag — the 3a filter already
+  reads it — VERIFIED: the 3a filter derives it from
+  `Si5Entry::variation_count > 0` (si5_library.rs:401), and the entry is
+  already in hand at the replay loop, so NO new index bit is needed) SKIPS
+  both pre-filters and goes straight to the full-tree replay.** Cost: 54,189 games replayed without the filters — seconds, and
+  it is the only way the hit set stays a SUPERSET of today's (the v2
+  contract: v2 only ever ADDS hits, never removes one — the same guarantee
+  3b Part 2 made for the pre-filter itself). A game without variations keeps
+  both filters exactly as today.
+
+  **THE MULTI-BRANCH HIT RULE.** One hit per GAME (the current rule — a game
+  reaching the position twice is one hit), and the EARLIEST PLY wins across
+  ALL branches (the current rule's natural extension: the Build-2 rule
+  already says "the earliest ply of the FIRST match" — v2 widens "first
+  match" from the mainline to any line). Ties (the same earliest ply reached
+  on two branches) resolve to the MAINLINE branch when the position is on
+  it, else the first branch in arena order (deterministic — the tests pin
+  it). `PositionHit` stays `{ game, ply }` — NO new fields (the minimal
+  surface; see open question 2 for the App-jump caveat).
+
+  **THE TEST PLAN.** (1) The hand-built-arena unit test (the existing
+  `replay_matches_at_the_right_ply`'s shape): a game 1.e4 e5 2.Nf3 with a
+  variation 2...c5 hanging off 1...e5 — a query for the position AFTER 2...c5
+  MUST be found (today it is NOT — the failing test that pins the feature);
+  a query for a position ONLY on the mainline still found at the same ply as
+  today (no regression); (2) the earliest-ply-wins-across-branches test (the
+  position reachable at ply 4 on a branch and ply 6 on the mainline -> ply 4);
+  (3) the tie-break determinism test; (4) the pre-filter-skip test: a game
+  WITH variations is NEVER counted in `rejected_by_hpsig`/`rejected_by_matsig`
+  even when the mainline-derived fields would reject (the synthetic-store
+  test's shape — the import of a variation PGN, the report's counters);
+  (5) the synthetic-store round-trip: import a PGN with a nested variation,
+  `find_positions` finds the variation hit, the hit set is a SUPERSET of the
+  mainline-only result on the same store (the v2 contract, asserted); (6)
+  the 51-game fixture (ZERO variations — skip-if-missing): the hit counts
+  are IDENTICAL to v1's (the no-regression proof on the real corpus shape);
+  (7) the CORRECTED-FEN pin from today's lesson: the Carlsbad position
+  (`rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR b KQkq d3 0 2`) and the
+  deep position (`rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b KQkq c3
+  0 2`) pinned as test FENs with their expected plies, so a future session
+  cannot rebuild a wrong FEN and chase a ghost again. Test discipline as
+  usual: `unique_test_dir`, the CRLF/bracket gotchas, clippy's known lints.
+
+  **THE COMMIT SHAPE (on sign-off):** (1) the replay engine v2 + the
+  pre-filter skip + all seven tests (one commit — the engine is the whole
+  change surface); (2) the docs (this design + the implementation record,
+  with the measured full-corpus scan time before/after — expected ~identical).
+  The CLI + App need NO change (the report shape is unchanged) — verified by
+  reading, recorded. Gates green BOTH configs before the push, `git commit -F`
+  only, the release identity via the env-var override.
+
+  **THE OPEN QUESTIONS (the agent's leaning recorded for each — the user
+  decides):** (1) the pre-filter skip for variation games — SKIP both
+  filters (the lean: the only correct-without-recompute option; the cost is
+  seconds) vs recompute hpSig per branch (over-engineering for 0.4%); (2)
+  the App jump for a VARIATION hit — the hit loads the game and jumps to the
+  ply; if the ply is on a variation branch, the board's jump is mainline-
+  based and may land on a DIFFERENT line at that ply (the game still loads
+  correctly; the board shows a legal position at that ply, maybe not THE
+  queried one). Leaning: ACCEPT for v2 (the CLI is the verification surface;
+  the App shows the hit list + loads the game — the jump caveat recorded in
+  the docs) vs a follow-up that navigates the branch (bigger — the board has
+  no variation navigation today); (3) the hit shape — keep `{ game, ply }`
+  (the lean) vs a `via_variation` flag (a new field the App could show —
+  recorded as v3 if wanted); (4) the tie-break — mainline-branch-wins then
+  arena order (the lean: deterministic, testable) vs any-branch (non-
+  deterministic across runs — rejected).
+
+  **NO CODE, NO COMMITS, NO PUSHES until the sign-off is recorded HERE.
+  Effort: ~1 session (the engine is ~40 lines of walk change + the skip;
+  the tests are the bulk).**
+
+  **SIGN-OFF 2026-12-31 (~19:30 local, user: "All leans. Record the sign-off
+  in handoff.md and start with the failing test"): ALL FOUR OPEN QUESTIONS
+  RESOLVED AT THE AGENT'S LEANING — (1) a game WITH variations SKIPS both
+  pre-filters (hpSig + matsig) and goes straight to the full-tree replay (the
+  hit set is a SUPERSET of v1's by construction); (2) the App jump for a
+  variation hit is ACCEPTED as-is for v2 (the board's jump is mainline-based;
+  the caveat is recorded in the docs — a variation-navigation follow-up is
+  NOT part of v2); (3) the hit shape stays `{ game, ply }` (no `via_variation`
+  field — a v3 candidate if ever wanted); (4) the tie-break = the MAINLINE
+  branch wins, else the first branch in arena order (deterministic, pinned by
+  test). Recorded here BEFORE any code, per rule 1. THE COMMIT SERIES: (1) the
+  replay engine v2 (the full-tree walk + the pre-filter skip) + the seven
+  tests — TEST-FIRST: the failing variation-hit test is written and confirmed
+  FAILING before the engine change; (2) the docs (this design + the
+  implementation record + the measured full-corpus scan time before/after).
+  Gates green BOTH configs before the push, `git commit -F` only, the release
+  identity via the env-var override. START with the failing test.**
+
 - **SESSION CLOSEOUT 2026-12-31 (~19:00 local): the user eyeballed the rewritten
   SESSION_PROMPT.md and called the closeout DONE ("Looks right, call the closeout done").
   HEAD = `81b4b40` = origin/main, tree clean; v0.4.0 tagged + published; the word index

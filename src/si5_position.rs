@@ -161,6 +161,17 @@ impl RawIndex {
         w & 0x00FF_FFFF
     }
 
+    /// The variation count (word 1's HIGH 4 bits — the writer's
+    /// `pack(variation_count, 4, black_id)`; the reader's si5.rs:137).
+    /// V2's pre-filter skip reads it straight from the record (no blob):
+    /// the hpSig/matsig fields are MAINLINE-derived, so a game with
+    /// variations cannot be filtered on them without a wrong-rejection risk
+    /// (the v2 sign-off's decision 1).
+    pub fn variation_count(&self) -> u32 {
+        let w = u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]]);
+        w >> 28
+    }
+
     /// The raw flags (word 7, low 22 bits — the reference's flags_ field).
     pub fn raw_flags(&self) -> u32 {
         let w = u32::from_le_bytes([
@@ -322,15 +333,19 @@ impl RawIndex {
     }
 }
 
-/// Replay ONE game's mainline against the query. Returns the 1-based ply of
-/// the FIRST position match (None when the mainline never reaches it), or
-/// an Err string when the game cannot be decoded / replayed (the corpus's
-/// own ~0.05% corruption — the caller skips + counts, never fatal).
+/// Replay ONE game against the query (v2: the FULL TREE — mainline AND
+/// variations; the v2 sign-off of 2026-12-31). Returns the 1-based ply of
+/// the EARLIEST position match over every line of the game tree (None when
+/// no line reaches it), or an Err string when the game cannot be decoded /
+/// replayed (the corpus's own ~0.05% corruption — the caller skips +
+/// counts, never fatal).
 ///
 /// The replay mirrors the reader's own decode discipline: the start FEN
 /// (or the standard start), the game's castling mode, the SANs replayed
-/// with shakmaty. A SAN that does not parse or is illegal ends the game
-/// (the corrupt-game skip).
+/// with shakmaty. A SAN that does not parse or is illegal on a line ends
+/// THAT line (v1 ended the whole game — a variation's corrupt move must
+/// not kill the mainline's search; the game stays replayable through its
+/// other lines).
 pub fn replay_mainline(
     reader: &mut Si5Reader,
     game: u64,
@@ -342,15 +357,26 @@ pub fn replay_mainline(
     Ok(replay_decoded(&d, query))
 }
 
-/// Replay an ALREADY-DECODED game's mainline against the query (the pure
-/// core — testable without a store). Same rules as [`replay_mainline`].
+/// Replay an ALREADY-DECODED game against the query (the pure core —
+/// testable without a store). Same rules as [`replay_mainline`].
+///
+/// V2's walk: the arena is visited as a TREE — every arena node is visited
+/// exactly once, carrying the PATH of nodes from the root to it (the game
+/// line it belongs to). A node on the mainline chain carries the MAINLINE
+/// path (its predecessors' mainline successors); an off-mainline node
+/// carries its ANCESTOR's path plus itself (a variation's first move hangs
+/// off an ancestor as an extra child — the wire shape). Every visited
+/// position is compared; the EARLIEST ply over ALL lines wins, ties broken
+/// mainline-first then arena order (the sign-off's decision 4 — deterministic).
+/// A game with no variations visits exactly the v1 chain, so its result is
+/// IDENTICAL to v1's, and the hit set is a SUPERSET of v1's by construction.
 pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
     let castling = if d.entry.chess960 {
         CastlingMode::Chess960
     } else {
         CastlingMode::Standard
     };
-    let mut pos = match &d.start_fen {
+    let start = match &d.start_fen {
         Some(fen) => {
             let f = fen.parse::<Fen>().ok()?;
             Chess::from_setup_unchecked(f.into_setup(), castling)
@@ -367,19 +393,64 @@ pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
         chain.push(c);
         cur = d.mainline.get(c).copied().flatten();
     }
-    for (ply, &node) in chain.iter().enumerate() {
-        let san = d.arena[node].san.trim_end_matches(['+', '#']);
-        let m = shakmaty::san::San::from_ascii(san.as_bytes())
-            .ok()?
-            .to_move(&pos)
-            .ok()?;
-        pos.play_unchecked(m);
-        if query.matches(&pos) {
-            // The 1-based ply (ply 1 = after the first move).
-            return Some(ply as u32 + 1);
+    // The DFS stack entries: (node, the path of nodes from the root to it
+    // INCLUSIVE, the position BEFORE the node's move). Every arena node is
+    // visited exactly once via its parent's child edge; the path carries the
+    // line it belongs to. The MAINLINE successor is pushed FIRST at every
+    // node (the tie-break: mainline wins equal-ply ties), then the
+    // remaining child edges (the variations) in arena order.
+    let mut best: Option<u32> = None;
+    let mut stack: Vec<(usize, Vec<usize>, Chess)> = Vec::new();
+    // Seed: the root's children — the mainline child first, then the rest
+    // (the root variations) in arena order.
+    let mut seed: Vec<usize> = Vec::new();
+    if let Some(&mc) = chain.first() {
+        seed.push(mc);
+    }
+    for &c in &d.arena[0].children {
+        if !seed.contains(&c) {
+            seed.push(c);
         }
     }
-    None
+    for child in seed.into_iter().rev() {
+        stack.push((child, vec![child], start.clone()));
+    }
+    while let Some((node, path, pos_before)) = stack.pop() {
+        let san = d.arena[node].san.trim_end_matches(['+', '#']);
+        let parsed = match shakmaty::san::San::from_ascii(san.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => continue, // this LINE ends here (v2: never the whole game)
+        };
+        let Ok(m) = parsed.to_move(&pos_before) else {
+            continue; // an illegal move on this line ends the line
+        };
+        let mut pos = pos_before.clone();
+        pos.play_unchecked(m);
+        let ply = path.len() as u32; // 1-based: the path length IS the ply
+        if query.matches(&pos) && best.is_none_or(|b| ply < b) {
+            best = Some(ply);
+        }
+        // The children: the MAINLINE successor first (when recorded), then
+        // every arena child not already taken (the variations + a branch
+        // node's own continuation — the true tree, so a nested variation is
+        // visited too).
+        let mut children: Vec<usize> = Vec::new();
+        if let Some(next) = d.mainline.get(node).copied().flatten() {
+            children.push(next);
+        }
+        for &c in &d.arena[node].children {
+            if !children.contains(&c) {
+                children.push(c);
+            }
+        }
+        // Push in REVERSE so the mainline child pops first (LIFO).
+        for c in children.into_iter().rev() {
+            let mut child_path = path.clone();
+            child_path.push(c);
+            stack.push((c, child_path, pos.clone()));
+        }
+    }
+    best
 }
 
 /// The position search over a store: the matsig pre-filter pass over the
@@ -415,15 +486,23 @@ pub fn find_positions(
         let mut bytes = [0u8; 56];
         bytes.copy_from_slice(rec_bytes);
         let raw = RawIndex { bytes };
-        if !raw.hpsig_possible_match(query.hpsig()) {
-            report.rejected_by_hpsig += 1;
-            done += 1;
-            continue;
-        }
-        if !raw.matsig_reachable(query.matsig()) {
-            report.rejected_by_matsig += 1;
-            done += 1;
-            continue;
+        // V2's pre-filter skip (the sign-off's decision 1): the hpSig +
+        // matsig fields are MAINLINE-derived — a game WITH variations can
+        // reach positions their fields never recorded, so filtering it on
+        // them risks a WRONG rejection. Such games skip both filters and
+        // go straight to the full-tree replay (54,189 of 13.5M games —
+        // seconds; the hit set stays a SUPERSET of v1's).
+        if raw.variation_count() == 0 {
+            if !raw.hpsig_possible_match(query.hpsig()) {
+                report.rejected_by_hpsig += 1;
+                done += 1;
+                continue;
+            }
+            if !raw.matsig_reachable(query.matsig()) {
+                report.rejected_by_matsig += 1;
+                done += 1;
+                continue;
+            }
         }
         // The replay (the blob read + the shakmaty replay).
         match replay_mainline(reader, n, query) {
@@ -808,6 +887,107 @@ mod tests {
         );
     }
 
+    /// V2 (the sign-off of 2026-12-31 ~19:30): the replay walks the FULL
+    /// TREE, not just the mainline — a position reached ONLY inside a
+    /// variation is a hit. THE FAILING TEST FIRST: this test FAILS on the
+    /// v1 mainline-only engine (the variation's position is never visited)
+    /// and must pass after the engine change.
+    ///
+    /// The game: 1.e4 e5 2.Nf3 (the mainline) with the variation 2.Bc4 (the
+    /// Bishop's Opening) hanging off 1...e5. The arena's wire shape: a
+    /// variation's first move is an EXTRA child of the node it replaces —
+    /// here Bc4 is an extra child of node 2 (e5), alongside the mainline's
+    /// Nf3. (A variation off a BLACK move is a WHITE move — the first cut
+    /// of this test used `c5`, a Black move, which shakmaty correctly
+    /// rejected; the probe pinned the legal `Bc4` + its exact FEN.) The
+    /// query is the position after 2.Bc4 — reachable ONLY through the
+    /// variation.
+    #[test]
+    fn replay_finds_a_position_inside_a_variation() {
+        use crate::si5::TreeNode;
+        let mut arena = vec![TreeNode {
+            san: String::new(),
+            children: vec![1],
+            nags: vec![],
+        }];
+        // node 1: e4 (child of root)
+        arena.push(TreeNode {
+            san: "e4".into(),
+            children: vec![2],
+            nags: vec![],
+        });
+        // node 2: e5 (child of 1) — carries the variation's first move as
+        // an EXTRA child (node 4, Bc4) alongside the mainline's Nf3 (node 3).
+        arena.push(TreeNode {
+            san: "e5".into(),
+            children: vec![3, 4],
+            nags: vec![],
+        });
+        // node 3: Nf3 (the mainline continuation of node 2)
+        arena.push(TreeNode {
+            san: "Nf3".into(),
+            children: vec![],
+            nags: vec![],
+        });
+        // node 4: Bc4 (the VARIATION's first move — off node 2)
+        arena.push(TreeNode {
+            san: "Bc4".into(),
+            children: vec![],
+            nags: vec![],
+        });
+        // The mainline chain: 0 -> 1 -> 2 -> 3 (the variation node 4 is NOT
+        // on it — that is the whole point).
+        let mainline = vec![Some(1), Some(2), Some(3), None, None];
+        let d = DecodedGame {
+            tags: vec![],
+            start_fen: None,
+            arena,
+            comments: vec![],
+            entry: Si5Entry {
+                white_id: 0,
+                black_id: 0,
+                event_id: 0,
+                site_id: 0,
+                round_id: 0,
+                white_elo: 0,
+                black_elo: 0,
+                date: 0,
+                event_date: 0,
+                half_moves: 0,
+                chess960: false,
+                result: 0,
+                eco: 0,
+                variation_count: 1,
+                comment_count: 0,
+                nag_count: 0,
+                offset: 0,
+                length: 0,
+            },
+            mainline,
+        };
+        // The position after 1.e4 e5 2.Bc4 — VERIFIED by probe (shakmaty
+        // 0.31, inside the crate): `rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/
+        // PPPP1PPP/RNBQK1NR b KQkq - 1 2`. Black to move.
+        let q =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2")
+                .expect("query");
+        assert_eq!(
+            replay_decoded(&d, &q),
+            Some(3),
+            "the position after 2.Bc4 is reached at ply 3 — via the variation (v2)"
+        );
+        // The no-regression half: a position ONLY on the mainline is still
+        // found at the same ply as v1 (the position after 2.Nf3).
+        let q2 =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3")
+                .expect("query2");
+        assert_eq!(
+            replay_decoded(&d, &q2),
+            Some(3),
+            "the mainline position after 2.Nf3 is still ply 3"
+        );
+    }
+
     /// The round-trip over a SYNTHETIC store (the writer -> reader path):
     /// import a tiny PGN, search for a position it contains, and the hit
     /// lands on the right game + ply. (The 51-game fixture test below is
@@ -863,6 +1043,116 @@ mod tests {
             report.hits
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// V2's pre-filter skip (the sign-off's decision 1): a game WITH
+    /// variations is NEVER counted in `rejected_by_hpsig` / `rejected_by_
+    /// matsig` — the mainline-derived filter fields do not cover the
+    /// variation positions, so such games go straight to the full-tree
+    /// replay. A game WITHOUT variations is filtered exactly as v1 (the
+    /// hpSig early-exit still rejects it when the query's signature needs a
+    /// home pawn the mainline already cleared).
+    #[test]
+    fn variation_games_skip_the_pre_filters() {
+        // Game 0: 1.e4 e5 2.Nf3 with the variation 2.Bc4 off 1...e5 (the
+        // same arena shape as the unit test above, through the real writer
+        // -> reader path). Game 1: the SAME mainline WITHOUT the variation.
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 (2. Bc4) *\n\
+                    \n[Event \"T2\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"W\"]\n[Black \"B\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 *\n\n";
+        let dir = unique_test_dir("posv2-skip");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let index = read_index_bytes(&stem).expect("index");
+        let total = reader.game_count();
+        assert_eq!(total, 2, "two games imported");
+
+        // The position after 1.e4 e5 2.Bc4 — ONLY the variation game reaches
+        // it. The variation game must NOT be pre-filter-rejected (it is
+        // replayed and hits); the mainline-only game is replayed and misses.
+        let q =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2")
+                .expect("query");
+        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        assert_eq!(
+            report.hit_count(),
+            1,
+            "exactly one game reaches 2.Bc4: {:?}",
+            report.hits
+        );
+        assert_eq!(report.hits[0].game, 0, "the variation game (index 0)");
+        assert_eq!(report.hits[0].ply, 3, "2.Bc4 is ply 3");
+        assert_eq!(
+            report.rejected_by_hpsig + report.rejected_by_matsig, 0,
+            "NEITHER game is pre-filter-rejected for this query (the hpSig of\n            // 2.Bc4's position is reachable from both games' mainlines)"
+        );
+
+        // The hpSig early-exit case (the v1 behaviour, preserved for games
+        // WITHOUT variations): a query whose hpSig needs a home pawn the
+        // mainline already cleared rejects the variation-free game — but the
+        // VARIATION game is never rejected (it skips the filters).
+        let q2 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPP1PPPP/RNBQKBNR w KQkq - 0 1")
+            .expect("query2");
+        let report2 = find_positions(&mut reader, &index, &q2, 0..total, None, 0).expect("search2");
+        assert_eq!(
+            report2.rejected_by_hpsig, 1,
+            "the variation-FREE game is hpSig-rejected; the variation game skips\n            // the filter (the sign-off's decision 1): {:?}",
+            report2
+        );
+        assert_eq!(report2.hit_count(), 0, "neither game reaches that position");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The CORRECTED-FEN pins (the lesson of the baseline-FEN discrepancy:
+    /// every position-search record must pin the EXACT FEN). These two
+    /// FENs are the VERIFIED positions behind the 2026-12-31 corrected-FEN
+    /// re-runs — pinned here so a future session cannot rebuild a wrong FEN
+    /// (a bogus ep square, a wrong placement) and chase a ghost again. The
+    /// assertions are on the QUERY's derived signatures (deterministic, no
+    /// store needed) + that the FENs parse.
+    #[test]
+    fn corrected_fen_pins() {
+        // The Carlsbad position after 1.e4 c6 2.d4 — ep d3 (NOT c3: 2.d4 is
+        // a two-square push from d2). Verified 2026-12-31: 430,572 matched
+        // on the MEGA store at ply 3.
+        let carlsbad =
+            PositionQuery::new("rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR b KQkq d3 0 2")
+                .expect("carlsbad");
+        assert_eq!(
+            carlsbad.key(),
+            "rnbqkbnr/pp1ppppp/2p5/8/3PP3/8/PPP2PPP/RNBQKBNR b KQkq d3"
+        );
+        // The hpSig (the bit layout PROBED against hp_sig itself: a2..h2 =
+        // bits 15..8, a7..h7 = bits 7..0): after 1.e4 c6 2.d4 THREE home
+        // pawns are gone — White's e2 (bit 11) + d2 (bit 12), AND Black's c7
+        // (bit 5, moved to c6). 0xFFFF & !(0x0800|0x1000|0x0020) = 0xE7DF.
+        // (The 3b record's 0xF7BF belongs to a DIFFERENT position — the
+        // unattributable baseline; this is the VERIFIED one.)
+        assert_eq!(
+            carlsbad.hpsig(),
+            0xE7DF,
+            "the Carlsbad hpSig (e2 + d2 + c7 gone)"
+        );
+
+        // The deep position after 1.d4 Nf6 2.c4 — the c-pawn HAS moved (c3),
+        // the knight IS on f6. Verified 2026-12-31: 1,509,522 matched on the
+        // MEGA store at ply 3.
+        let deep =
+            PositionQuery::new("rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b KQkq c3 0 2")
+                .expect("deep");
+        assert_eq!(
+            deep.key(),
+            "rnbqkb1r/pppppppp/5n2/8/2PP4/8/PP2PPPP/RNBQKBNR b KQkq c3"
+        );
+        // The hpSig: 1.d4 + 2.c4 = the d2 (bit 12) + c2 (bit 13) pawns gone
+        // (no Black pawn has moved yet — Nf6 is a knight). 0xFFFF &
+        // !(0x1000|0x2000) = 0xCFFF.
+        assert_eq!(deep.hpsig(), 0xCFFF, "the deep hpSig (d2 + c2 gone)");
     }
 
     /// The unique test dir (the repo's discipline — /tmp is SHARED; PID +
