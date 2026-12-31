@@ -10,6 +10,7 @@ NIGHT_PROMPT.md
 NIGHT_PROMPT_TONIGHT.md
 NIGHT_REPORT.md
 SESSION_REPORT.md
+SESSION_PROMPT.md
 
 # Local drafts (issue text awaiting a token to file) — not for the repo
 docs/issue-*-draft.md
