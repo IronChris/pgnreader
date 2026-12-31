@@ -598,6 +598,20 @@ pub struct App {
     /// consumed by the frame loop after the window closure (the board
     /// borrow discipline — the same pattern as `position_jump_pending`).
     si5_pos_jump_pending: Option<(u64, u32)>,
+    /// The SI5 position-sidecar build job's progress channel (the sidecar,
+    /// commit 3: "📦 Build position index…" — the tree/index job pattern: own
+    /// thread, own channel, the frame-loop poll, `catch_unwind`). `None` when
+    /// no build runs.
+    si5_posidx_rx: Option<std::sync::mpsc::Receiver<PosIndexBuildMsg>>,
+    /// Whether a position-sidecar build worker is running (the status metric).
+    si5_posidx_worker: Option<bool>,
+    /// The position-sidecar build's start instant (the elapsed readout).
+    si5_posidx_started: Option<std::time::Instant>,
+    /// The position-sidecar build's games-done count this run (the progress
+    /// readout).
+    si5_posidx_done: u64,
+    /// The position-sidecar build's filter name this run (the status readout).
+    si5_posidx_name: String,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1154,6 +1168,11 @@ impl App {
             si5_pos_error: None,
             si5_pos_report: None,
             si5_pos_jump_pending: None,
+            si5_posidx_rx: None,
+            si5_posidx_worker: None,
+            si5_posidx_started: None,
+            si5_posidx_done: 0,
+            si5_posidx_name: String::new(),
             games_panel_width: saved.games_panel_width,
             config_path,
             last_saved_prefs: saved.clone(),
@@ -3347,6 +3366,12 @@ impl App {
             self.poll_si5_position_search();
             ctx.request_repaint();
         }
+        // The SI5 position-sidecar build's progress (the sidecar, commit 3):
+        // poll the worker's channel every frame while it runs (the same pattern).
+        if self.si5_posidx_rx.is_some() {
+            self.poll_si5_posindex_build();
+            ctx.request_repaint();
+        }
         // The "📊 Index library" job's progress (the import/indexing
         // split): poll the worker's channel every frame while it runs.
         if self.index_rx.is_some() {
@@ -3757,6 +3782,7 @@ impl App {
                 let mut si5_export_clicked = false;
                 let mut si5_wordindex_fast_clicked = false;
                 let mut si5_wordindex_full_clicked = false;
+                let mut si5_posidx_clicked = false;
                 let mut si5_pos_search_clicked = false;
                 let mut train_clicked = false;
                 let mut stats_clicked = false;
@@ -3879,6 +3905,26 @@ impl App {
                             .clicked()
                         {
                             si5_pos_search_clicked = true;
+                            ui.close_menu();
+                        }
+                        // The sidecar (commit 3): build the persisted subset
+                        // position index over the open store's CURRENT filter
+                        // (the SI5 filter row's spec) — the position search then
+                        // answers from the sidecar (milliseconds) instead of a
+                        // replay scan. The store is READ-ONLY (the sidecar is a
+                        // DERIVED, rebuildable file).
+                        if ui
+                            .button("📦 Build position index… (SI5 corpus)")
+                            .on_hover_text(
+                                "Build a persisted position index over the open SI5 store's \n\
+                                 CURRENT filter (a subset — the index stays in the 100 MB - 1 GB \n\
+                                 band). The position search then answers from the index in \n\
+                                 milliseconds. The store is read-only; the sidecar is derived \n\
+                                 and rebuildable.",
+                            )
+                            .clicked()
+                        {
+                            si5_posidx_clicked = true;
                             ui.close_menu();
                         }
                         ui.separator();
@@ -4041,6 +4087,9 @@ impl App {
                         self.si5_pos_fen = board.fen();
                     }
                     self.si5_pos_open = true;
+                }
+                if si5_posidx_clicked {
+                    self.start_si5_posindex_build();
                 }
                 if stats_clicked {
                     self.trainer_stats_open = true;
@@ -6684,6 +6733,154 @@ impl App {
         }
     }
 
+    // -- The sidecar: the SI5 position-index build ("📦 Build position index…")
+
+    /// Start the position-sidecar builder on a background worker (the
+    /// tree/index job pattern — own thread, own channel, the frame-loop
+    /// poll, `catch_unwind`). Builds the subset position index over the
+    /// open store's CURRENT filter (`self.si5_filter`) and writes the
+    /// `<stem>.<name>.si5posindex` sidecar; the store is READ-ONLY (the
+    /// sidecar is DERIVED + REBUILDABLE, the SI5 triple is never touched).
+    fn start_si5_posindex_build(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Position index: no SI5 store open.".to_string();
+            return;
+        };
+        if self.si5_posidx_worker.is_some() {
+            self.status = "A position-index build is already running.".to_string();
+            return;
+        }
+        // The filter name: derived from the current filter's ECO prefix (the
+        // common subset key) or "all" when the filter is empty. The sidecar
+        // sign-off's decision 4: the name is the sidecar's identity; a
+        // collision overwrites (the rebuild is the intended action).
+        let filter_name = match self.si5_filter.eco_prefix.as_deref() {
+            Some(eco) if !eco.is_empty() => eco.to_lowercase(),
+            _ => "all".to_string(),
+        };
+        // The subset: the current filter's matching indices (resolved HERE on
+        // the App thread — the worker only carries the scan).
+        let filter = self.si5_filter.clone();
+        let indices = match self.si5_store.as_mut() {
+            Some(store) => store.matching_indices(&filter),
+            None => Vec::new(),
+        };
+        if indices.is_empty() {
+            self.status = "Position index: the current filter matches no games.".to_string();
+            return;
+        }
+        let total = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+        // ONE channel the App polls: the worker's ticks relay as
+        // PosIndexBuildMsg::Tick; the result lands as Done/Failed.
+        let (tx, rx) = std::sync::mpsc::channel::<PosIndexBuildMsg>();
+        let stem_owned = stem.clone();
+        let indices_owned = indices.clone();
+        let filter_name_owned = filter_name.clone();
+        // The worker: the build runs here (its ticks go to tx, its result to
+        // tx as Done/Failed). `catch_unwind` so a panic is REPORTED, never a
+        // silent channel disconnect (the worker-crash fix).
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reader = match crate::si5::Si5Reader::open(&stem_owned) {
+                    Ok(r) => r,
+                    Err(e) => return Err(format!("open {stem_owned}: {e}")),
+                };
+                let last = std::sync::atomic::AtomicU64::new(0);
+                let progress = |done: u64, _total: u64| {
+                    if done.is_multiple_of(50_000)
+                        && last.swap(done, std::sync::atomic::Ordering::Relaxed) != done
+                    {
+                        let _ = tx.send(PosIndexBuildMsg::Tick(done));
+                    }
+                };
+                let idx = crate::si5_posindex::build_posindex(
+                    &mut reader,
+                    total,
+                    &filter,
+                    &indices_owned,
+                    Some(&progress as &(dyn Fn(u64, u64) + Sync)),
+                    50_000,
+                )?;
+                let path = crate::si5_posindex::posindex_path(&stem_owned, &filter_name_owned);
+                idx.save(&path)?;
+                Ok((idx.games, idx.entries.len() as u64))
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(payload) => Err(format!(
+                    "the position-index builder panicked: {}",
+                    panic_message(&*payload)
+                )),
+            };
+            match out {
+                Ok((games, positions)) => {
+                    let _ = tx.send(PosIndexBuildMsg::Done { games, positions });
+                }
+                Err(e) => {
+                    let _ = tx.send(PosIndexBuildMsg::Failed(e));
+                }
+            }
+        });
+        self.si5_posidx_rx = Some(rx);
+        self.si5_posidx_worker = Some(true);
+        self.si5_posidx_started = Some(std::time::Instant::now());
+        self.si5_posidx_done = 0;
+        self.si5_posidx_name = filter_name;
+        self.status = "Building the position index …".to_string();
+    }
+
+    /// Poll the position-sidecar build worker's channel (the frame-loop
+    /// tick — the `poll_si5_wordindex_build` pattern).
+    fn poll_si5_posindex_build(&mut self) {
+        let Some(rx) = self.si5_posidx_rx.as_ref() else {
+            return;
+        };
+        let mut finished: Option<Result<(u64, u64), String>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(PosIndexBuildMsg::Tick(done)) => {
+                    self.si5_posidx_done = done;
+                }
+                Ok(PosIndexBuildMsg::Done { games, positions }) => {
+                    finished = Some(Ok((games, positions)));
+                }
+                Ok(PosIndexBuildMsg::Failed(e)) => {
+                    finished = Some(Err(e));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(Err("the worker stopped without reporting.".to_string()));
+                    break;
+                }
+            }
+        }
+        let elapsed = self
+            .si5_posidx_started
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        match finished {
+            None => {
+                self.status = format!(
+                    "Building the position index … {} game(s) ({elapsed:.0}s elapsed)",
+                    self.si5_posidx_done
+                );
+            }
+            Some(Ok((_games, positions))) => {
+                self.si5_posidx_rx = None;
+                self.si5_posidx_worker = None;
+                self.status = format!(
+                    "Position index complete ({}): {} positions ({elapsed:.0}s). The position search now uses it.",
+                    self.si5_posidx_name, positions
+                );
+            }
+            Some(Err(e)) => {
+                self.si5_posidx_rx = None;
+                self.si5_posidx_worker = None;
+                self.status = format!("Position-index build failed: {e}");
+            }
+        }
+    }
+
     // -- Phase 3c: the SI5 position-search job ("🔍 Position search…") ----
 
     /// Start the SI5 position search (Phase 3c, commit 3): the matsig
@@ -6724,6 +6921,48 @@ impl App {
         } else {
             crate::si5_library::parse_filter_spec(&filter_spec)
         };
+        // THE SIDECAR FAST PATH (the sidecar sign-off's decision 3): when a
+        // position index exists for the query's filter subset AND is fresh
+        // (the store's game count unchanged), answer from it (a binary search
+        // — milliseconds) instead of the replay scan. The sidecar name is the
+        // filter's ECO prefix (lowercased) or "all" — the SAME naming the
+        // build uses (`start_si5_posindex_build`). When the sidecar is absent
+        // or STALE, fall through to the replay scan SILENTLY (the replay is
+        // always correct — the sidecar is just faster).
+        let sidecar_name = match filter.eco_prefix.as_deref() {
+            Some(eco) if !eco.is_empty() => eco.to_lowercase(),
+            _ => "all".to_string(),
+        };
+        let sidecar_path = crate::si5_posindex::posindex_path(&stem, &sidecar_name);
+        if let Ok(idx) = crate::si5_posindex::PosIndex::load(&sidecar_path) {
+            let current = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            if !idx.is_stale_for(current) {
+                // The sidecar is fresh: query it (the hits are (game, ply)).
+                let hits: Vec<crate::si5_position::PositionHit> = idx
+                    .query(query.key())
+                    .into_iter()
+                    .map(|(game, ply)| crate::si5_position::PositionHit { game, ply })
+                    .collect();
+                // The hit rows (the player/result labels) resolve on the App
+                // thread (the worker pattern's discipline — but here there is
+                // no worker; the sidecar query is synchronous + instant).
+                let rows: Vec<crate::si5_library::Si5Row> = self
+                    .si5_store
+                    .as_mut()
+                    .map(|store| hits.iter().filter_map(|h| store.row(h.game).ok()).collect())
+                    .unwrap_or_default();
+                let matched = hits.len() as u64;
+                let report = crate::si5_position::PositionSearchReport {
+                    matched,
+                    ..Default::default()
+                };
+                self.si5_pos_error = None;
+                self.si5_pos_hits = hits;
+                self.si5_pos_hit_rows = rows;
+                self.si5_pos_report = Some(report);
+                return;
+            }
+        }
         // The replay set: the filtered indices (the index scan — seconds at
         // corpus scale). Resolved HERE (the App thread) so the worker only
         // carries the scan itself.
@@ -6854,6 +7093,34 @@ impl App {
         } else {
             crate::si5_library::parse_filter_spec(&filter_spec)
         };
+        // THE SIDECAR FAST PATH (the sidecar sign-off's decision 3 — the same
+        // logic as `start_si5_position_search`, on the sync/test path): when a
+        // fresh position index exists for the query's filter subset, answer
+        // from it instead of the replay scan. Absent/stale -> fall through.
+        let sidecar_name = match filter.eco_prefix.as_deref() {
+            Some(eco) if !eco.is_empty() => eco.to_lowercase(),
+            _ => "all".to_string(),
+        };
+        let sidecar_path = crate::si5_posindex::posindex_path(&stem, &sidecar_name);
+        if let Ok(idx) = crate::si5_posindex::PosIndex::load(&sidecar_path) {
+            let current = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            if !idx.is_stale_for(current) {
+                let hits: Vec<crate::si5_position::PositionHit> = idx
+                    .query(query.key())
+                    .into_iter()
+                    .map(|(game, ply)| crate::si5_position::PositionHit { game, ply })
+                    .collect();
+                let matched = hits.len() as u64;
+                let report = crate::si5_position::PositionSearchReport {
+                    matched,
+                    hits,
+                    ..Default::default()
+                };
+                self.si5_pos_error = None;
+                self.finish_si5_position_search(report);
+                return;
+            }
+        }
         let indices = match self.si5_store.as_mut() {
             Some(store) => store.matching_indices(&filter),
             None => Vec::new(),
@@ -8790,6 +9057,18 @@ enum PositionSearchMsg {
     Failed(String),
 }
 
+/// The SI5 position-sidecar build job's messages (the sidecar, commit 3) —
+/// the typed channel the worker relays into (the `WordIndexBuildMsg` pattern:
+/// a tick can never masquerade as a result).
+enum PosIndexBuildMsg {
+    /// A window committed: games indexed so far this run.
+    Tick(u64),
+    /// The build finished: (the store's game count, the position count).
+    Done { games: u64, positions: u64 },
+    /// The build failed: the error message.
+    Failed(String),
+}
+
 /// Games per indexing window (the "📊 Index library" job's batch size —
 /// the import's `IMPORT_BATCH` discipline: big enough to amortize the
 /// per-game work, small enough that a stop loses one window at most).
@@ -10610,6 +10889,75 @@ mod tests {
             fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
             "the board is at the position after 1.e4: {fen}"
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The sidecar (commit 3): the App's position search answers from a
+    /// built position index (the sync/test path) — build the sidecar for the
+    /// store's subset, then the search for a position the sidecar covers
+    /// returns the sidecar's hits (NOT a replay scan). The fallback (no
+    /// sidecar) still works (the existing test covers it; this pins the
+    /// sidecar path itself).
+    #[test]
+    fn si5_position_search_uses_the_sidecar() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_posidx");
+
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-si5-posidx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two games: game 0 opens 1.e4 e5 2.Nf3; game 1 opens 1.d4 d5.
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n\
+                    1. e4 e5 2. Nf3 Nc6 1-0\n\n\
+                    [Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n\
+                    1. d4 d5 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        // Import + open through the App's own paths.
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // Build the sidecar for the WHOLE store (the empty filter -> "all"),
+        // synchronously (the test path — the same build the menu's worker runs).
+        let filter = crate::si5_library::Si5Filter::default();
+        let indices = app.si5_store.as_mut().unwrap().matching_indices(&filter);
+        let total = app.si5_store.as_ref().unwrap().count();
+        let mut reader = crate::si5::Si5Reader::open(&stem).unwrap();
+        let idx =
+            crate::si5_posindex::build_posindex(&mut reader, total, &filter, &indices, None, 0)
+                .expect("build");
+        let path = crate::si5_posindex::posindex_path(&stem, "all");
+        idx.save(&path).expect("save");
+
+        // The position after 1.e4 — the sidecar covers it (game 0 ply 1).
+        app.si5_pos_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string();
+        app.si5_pos_filter = String::new(); // the empty filter -> the "all" sidecar
+        app.run_si5_position_search_sync();
+        assert!(
+            app.si5_pos_error.is_none(),
+            "no error: {:?}",
+            app.si5_pos_error
+        );
+        let report = app.si5_pos_report.as_ref().expect("report");
+        assert_eq!(report.hits.len(), 1, "the sidecar finds one game");
+        assert_eq!(report.hits[0].game, 0);
+        assert_eq!(report.hits[0].ply, 1);
+        assert_eq!(report.matched, 1);
+        // The hit row resolved (the players) — the sidecar path resolves rows.
+        assert_eq!(app.si5_pos_hit_rows.len(), 1);
+        assert_eq!(app.si5_pos_hit_rows[0].white, "alice");
 
         std::fs::remove_dir_all(&dir).ok();
     }
