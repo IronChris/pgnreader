@@ -4850,15 +4850,29 @@ impl App {
                                 for (hit, row) in
                                     self.si5_pos_hits.iter().zip(self.si5_pos_hit_rows.iter())
                                 {
+                                    // The `via_variation` marker (the flag,
+                                    // user-signed-off 2027-01-01): the hit
+                                    // came from a VARIATION branch, not the
+                                    // mainline. A sidecar-sourced hit carries
+                                    // `false` = "unknown" (the sidecar stores
+                                    // no line info) and shows NO marker — the
+                                    // display must not overclaim.
                                     let label = format!(
-                                        "{} – {} {}  (ply {})",
-                                        row.white, row.black, row.result, hit.ply
+                                        "{} – {} {}  (ply {}){}",
+                                        row.white,
+                                        row.black,
+                                        row.result,
+                                        hit.ply,
+                                        if hit.via_variation { "  (via variation)" } else { "" }
                                     );
-                                    if ui
-                                        .button(label)
-                                        .on_hover_text("Load this game and jump to the position")
-                                        .clicked()
-                                    {
+                                    let hover = if hit.via_variation {
+                                        "Load this game and jump to the position — the match came \n\
+                                         via a VARIATION branch, not the mainline. The jump lands \n\
+                                         on the queried position either way."
+                                    } else {
+                                        "Load this game and jump to the position"
+                                    };
+                                    if ui.button(label).on_hover_text(hover).clicked() {
                                         jump = Some((hit.game, hit.ply));
                                         close = true;
                                     }
@@ -7354,10 +7368,17 @@ impl App {
             let current = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
             if !idx.is_stale_for(current) {
                 // The sidecar is fresh: query it (the hits are (game, ply)).
+                // The sidecar stores NO line info, so `via_variation` cannot
+                // be filled here — `false` means "unknown", NOT "mainline"
+                // (the recorded honesty note; the replay path fills it).
                 let hits: Vec<crate::si5_position::PositionHit> = idx
                     .query(query.key())
                     .into_iter()
-                    .map(|(game, ply)| crate::si5_position::PositionHit { game, ply })
+                    .map(|(game, ply)| crate::si5_position::PositionHit {
+                        game,
+                        ply,
+                        via_variation: false,
+                    })
                     .collect();
                 // The hit rows (the player/result labels) resolve on the App
                 // thread (the worker pattern's discipline — but here there is
@@ -7504,10 +7525,16 @@ impl App {
         if let Ok(idx) = crate::si5_posindex::PosIndex::load(&sidecar_path) {
             let current = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
             if !idx.is_stale_for(current) {
+                // The sidecar stores NO line info — `via_variation: false`
+                // means "unknown", NOT "mainline" (the recorded honesty note).
                 let hits: Vec<crate::si5_position::PositionHit> = idx
                     .query(query.key())
                     .into_iter()
-                    .map(|(game, ply)| crate::si5_position::PositionHit { game, ply })
+                    .map(|(game, ply)| crate::si5_position::PositionHit {
+                        game,
+                        ply,
+                        via_variation: false,
+                    })
                     .collect();
                 let matched = hits.len() as u64;
                 let report = crate::si5_position::PositionSearchReport {

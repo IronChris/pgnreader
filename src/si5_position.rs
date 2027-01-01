@@ -66,6 +66,12 @@ pub struct PositionHit {
     pub game: u64,
     /// The 1-based ply at which the position was first reached.
     pub ply: u32,
+    /// Whether the match came via a VARIATION branch rather than the
+    /// mainline (the `via_variation` flag, user-signed-off 2027-01-01).
+    /// The SIDECAR path cannot fill it (the sidecar stores no line info):
+    /// a `false` there means "unknown", NOT "mainline" — the display must
+    /// not overclaim (recorded in the scope).
+    pub via_variation: bool,
 }
 
 /// The query: a position FEN + the pre-filters' derived signatures.
@@ -357,6 +363,22 @@ pub fn replay_mainline(
     Ok(replay_decoded(&d, query))
 }
 
+/// [`replay_mainline`]'s flag-carrying twin: the same decode + replay,
+/// returning (the 1-based ply, whether the match came via a VARIATION
+/// branch). [`find_positions`] uses THIS (the hit records the flag); the
+/// bare-ply [`replay_mainline`] stays for the callers that only need the
+/// ply (the posindex identity test, the patch tool).
+pub fn replay_mainline_hit(
+    reader: &mut Si5Reader,
+    game: u64,
+    query: &PositionQuery,
+) -> Result<Option<(u32, bool)>, String> {
+    let d = reader
+        .read_game(game)
+        .map_err(|e| format!("read {game}: {e}"))?;
+    Ok(replay_decoded_hit(&d, query))
+}
+
 /// Replay an ALREADY-DECODED game against the query (the pure core —
 /// testable without a store). Same rules as [`replay_mainline`].
 ///
@@ -371,6 +393,15 @@ pub fn replay_mainline(
 /// A game with no variations visits exactly the v1 chain, so its result is
 /// IDENTICAL to v1's, and the hit set is a SUPERSET of v1's by construction.
 pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
+    replay_decoded_hit(d, query).map(|(ply, _)| ply)
+}
+
+/// The flag-carrying core (the `via_variation` fix): the same walk as
+/// [`replay_decoded`], returning (the 1-based ply, whether the match came
+/// via a VARIATION branch). [`replay_decoded`] is the thin bare-ply wrapper
+/// over it (the public signature is unchanged — the unit tests + the
+/// posindex identity test keep compiling against it).
+pub fn replay_decoded_hit(d: &DecodedGame, query: &PositionQuery) -> Option<(u32, bool)> {
     let castling = if d.entry.chess960 {
         CastlingMode::Chess960
     } else {
@@ -399,7 +430,12 @@ pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
     // line it belongs to. The MAINLINE successor is pushed FIRST at every
     // node (the tie-break: mainline wins equal-ply ties), then the
     // remaining child edges (the variations) in arena order.
-    let mut best: Option<u32> = None;
+    // `best`: (the earliest ply, whether that match came via a VARIATION
+    // branch — the `via_variation` flag: a node is ON the mainline iff it
+    // is in the recorded chain above; the wire shape hangs a variation's
+    // first move off an ancestor as an EXTRA child, so chain membership IS
+    // the line test — no new tree knowledge needed).
+    let mut best: Option<(u32, bool)> = None;
     let mut stack: Vec<(usize, Vec<usize>, Chess)> = Vec::new();
     // Seed: the root's children — the mainline child first, then the rest
     // (the root variations) in arena order.
@@ -436,15 +472,20 @@ pub fn replay_decoded(d: &DecodedGame, query: &PositionQuery) -> Option<u32> {
                                      // keeping the full-tree walk: a branch match at an EARLIER ply still
                                      // replaces `best`, and the mainline-first push order keeps the
                                      // tie-break deterministic.
-        if best.is_some_and(|b| ply >= b) {
+        if best.is_some_and(|(b, _)| ply >= b) {
             continue;
         }
         if query.matches(&pos) {
-            best = Some(ply);
+            // The line test: the matched node is off the mainline chain iff
+            // the match came via a variation branch (the root-variation case
+            // included — a root variation's child is not the chain's first
+            // node).
+            let via = !chain.contains(&node);
+            best = Some((ply, via));
             // The floor: ply 1 is the earliest possible match — nothing can
             // beat it, stop the whole game's walk.
             if ply == 1 {
-                return Some(1);
+                return Some((1, via));
             }
         }
         // The children: the MAINLINE successor first (when recorded), then
@@ -627,10 +668,16 @@ pub fn find_positions(
                 continue;
             }
         }
-        // The replay (the blob read + the shakmaty replay).
-        match replay_mainline(reader, n, query) {
-            Ok(Some(ply)) => {
-                report.hits.push(PositionHit { game: n, ply });
+        // The replay (the blob read + the shakmaty replay) — the
+        // flag-carrying core, so the hit records whether the match came
+        // via a variation branch (`via_variation`; the walk's line test).
+        match replay_mainline_hit(reader, n, query) {
+            Ok(Some((ply, via))) => {
+                report.hits.push(PositionHit {
+                    game: n,
+                    ply,
+                    via_variation: via,
+                });
                 report.matched += 1;
             }
             Ok(None) => report.no_match += 1,
@@ -1135,6 +1182,94 @@ mod tests {
         );
     }
 
+    /// THE FAILING TEST FIRST (the `via_variation` flag, user-signed-off
+    /// 2027-01-01): the hit record carries whether the match came via a
+    /// VARIATION branch or the mainline. Same arena as the v2 test above
+    /// (1.e4 e5 2.Nf3 with the 2.Bc4 variation off 1...e5): the branch-only
+    /// position (after 2.Bc4) reports `via_variation: true`; the mainline
+    /// position (after 2.Nf3) reports `false`. THE WRAPPER PIN: the public
+    /// `replay_decoded` keeps its `Option<u32>` (bare-ply) signature — the
+    /// flag rides on the private `replay_decoded_hit` helper.
+    #[test]
+    fn replay_reports_via_variation() {
+        use crate::si5::TreeNode;
+        let mut arena = vec![TreeNode {
+            san: String::new(),
+            children: vec![1],
+            nags: vec![],
+        }];
+        arena.push(TreeNode {
+            san: "e4".into(),
+            children: vec![2],
+            nags: vec![],
+        });
+        // node 2: e5 — the variation's first move (Bc4, node 4) is an EXTRA
+        // child alongside the mainline's Nf3 (node 3).
+        arena.push(TreeNode {
+            san: "e5".into(),
+            children: vec![3, 4],
+            nags: vec![],
+        });
+        arena.push(TreeNode {
+            san: "Nf3".into(),
+            children: vec![],
+            nags: vec![],
+        });
+        arena.push(TreeNode {
+            san: "Bc4".into(),
+            children: vec![],
+            nags: vec![],
+        });
+        let mainline = vec![Some(1), Some(2), Some(3), None, None];
+        let d = DecodedGame {
+            tags: vec![],
+            start_fen: None,
+            arena,
+            comments: vec![],
+            entry: Si5Entry {
+                white_id: 0,
+                black_id: 0,
+                event_id: 0,
+                site_id: 0,
+                round_id: 0,
+                white_elo: 0,
+                black_elo: 0,
+                date: 0,
+                event_date: 0,
+                half_moves: 0,
+                chess960: false,
+                result: 0,
+                eco: 0,
+                variation_count: 1,
+                comment_count: 0,
+                nag_count: 0,
+                offset: 0,
+                length: 0,
+            },
+            mainline,
+        };
+        // The branch-only position (after 2.Bc4 — the probe-verified FEN
+        // from the v2 test above).
+        let q =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2")
+                .expect("query");
+        let hit = replay_decoded_hit(&d, &q).expect("the branch position is found");
+        assert_eq!(hit.0, 3, "the position after 2.Bc4 is ply 3");
+        assert!(hit.1, "the match is via the VARIATION branch");
+        // The mainline position (after 2.Nf3) — the same ply, NOT a branch.
+        let q2 =
+            PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3")
+                .expect("query2");
+        let hit2 = replay_decoded_hit(&d, &q2).expect("the mainline position is found");
+        assert_eq!(hit2.0, 3, "the position after 2.Nf3 is ply 3");
+        assert!(!hit2.1, "the match is on the MAINLINE, not a branch");
+        // THE WRAPPER PIN: the public `replay_decoded` still returns the
+        // bare ply (the signature is unchanged — the tests + the posindex
+        // identity test keep compiling against it).
+        assert_eq!(replay_decoded(&d, &q), Some(3));
+        assert_eq!(replay_decoded(&d, &q2), Some(3));
+    }
+
     /// The round-trip over a SYNTHETIC store (the writer -> reader path):
     /// import a tiny PGN, search for a position it contains, and the hit
     /// lands on the right game + ply. (The 51-game fixture test below is
@@ -1168,6 +1303,62 @@ mod tests {
         assert_eq!(report.hits[0].ply, 2, "the position after 2 plies");
         assert_eq!(report.matched, 1);
         assert_eq!(report.corrupt, 0);
+        // The mainline-only game: the hit is NOT via a variation.
+        assert!(
+            !report.hits[0].via_variation,
+            "a variation-free game's hit is on the mainline"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The `via_variation` flag over a SYNTHETIC store (the writer ->
+    /// reader path — the store round-trip half of the flag's test plan):
+    /// the variation fixture 1.e4 e5 (1... c5 2. Nf3) 2.Nf3 Nf6 — the
+    /// branch-only position (after 2...c5 3.Nf3) reports
+    /// `via_variation: true`; the mainline position (after 2...Nf6) reports
+    /// `false`. (The FENs are the probe-verified ones from the jump-fix
+    /// session's test — the branch position sits at ply 3, the mainline's
+    /// 2...Nf6 at ply 4.)
+    #[test]
+    fn search_reports_via_variation_over_a_store() {
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n\
+                    1. e4 e5 (1... c5 2. Nf3) 2. Nf3 Nf6 *\n\n";
+        let dir = unique_test_dir("posv2-flag");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let index = read_index_bytes(&stem).expect("index");
+        let total = reader.game_count();
+        let all: Vec<u64> = (0..total).collect();
+
+        // The BRANCH-only position (after 2...c5 3.Nf3 — ply 3).
+        let q =
+            PositionQuery::new("rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 0 2")
+                .expect("query");
+        let report = find_positions(&mut reader, &index, &q, &all, None, 0).expect("search");
+        assert_eq!(report.hit_count(), 1, "the branch position is found");
+        assert_eq!(report.hits[0].ply, 3);
+        assert!(
+            report.hits[0].via_variation,
+            "the branch-only position is flagged via a variation"
+        );
+
+        // The MAINLINE position (after 2...Nf6 — ply 4): NOT a branch.
+        let q2 =
+            PositionQuery::new("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3")
+                .expect("query2");
+        let report2 = find_positions(&mut reader, &index, &q2, &all, None, 0).expect("search2");
+        assert_eq!(report2.hit_count(), 1, "the mainline position is found");
+        assert_eq!(report2.hits[0].ply, 4);
+        assert!(
+            !report2.hits[0].via_variation,
+            "the mainline position is NOT flagged via a variation"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

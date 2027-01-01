@@ -1405,7 +1405,14 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
             .as_ref()
             .map(|r| format!("{} vs {}", r.white, r.black))
             .unwrap_or_else(|| "?".into());
-        println!("  game {} ply {} — {players}", h.game, h.ply);
+        // The `via_variation` marker (the flag, user-signed-off 2027-01-01):
+        // the match came from a VARIATION branch, not the mainline.
+        let via = if h.via_variation {
+            "  (via variation)"
+        } else {
+            ""
+        };
+        println!("  game {} ply {} — {players}{via}", h.game, h.ply);
     }
     if report.hits.len() > 50 {
         println!("  ... and {} more", report.hits.len() - 50);
