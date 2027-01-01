@@ -1585,12 +1585,33 @@ def render_set_arifantasy():
         render_svg_general(svg, out)
 
 
+def render_set_sahne():
+    # sahne (BarioIsCoding, MIT-0 — NOT CC0; the library's CC0-only rule is
+    # widened by the user's explicit exception, see
+    # assets/pieces/sahne/PROVENANCE). The general renderer handles
+    # everything these SVGs use AFTER the use/clipPath capability (commit
+    # fa07888): the <use href="#id"> resolution, the clip-path="url(#id)"
+    # shading accents, and the knights' <ellipse> eye with rotate(a cx cy).
+    # The upstream names already carry the [wb][kqrbnp].svg convention (no
+    # rename). The repo ALSO carries a root duplicate + a checkers/ dir —
+    # vendored from the set folder ONLY.
+    src = os.path.join(HERE, "sahne")
+    svgs = sorted(glob.glob(os.path.join(src, "[wb][kqrbnp].svg")))
+    if len(svgs) != 12:
+        sys.exit(f"expected 12 SVGs in sahne/, found {len(svgs)}")
+    for svg in svgs:
+        name = os.path.splitext(os.path.basename(svg))[0].lower()  # wK -> wk
+        out = os.path.join(HERE, f"sahne_{name}.png")
+        render_svg_general(svg, out)
+
+
 def main():
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     sets = {
         "livius": render_set_livius,
         "rhosgfx": render_set_rhosgfx,
         "arifantasy": render_set_arifantasy,
+        "sahne": render_set_sahne,
     }
     if which == "all":
         for fn in sets.values():

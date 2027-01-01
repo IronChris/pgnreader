@@ -39,18 +39,24 @@ Gotchas found the hard way (all fixed in the script):
 The original CC0 SVG sources (plus their LICENSE), kept for attribution
 and regeneration.
 
-## The piece-set library — CC0/public domain ONLY
+## The piece-set library — CC0/public domain + ONE explicit MIT-0 exception
 
 **The library rule (user-signed-off 2027-01-01): only license-free
 (CC0 / public-domain) piece sets ship.** No attribution conditions,
-no license notices — the set's folder carries its CC0/public-domain
-statement and nothing else is required.
+no license notices — the set's folder carries its license statement
+and nothing else is required. **The one exception (user-signed-off
+2027-01-01, the signed-off scope record): sahne is MIT-0** — functionally
+CC0-equivalent (zero conditions, redistribution permitted, no
+attribution required) but NOT the CC0 label; the rule was widened for
+it by the user's explicit word, and the credits row + the set's
+PROVENANCE say MIT-0 truthfully.
 
 | set     | author / source                            | license  | output                  |
 |---------|--------------------------------------------|----------|-------------------------|
 | livius  | Martin Sedlák — kmar/chess_svg_piece_sets  | CC0      | `pieces_<wb><role>.png` |
 | rhosgfx | RhosGFX — lichess `public/piece/rhosgfx`   | CC0 1.0  | `rhosgfx_<wb><role>.png` |
 | arifantasy | ari — github.com/arifantasy/chess-pieces | CC0 1.0  | `arifantasy_<wb><role>.png` |
+| sahne   | BarioIsCoding — github.com/BarioIsCoding/Sahne-Chess-Checkers-Pieces | **MIT-0** (NOT CC0 — the explicit exception) | `sahne_<wb><role>.png` |
 
 The history, all dropped 2027-01-01 by the user's words:
 
@@ -69,15 +75,26 @@ byte-identical to the canonical CC0 1.0 legal code; see its PROVENANCE
 for the pinned commit + the per-file sha256). The set is the author's
 angular "spider pieces" design ("Designed in Figma").
 
+sahne was added after a fresh CC0 sweep CONFIRMED THE CC0 POOL IS
+EXHAUSTED (arifantasy was the last find) — sahne is the sweeps'
+highest-quality candidate but is **MIT-0, not CC0**, so it needed the
+user's EXPLICIT exception to the CC0-only rule (signed off 2027-01-01,
+the scope record). The repo's GitHub license FIELD says CC0-1.0 but the
+LICENSE FILE is the MIT-0 text — the FILE is the proof (the recorded
+discipline: the field is a claim). See its PROVENANCE for the pinned
+commit + the per-file sha256 + the honest caveat (9 stars, a young
+repo; the quality is the eyes-on's call).
+
 A persisted `piece_set` value of any dropped set in an old config falls
 back to Livius (`PieceSet::parse`).
 
-Regenerating (both sets need only cairo via ctypes — no Pillow):
+Regenerating (all sets need only cairo via ctypes — no Pillow):
 
 ```sh
 python3 assets/pieces/rasterize.py            # all sets
 python3 assets/pieces/rasterize.py rhosgfx    # one set
 python3 assets/pieces/rasterize.py arifantasy # one set
+python3 assets/pieces/rasterize.py sahne      # one set
 ```
 
 **Credits:**
@@ -92,6 +109,15 @@ python3 assets/pieces/rasterize.py arifantasy # one set
   pieces" set, "Designed in Figma" (no attribution required; the credit
   + the pinned commit + the per-file sha256 are recorded in the set's
   PROVENANCE for provenance only).
+- sahne — **BarioIsCoding**,
+  github.com/BarioIsCoding/Sahne-Chess-Checkers-Pieces, **MIT-0 (NOT
+  CC0 — the library's CC0-only rule is widened by the user's explicit
+  exception; the GitHub license field says CC0-1.0 but the LICENSE file
+  is MIT-0 and the FILE is the proof)** — the two-tone shaded set,
+  "inspired by sadsnake1's Staunty and Tatiana" (no attribution
+  required; the credit + the pinned commit + the per-file sha256 + the
+  honest caveat are recorded in the set's PROVENANCE for provenance
+  only).
 
 Each set's folder carries its license text + a PROVENANCE file with
 the pinned source commit and the credit lines.

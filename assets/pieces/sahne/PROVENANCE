@@ -1,0 +1,68 @@
+sahne piece set — PROVENANCE
+============================
+
+Source:  github.com/BarioIsCoding/Sahne-Chess-Checkers-Pieces (12 chess
+         SVGs from the repo's chess/ directory, upstream names already
+         the [wb][kqrbnp].svg convention — NO rename needed; the repo
+         ALSO carries a root-level duplicate (byte-identical, verified
+         bk.svg sha256 match) and a checkers/ dir — the checkers set is
+         OUT OF SCOPE, vendored from chess/ ONLY)
+Repo:    https://github.com/BarioIsCoding/Sahne-Chess-Checkers-Pieces
+Commit:  62468b3105af26a571fbb0119a5f8aca48966ace  (branch main, fetched
+         2027-01-01; every file verified at this SHA and byte-identical
+         to the vendored copies; re-fetched 2027-01-01 for the vendoring
+         — byte-stable across two fetches)
+Author:  BarioIsCoding  (the repo's commit author; the repo's own words:
+         "Sahne, a free chess & checkers piece set inspired by sadsnake1's
+         Staunty and Tatiana" — inspiration, NOT a copy; the paths are
+         verified original, NOT cburnett's)
+License: MIT No Attribution (MIT-0)
+         The repo's LICENSE is the MIT-0 text ("MIT No Attribution /
+         Copyright 2026 BarioIsCoding" — sha256
+         83f6ba9867eb43cea1a0fae8ccde867f5217e7b4f2c2e6299829e25d21258167;
+         head AND tail verified). The repo's GitHub license field is
+         CC0-1.0 — that FIELD IS WRONG: the LICENSE file is MIT-0, and
+         the LICENSE FILE is the proof (the recorded discipline: the
+         field is a claim, the file is the proof). Full license text:
+         LICENSE (this folder).
+
+         *** THE LICENSE IS MIT-0, NOT CC0. *** The pgnreader piece
+         library is CC0-ONLY by the user's recorded rule ("only take
+         licence free pieces", 2027-01-01). Sahne is admitted under the
+         user's EXPLICIT exception to that rule (the signed-off scope
+         record, 2027-01-01 ~20:25: "INCLUDING THE EXPLICIT MIT-0
+         EXCEPTION TO THE CC0-ONLY RULE"). MIT-0 is functionally
+         CC0-equivalent for our purposes (zero conditions, redistribution
+         permitted, no attribution required) — but it is NOT the CC0
+         label, and this PROVENANCE + the README credits row say MIT-0
+         truthfully.
+
+Per-file sha256 (the 12 SVGs at the pinned commit, chess/ dir):
+  wk.svg  79ce059ec7c7108499cbaedbda738cd816e905533502ade51ad674fc3416af7f
+  wq.svg  41dfe167dbe065821350273d9445dce35577fd9aa15ead2fdc5fb4ce6612f616
+  wr.svg  f7bdf1f5db02326511ca12801176963f1a788b9369cb154157ca5d510560823c
+  wb.svg  ec3b2fbb80a6ba5d4eba8d3700b9fb4eb1756c53c37f874755c5ab5a64dea8ce
+  wn.svg  b2dcff7d906547a964249b0d942709616734862adee95fd2afdcfb2af37b92b5
+  wp.svg  926a4f6af59f8973c79e464806ededd02d593e4c6057d9e0edc4befe88ef9653
+  bk.svg  3697284984df6c845e22d4c8cb4e6c314f204ab3d8158c9a704a4e45ef42ae73
+  bq.svg  578837493bb4ccb2caee3b9648da11e8fac8b123c8de407fdb031b661f876933
+  br.svg  9c37908fcaf9ce793d531d4dca1590bce0f9241843dafa8fe7e23f6983f86820
+  bb.svg  194131eab5bd52313e53aacaf0c2c568630355a1881a0a549af920f5991386be
+  bn.svg  b516015324834c025d62ba8843933ae83c99cf1a0fd79dfabff39e60ed2e106a
+  bp.svg  21f52c61574fdea93d9a0b7c4780e6070a3ebe85e119d6a2859c1d7e994d1626
+
+MIT-0 means NO attribution is required — the set is free of any licensing
+condition. The credit line above is recorded for provenance, not as a
+license obligation.
+
+HONEST CAVEAT (recorded, not hidden): the set is lightly-proven — 9 stars,
+a young repo (created 2026-10-24, pushed 2026-12-10). The MIT-0 LICENSE
+is primary-source-verified; the QUALITY is the eyes-on's call (the user's,
+not skipped — the eyes-on of ALL FOUR sets after the landing). A fresh
+upstream could re-license or delete — the pinned commit + the per-file
+sha256 above are the durable record; the vendored copies are the source
+of truth from here.
+
+Vendored: 2027-01-01, the user's word (the license gate read clean — the
+MIT-0 exception explicitly signed off; the scope record's file layout +
+this PROVENANCE shape shown before any file landed).

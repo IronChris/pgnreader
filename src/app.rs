@@ -203,6 +203,32 @@ const ARIFANTASY_PNGS: [[&[u8]; 6]; 2] = [
     ],
 ];
 
+/// **sahne* — BarioIsCoding, MIT-0 (NOT CC0 — assets/pieces/sahne/ —
+/// the library's CC0-only rule is widened by the user's explicit
+/// exception; see the set's PROVENANCE). Same indexing contract as
+/// [`PIECE_PNGS`]: [side][role - 1], side 0 = White, 1 = Black; role 1 =
+/// Pawn .. 6 = King.
+const SAHNE_PNGS: [[&[u8]; 6]; 2] = [
+    // White: Pawn Knight Bishop Rook Queen King
+    [
+        include_bytes!("../assets/pieces/sahne_wp.png"),
+        include_bytes!("../assets/pieces/sahne_wn.png"),
+        include_bytes!("../assets/pieces/sahne_wb.png"),
+        include_bytes!("../assets/pieces/sahne_wr.png"),
+        include_bytes!("../assets/pieces/sahne_wq.png"),
+        include_bytes!("../assets/pieces/sahne_wk.png"),
+    ],
+    // Black: Pawn Knight Bishop Rook Queen King
+    [
+        include_bytes!("../assets/pieces/sahne_bp.png"),
+        include_bytes!("../assets/pieces/sahne_bn.png"),
+        include_bytes!("../assets/pieces/sahne_bb.png"),
+        include_bytes!("../assets/pieces/sahne_br.png"),
+        include_bytes!("../assets/pieces/sahne_bq.png"),
+        include_bytes!("../assets/pieces/sahne_bk.png"),
+    ],
+];
+
 /// Which EMBEDDED IMAGE SET the board draws with when the style is
 /// [`PieceStyle::Images`] (persisted `piece_set`; the Unicode style
 /// ignores it). The default keeps the historical livius set, so an
@@ -217,16 +243,26 @@ enum PieceSet {
     /// arifantasy (the author "ari", CC0 1.0) — the sweep's gate-passing
     /// find (the angular "spider pieces" set, designed in Figma).
     Arifantasy,
+    /// sahne (BarioIsCoding, MIT-0 — NOT CC0; the library's CC0-only rule
+    /// is widened by the user's explicit exception) — the two-tone shaded
+    /// set, the sweeps' highest-quality candidate.
+    Sahne,
 }
 
 impl PieceSet {
-    const ALL: [PieceSet; 3] = [PieceSet::Livius, PieceSet::Rhosgfx, PieceSet::Arifantasy];
+    const ALL: [PieceSet; 4] = [
+        PieceSet::Livius,
+        PieceSet::Rhosgfx,
+        PieceSet::Arifantasy,
+        PieceSet::Sahne,
+    ];
 
     fn name(self) -> &'static str {
         match self {
             PieceSet::Livius => "Livius",
             PieceSet::Rhosgfx => "Rhosgfx",
             PieceSet::Arifantasy => "Arifantasy",
+            PieceSet::Sahne => "Sahne",
         }
     }
 
@@ -236,6 +272,7 @@ impl PieceSet {
             PieceSet::Livius => "livius",
             PieceSet::Rhosgfx => "rhosgfx",
             PieceSet::Arifantasy => "arifantasy",
+            PieceSet::Sahne => "sahne",
         }
     }
 
@@ -243,6 +280,7 @@ impl PieceSet {
         match s.trim() {
             "Rhosgfx" => PieceSet::Rhosgfx,
             "Arifantasy" => PieceSet::Arifantasy,
+            "Sahne" => PieceSet::Sahne,
             // Any unknown/persisted value — including the dropped sets'
             // "Firi"/"Chessnut"/"Fantasy"/"Staunton" in an old config —
             // falls back to the Livius default.
@@ -258,6 +296,7 @@ impl PieceSet {
             PieceSet::Livius => &PIECE_PNGS,
             PieceSet::Rhosgfx => &RHOSGFX_PNGS,
             PieceSet::Arifantasy => &ARIFANTASY_PNGS,
+            PieceSet::Sahne => &SAHNE_PNGS,
         }
     }
 }
@@ -4548,6 +4587,9 @@ impl App {
                                         PieceSet::Rhosgfx => "RhosGFX's rhosgfx (CC0)",
                                         PieceSet::Arifantasy => {
                                             "arifantasy (CC0) — the angular 'spider pieces' set"
+                                        }
+                                        PieceSet::Sahne => {
+                                            "sahne (MIT-0) — the two-tone shaded set"
                                         }
                                     })
                                     .clicked()
@@ -13173,12 +13215,13 @@ mod tests {
             PieceStyle::Images
         );
 
-        // The SET axis: the library is the CC0/public-domain sets only
-        // (the user's rule, "only take licence free pieces", 2027-01-01):
-        // livius (default) + rhosgfx + arifantasy. The roundtrip carries the
-        // choice, and EVERY unknown persisted value — a bogus one, or any
-        // dropped set's name from an old config — falls back to the Livius
-        // default.
+        // The SET axis: the library is the CC0/public-domain sets plus the
+        // user's explicit MIT-0 exception (the recorded rule, "only take
+        // licence free pieces", 2027-01-01, widened for sahne by the
+        // signed-off scope record): livius (default) + rhosgfx +
+        // arifantasy + sahne. The roundtrip carries the choice, and EVERY
+        // unknown persisted value — a bogus one, or any dropped set's name
+        // from an old config — falls back to the Livius default.
         assert_eq!(Prefs::default().piece_set, PieceSet::Livius);
         assert_eq!(app.piece_set, PieceSet::Livius);
         let mut saved = app.current_prefs();
@@ -13193,6 +13236,12 @@ mod tests {
         assert_eq!(
             load_prefs_from(&Some(cfg.clone())).piece_set,
             PieceSet::Arifantasy
+        );
+        saved.piece_set = PieceSet::Sahne;
+        save_prefs_to(&Some(cfg.clone()), &saved);
+        assert_eq!(
+            load_prefs_from(&Some(cfg.clone())).piece_set,
+            PieceSet::Sahne
         );
         for legacy in ["bogus", "Fantasy", "Staunton", "Firi", "Chessnut"] {
             std::fs::write(&cfg, format!("piece_set={legacy}\n")).unwrap();
