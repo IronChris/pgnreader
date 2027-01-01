@@ -1,0 +1,51 @@
+arifantasy piece set — PROVENANCE
+=================================
+
+Source:  github.com/arifantasy/chess-pieces (12 SVGs, upstream names
+         "white king.svg" … "black pawn.svg" — RENAMED here to the
+         [wb][KQRBNP].svg convention; the content is byte-identical,
+         the per-file sha256 below is the CONTENT hash, unchanged by
+         the rename)
+Repo:    https://github.com/arifantasy/chess-pieces
+Commit:  d99511c8a48d5573f7c8365818e9a410c3497cb5  (branch main, fetched
+         2027-01-01; every file verified HTTP 200 at this SHA and
+         byte-identical to the vendored copies; re-fetched 2027-01-01
+         for the license gate — byte-stable across two fetches ~1h apart)
+Author:  ari <sungzozo@naver.com>  (as the repo's commit author gives it;
+         the repo's own words: "Designed in Figma. I like to call them
+         spider pieces, but you call them however you want.")
+License: CC0 1.0 Universal (public domain dedication)
+         The repo's LICENSE.txt is byte-identical to the canonical CC0
+         legal code (creativecommons.org/publicdomain/zero/1.0/
+         legalcode.txt — sha256 a2010f343487d3f7618affe54f789f5487602331
+         c0a8d03f49e9a7c547cf0499 for both). The repo's GitHub license
+         field is CC0-1.0; the README states "CC0 chess pieces. Use them
+         however you'd like." Full license text: LICENSE (this folder).
+
+Per-file sha256 (the 12 SVGs at the pinned commit):
+  wK.svg  a5f0011b2539b4321b10265576a011ca99923f24f5745e2b7908ef7262670741
+  wQ.svg  4528d6538d115c0c9b0a1694115190ebfa2f72c4c31bd191b7dc89954571b335
+  wR.svg  e964718fd0603b6019c86574aace35bb5d830857617542f3276cf53c188f6839
+  wB.svg  fa120e94f0be366da79fa25790cf391194a2573bc334bee4fb6082a8be64e6c0
+  wN.svg  93e657504381518d8ce64e7856e3a3da898ed159f1e91d8ad3242ac8d5005127
+  wP.svg  c8287cac867a941c33bd181f9ee0c5d5615d2c70227cbd68a780be31b4f194d4
+  bK.svg  b4287b131f57c8aea4c413d3c3b321698baa48595fdef9f891e101aec78eee23
+  bQ.svg  b9e0d7080624d5fe6f3d163fc4eb5623b76a5ee64854fee16ae56ff9ac660aee
+  bR.svg  0fdf6ee18f36140a9090de2e1c0d11b19656ae7badc04da477751b112ec24013
+  bB.svg  b50a8d52ccaad288511fc9a125b615ef2d267a5258d287e38452b03de3e8c739
+  bN.svg  bb5afff836d1d05a6888ab12213ccb85f717a5ec3fc5e8b828b985c11d9c35c6
+  bP.svg  e0c824809cd7b7d0c29b779aa3dbed3f0acd188034591450b84d0833b6f6a101
+
+CC0 1.0 means NO attribution is required — the set is free of any
+licensing condition. The credit line above is recorded for provenance,
+not as a license obligation.
+
+HONEST CAVEAT (recorded, not hidden): the set is UNPROVEN — 0 stars, no
+track record, the author's only identity anchor is the naver.com email
+above. The CC0 LICENSE is primary-source-verified; the QUALITY is the
+eyes-on's call (the user's, not skipped). A fresh upstream could
+re-license or delete — the pinned commit + the per-file sha256 above are
+the durable record; the vendored copies are the source of truth from here.
+
+Vendored: 2027-01-01, the user's word (the license gate read clean; the
+rename map + this PROVENANCE shown before any file landed).
