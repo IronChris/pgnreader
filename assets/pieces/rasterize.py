@@ -53,6 +53,7 @@ lib.cairo_curve_to.argtypes = [ctypes.c_void_p] + [ctypes.c_double] * 6
 lib.cairo_arc.argtypes = [ctypes.c_void_p] + [ctypes.c_double] * 3
 lib.cairo_close_path.argtypes = [ctypes.c_void_p]
 lib.cairo_fill.argtypes = [ctypes.c_void_p]
+lib.cairo_fill_preserve.argtypes = [ctypes.c_void_p]
 lib.cairo_stroke.argtypes = [ctypes.c_void_p]
 lib.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
 lib.cairo_destroy.argtypes = [ctypes.c_void_p]
@@ -1282,7 +1283,20 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
                     lib.cairo_set_source_rgba(cr, 1.0, 0.0, 1.0, 1.0)  # magenta = unresolved
             else:
                 lib.cairo_set_source_rgba(cr, *parse_color(p["fill"]), 1.0)
-            lib.cairo_fill(cr)
+            # cairo_fill CLEARS the current path after painting — a stroke
+            # AFTER a fill on the SAME path would stroke an empty path (the
+            # blank-stroke gap: root-caused 2027-01-01, path-extents trace +
+            # pixel proof). Use fill_preserve ONLY when this path also carries
+            # a stroke; plain fill otherwise — UNCONDITIONAL fill_preserve is
+            # NOT safe (it accumulates paths across the whole render: traced,
+            # livius wk's fills all see growing extents). The vendored sets
+            # have no fill+stroke paths today, so this is byte-identity-safe
+            # for them (verified: livius 12/12 + rhosgfx 12/12 byte-identical
+            # after the change).
+            if p["stroke"] and p["stroke"] != "none":
+                lib.cairo_fill_preserve(cr)
+            else:
+                lib.cairo_fill(cr)
             if pat:
                 lib.cairo_pattern_destroy(pat)
         if p["stroke"] and p["stroke"] != "none":
