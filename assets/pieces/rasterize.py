@@ -245,11 +245,25 @@ ARGB32 = 0
 LINE_JOIN_ROUND = 2  # CAIRO_LINE_JOIN_ROUND
 LINE_CAP_ROUND = 2   # CAIRO_LINE_CAP_ROUND
 
+# The SVG named colors the piece sets actually use (enumerated 2027-01-01:
+# the arifantasy set's fill=/stroke= values are exactly white/black/none —
+# no other color-carrying attributes). NOT the full CSS named-color list —
+# a tiny table keeps the failure mode honest: an UNKNOWN keyword still raises
+# below ("bad color ..."), NEVER a silent fallback (a wrong piece must not
+# paint where the source asked for a color we don't know).
+_NAMED_COLORS = {"white": "#ffffff", "black": "#000000"}
+
 
 def parse_color(s):
     s = s.strip()
     if s == "none":
         return None
+    # SVG named colors (case-insensitive — the two needed are canonically
+    # lowercase; forgiving of a hand-edited SVG). An unknown keyword falls
+    # through to the ValueError at the end — fail loudly, never guess.
+    named = _NAMED_COLORS.get(s.lower())
+    if named is not None:
+        s = named
     m = re.fullmatch(r"#([0-9a-fA-F]{6})", s)
     if m:
         v = int(m.group(1), 16)
