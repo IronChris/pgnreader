@@ -666,6 +666,13 @@ struct SearchHit {
     label: String,
     hover: String,
     game: SearchHitGame,
+    /// The dialog's relevance score (night run 4 — the ranking): HIGHER
+    /// first; the ties break by the store/library index ASC (the sort is
+    /// stable + deterministic). The score combines ADDITIVELY across the
+    /// constraints the hit satisfies (the name match quality + the
+    /// move-text token count + the position ply score). `0` for a hit with
+    /// no scored constraint (the ranking is a no-op for it).
+    score: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -8787,6 +8794,29 @@ impl App {
             .into_iter()
             .map(|row| {
                 let ply = ply_by_id.get(&row.id).copied();
+                // The ranking score (night run 4 — the library mirrors the
+                // SI5 ranking): the name match quality (the query against
+                // white/black/event) + the move-text token count + the
+                // position ply score, combined ADDITIVELY. The move-text
+                // token count needs the game's mainline — the move-text
+                // scan already loaded it when the constraint is set; the
+                // score re-loads it here (the move-text path is capped, so
+                // the re-load is bounded — recorded).
+                let mut score = 0u32;
+                if !self.search.text.trim().is_empty() {
+                    let q = self.search.text.trim();
+                    score += name_match_quality(&row.white, q)
+                        + name_match_quality(&row.black, q)
+                        + name_match_quality(&row.event, q);
+                }
+                if !moves.is_empty() {
+                    if let Ok(game) = lib.load_game(row.id) {
+                        score += move_token_match_score(&game, &moves);
+                    }
+                }
+                if let Some(p) = ply {
+                    score += position_ply_score(p);
+                }
                 SearchHit {
                     label: format!(
                         "{}. {} – {} {}{}",
@@ -8809,9 +8839,21 @@ impl App {
                         row.ec0.as_deref().unwrap_or(""),
                     ),
                     game: SearchHitGame::Lib(row.id, ply),
+                    score,
                 }
             })
             .collect();
+        // The RANKING (night run 4 — the library mirrors the SI5 one): the
+        // hits are ordered by score DESC, the ties broken by library id ASC
+        // (the `Lib(id, _)` payload — a stable, deterministic order). The
+        // `GameFilter`'s `list` order is UNCHANGED (the ranking is the
+        // dialog's hit list's order, not the library's).
+        self.search_hits.sort_by(|a, b| {
+            b.score.cmp(&a.score).then_with(|| match (a.game, b.game) {
+                (SearchHitGame::Lib(x, _), SearchHitGame::Lib(y, _)) => x.cmp(&y),
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
         let n = self.search_hits.len();
         self.status = format!("Search: {n} game(s) match the composed query.");
     }
@@ -8823,6 +8865,12 @@ impl App {
     /// (night run 3): a game in the map loads POSITION-VERIFIED at its
     /// earliest matched ply; a game absent from it loads at ply 0 (today's
     /// behavior — the non-position hits).
+    ///
+    /// NIGHT RUN 4 (the ranking): the hits are RANKED by relevance — the
+    /// name match quality (the SI5 name mode) + the position ply score
+    /// combine ADDITIVELY; the ties break by store index ASC. The WORD
+    /// mode's hits keep the word index's EXISTING ranking (inherited — the
+    /// ranker is a no-op for them, recorded).
     fn land_search_hits_with_ply(
         &mut self,
         indices: impl Iterator<Item = u64>,
@@ -8846,6 +8894,22 @@ impl App {
                     has_variations: false,
                 });
                 let ply = ply_by_game.get(&row.index).copied();
+                // The ranking score (night run 4): the name match quality
+                // (the SI5 name mode — the query against the row's names)
+                // + the position ply score, combined ADDITIVELY. The WORD
+                // mode's hits keep the word index's ranking (the ranker is
+                // a no-op for them — `self.search.word_mode` gates the name
+                // quality off; the word index's order survives).
+                let mut score = 0u32;
+                if !self.search.word_mode && !self.search.text.trim().is_empty() {
+                    let q = self.search.text.trim();
+                    score += name_match_quality(&row.white, q)
+                        + name_match_quality(&row.black, q)
+                        + name_match_quality(&row.event, q);
+                }
+                if let Some(p) = ply {
+                    score += position_ply_score(p);
+                }
                 hits.push(SearchHit {
                     label: format!(
                         "{}. {} – {} {}{}",
@@ -8865,9 +8929,25 @@ impl App {
                         row.eco.as_deref().unwrap_or(""),
                     ),
                     game: SearchHitGame::Si5(row.index, ply),
+                    score,
                 });
             }
         }
+        // The RANKING (night run 4): the hits are ordered by score DESC,
+        // the ties broken by store index ASC (the `Si5(index, _)` payload —
+        // a stable, deterministic order). The WORD mode's hits keep the
+        // word index's order (the ranker is a no-op — every word hit scores
+        // 0 from the name quality, and the position score is absent unless
+        // the position constraint is set; the word index's rank is preserved
+        // by the index-ASC tie-break only when NO position constraint is
+        // set — recorded: the word + position composition re-ranks by the
+        // position ply, the word index's rank is the tie-break).
+        hits.sort_by(|a, b| {
+            b.score.cmp(&a.score).then_with(|| match (a.game, b.game) {
+                (SearchHitGame::Si5(x, _), SearchHitGame::Si5(y, _)) => x.cmp(&y),
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
         let n = hits.len();
         self.search_hits = hits;
         self.status = format!("Search: {n} game(s) match the composed query.");
@@ -11682,6 +11762,80 @@ fn piece_label(piece: shakmaty::Piece, cell: f32, _style: PieceStyle) -> (String
 /// the dialog's latency predictable at MEGA scale, and the error says so
 /// honestly when it bites).
 const SEARCH_LIB_SCAN_CAP: usize = 5_000;
+
+// -- NIGHT RUN 4 (2027-01-02, the user's word): THE RANKING ---------------
+//
+// The dialog's relevance ranking (the scope record's leans). DIALOG-ONLY +
+// ADDITIVE: the games panel's filter box, the name/word search, the
+// position windows and the library's `list` keep their existing order;
+// the dialog's hit list is RANKED by relevance. The scores combine
+// ADDITIVELY across the constraints a hit satisfies; the ties break by
+// store/library index ASC (a stable, deterministic order).
+
+/// The NAME match quality (the SI5 + library name mode): an EXACT name
+/// match (the query equals the name, case-insensitive) scores 3; a PREFIX
+/// match (the name starts with the query) scores 2; a SUBSTRING match (the
+/// match the name search already made) scores 1; the NO-match case (the hit
+/// came from another constraint — the name does not contain the query) scores
+/// 0. The 3-level scale is the SCid/ChessBase shape: the exact and prefix
+/// matches are the ones a user means, and a substring match still outranks a
+/// hit that does not name-match at all. The query is compared against the
+/// name's lowercase form; an empty query scores 0 (the constraint is absent).
+fn name_match_quality(name: &str, query: &str) -> u32 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0;
+    }
+    let n = name.to_lowercase();
+    if n == q {
+        3 // exact
+    } else if n.starts_with(&q) {
+        2 // prefix
+    } else if n.contains(&q) {
+        1 // substring (the match the name search already made)
+    } else {
+        0 // no match (the hit came from another constraint)
+    }
+}
+
+/// The move-text match score: the number of the query's tokens that appear
+/// in the game's mainline (a FULL match scores highest; a partial match
+/// scores lower; a no-match scores 0). The token comparison is the SAME
+/// normalized-subsequence discipline the matcher uses (the move numbers
+/// drop; O-O / 0-0 / o-o normalize to one token).
+fn move_token_match_score(game: &PgnGame, query: &str) -> u32 {
+    let want = move_tokens_aligned(query);
+    if want.is_empty() {
+        return 0; // the constraint is absent
+    }
+    let have = move_tokens_aligned(&san_movetext_of(game));
+    // Count the query's tokens that appear in the mainline (the subsequence
+    // walk: each query token consumes a mainline token at or after the
+    // previous match's position — the same order-sensitive walk the
+    // matcher runs, but COUNTING the matches instead of rejecting).
+    let mut hi = 0usize;
+    let mut matched = 0u32;
+    for (_, tok) in &want {
+        while hi < have.len() {
+            let htok = &have[hi].1;
+            hi += 1;
+            if htok == tok {
+                matched += 1;
+                break;
+            }
+        }
+    }
+    matched
+}
+
+/// The position match score: the EARLIER the reached ply, the HIGHER the
+/// score (a game that reaches the position on move 1 is more relevant than
+/// one that reaches it on move 40). The score is `1000 - ply` clamped at 0
+/// (a ply beyond 1000 scores 0 — the monotonic non-increasing invariant
+/// the test pins; the exact constant is arbitrary, the ORDER is the point).
+fn position_ply_score(ply: u32) -> u32 {
+    1000u32.saturating_sub(ply)
+}
 
 /// Parse a YEAR box ("YYYY") into a year, or `None` when empty (the
 /// constraint is absent). A malformed year is an ERROR (never a silently
@@ -18541,6 +18695,202 @@ mod tests {
         assert!(
             board_fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
             "the board is at the queried position: {board_fen}"
+        );
+
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    // -- NIGHT RUN 4 (2027-01-02, the user's word): THE RANKING -----------
+    //
+    // Test-first: these tests pin the dialog's relevance ranking (the
+    // scope record's leans). They FAIL on the pre-ranking code (the hits
+    // land in store order) and pass once the ranking lands.
+
+    /// The SI5 name ranking: an EXACT name match outranks a PREFIX match,
+    /// a PREFIX outranks a SUBSTRING; the ties break by store index ASC.
+    /// The store: game 0 "smithson" (a substring match for "smith"),
+    /// game 1 "smith" (an EXACT match), game 2 "smithy" (a PREFIX match).
+    /// The ranked order must be: smith (exact, 1) -> smithy (prefix, 2) ->
+    /// smithson (substring, 0).
+    #[test]
+    fn search_dialog_si5_name_ranking_exact_prefix_substring() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "search_dialog_si5_rank_name");
+        let dir = unique_test_dir("search_dialog_si5_rank_name");
+        // The white names: johnsmith (0 — a SUBSTRING match: "smith" is
+        // NOT at the start), smith (1 — an EXACT match), smithy (2 — a
+        // PREFIX match). All three match the substring "smith"; the
+        // EXACT/PREFIX/SUBSTRING quality differs. ("smithson" would have
+        // been a PREFIX match — "smith" + "son" — the fixture's first cut
+        // had it wrong; the direct-call debug caught it.)
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"johnsmith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"smith\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"smithy\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. c4 e5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The name search "smith" — all three games match (the substring).
+        app.search.text = "smith".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(app.search_hits.len(), 3, "all three match the substring");
+        // The RANKED order: exact (smith, game 1) -> prefix (smithy, game 2)
+        // -> substring (smithson, game 0). The pre-ranking code lands them
+        // in store order (0, 1, 2) — this assertion FAILS until the ranking
+        // lands.
+        let order: Vec<u64> = app
+            .search_hits
+            .iter()
+            .map(|h| match h.game {
+                SearchHitGame::Si5(g, _) => g,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![1, 2, 0],
+            "the ranked order: exact (1) -> prefix (2) -> substring (0); got {order:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The move-text ranking: a FULL-token match outranks a PARTIAL one.
+    /// The store: game 0 plays "e4 e5" (the full query), game 1 plays "e4"
+    /// only (a partial match — the index's AND-query would NOT return it,
+    /// so the dialog's move-text path uses the index's candidate set; the
+    /// ranking here pins that a full match outranks a partial one WHEN BOTH
+    /// are candidates — the moveindex's AND-query returns only the full
+    /// matches, so this test pins the ranking function's partial-match
+    /// scoring directly).
+    #[test]
+    fn search_dialog_move_ranking_full_outranks_partial() {
+        // The ranking function's partial-match scoring: a game whose
+        // mainline carries ALL the query's tokens scores higher than one
+        // that carries only SOME. (The moveindex's AND-query returns only
+        // the full matches, so the partial case arises when the query has
+        // tokens the game lacks — the ranking must still order them.)
+        let full = crate::pgn::parse(
+            "[White \"a\"]\n[Black \"b\"]\n[Result \"*\"]\n\n1. e4 e5 Nf3 Nc6 *\n\n",
+        )
+        .expect("parse")[0]
+            .clone();
+        let partial =
+            crate::pgn::parse("[White \"a\"]\n[Black \"b\"]\n[Result \"*\"]\n\n1. e4 e5 *\n\n")
+                .expect("parse")[0]
+                .clone();
+        // The query "e4 e5 Nf3": the full game carries all three tokens;
+        // the partial carries two. The ranking must score the full higher.
+        let full_score = move_token_match_score(&full, "e4 e5 Nf3");
+        let partial_score = move_token_match_score(&partial, "e4 e5 Nf3");
+        assert!(
+            full_score > partial_score,
+            "the full match ({full_score}) must outrank the partial ({partial_score})"
+        );
+        // A game that carries NONE of the tokens scores lowest.
+        let none =
+            crate::pgn::parse("[White \"a\"]\n[Black \"b\"]\n[Result \"*\"]\n\n1. d4 d5 *\n\n")
+                .expect("parse")[0]
+                .clone();
+        assert!(
+            move_token_match_score(&none, "e4 e5 Nf3") < partial_score,
+            "the no-match scores lowest"
+        );
+    }
+
+    /// The position ranking: an EARLIER reached ply outranks a LATER one.
+    /// The ranking function's ply scoring: a game that reaches the position
+    /// on move 1 scores higher than one that reaches it on move 40.
+    #[test]
+    fn search_dialog_position_ranking_earlier_ply_outranks_later() {
+        // The position score: the EARLIER the ply, the HIGHER the score.
+        assert!(
+            position_ply_score(1) > position_ply_score(40),
+            "an earlier ply must outrank a later one"
+        );
+        assert!(
+            position_ply_score(1) > position_ply_score(2),
+            "ply 1 outranks ply 2"
+        );
+        // The score is monotonic non-increasing in the ply (a later ply is
+        // never scored higher than an earlier one).
+        let mut prev = position_ply_score(1);
+        for ply in 2..=200 {
+            let s = position_ply_score(ply);
+            assert!(
+                s <= prev,
+                "the score must be non-increasing in the ply (ply {ply})"
+            );
+            prev = s;
+        }
+    }
+
+    /// The library ranking mirrors the SI5 one: the name match quality over
+    /// white/black/event (the exact/prefix/substring scoring).
+    #[test]
+    fn search_dialog_library_name_ranking_mirrors_si5() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "search_dialog_library_rank");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Three games whose WHITE names match the query "smith" through
+        // the library's FTS index (which tokenizes on whitespace — the
+        // query token "smith" matches the token "smith" exactly): "smith"
+        // (id 2 — an EXACT name match), "smith jr" (id 3 — a PREFIX match:
+        // the name starts with "smith"), "doctor smith" (id 1 — a SUBSTRING
+        // match: "smith" is contained but not at the start). The ranked
+        // order must be: smith (exact) -> smith jr (prefix) -> doctor smith
+        // (substring).
+        let mk = |white: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white}\"]\n[Black \"Z\"]\n[Result \"1-0\"]\n\
+                 [Date \"2020.05.05\"]\n[ECO \"D00\"]\n\n1. e4 e5 1-0\n"
+            )
+        };
+        let g1 = mk("doctor smith");
+        let g2 = mk("smith");
+        let g3 = mk("smith jr");
+        app.load_text(&g1);
+        app.save_current_to_library();
+        app.load_text(&g2);
+        app.save_current_to_library();
+        app.load_text(&g3);
+        app.save_current_to_library();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        app.index_library_sync();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        app.set_games_source(GamesSource::Library);
+
+        // The name search "smith" — all three match; the ranked order must
+        // be: smith (exact, id 2) -> smith jr (prefix, id 3) -> doctor
+        // smith (substring, id 1). The pre-ranking code lands them in the
+        // library's Recent order (id DESC: 3, 2, 1) — this assertion FAILS
+        // until the ranking lands.
+        app.search.text = "smith".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(app.search_hits.len(), 3, "all three match");
+        let order: Vec<i64> = app
+            .search_hits
+            .iter()
+            .map(|h| match h.game {
+                SearchHitGame::Lib(id, _) => id,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![2, 3, 1],
+            "the ranked order: exact (2) -> prefix (3) -> substring (1); got {order:?}"
         );
 
         std::fs::remove_file(&lib_path).ok();
