@@ -1386,11 +1386,32 @@ def render_set_rhosgfx():
         render_svg_general(svg, out)
 
 
+def render_set_arifantasy():
+    # arifantasy (the author "ari", CC0 1.0 — the sweep's gate-passing find;
+    # see assets/pieces/arifantasy/PROVENANCE). The general renderer handles
+    # everything these SVGs use AFTER the three Gap fixes: the named colors
+    # white/black (Gap 1, 32efb14), the root `<svg fill="none">` inheritance
+    # (Gap 2, 1c779d6) and the fill+stroke-on-one-path stroke (Gap 3,
+    # d0702c3). The upstream SVG names carry spaces ("white king.svg") — the
+    # vendored copies are RENAMED to the [wb][KQRBNP].svg convention (the
+    # content is byte-identical; the per-file sha256 is in PROVENANCE). The
+    # 12/12 AS-IS positive proof is recorded in handoff.md at 32efb14.
+    src = os.path.join(HERE, "arifantasy")
+    svgs = sorted(glob.glob(os.path.join(src, "[wb][KQRBNP].svg")))
+    if len(svgs) != 12:
+        sys.exit(f"expected 12 SVGs in arifantasy/, found {len(svgs)}")
+    for svg in svgs:
+        name = os.path.splitext(os.path.basename(svg))[0].lower()  # wK -> wk
+        out = os.path.join(HERE, f"arifantasy_{name}.png")
+        render_svg_general(svg, out)
+
+
 def main():
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     sets = {
         "livius": render_set_livius,
         "rhosgfx": render_set_rhosgfx,
+        "arifantasy": render_set_arifantasy,
     }
     if which == "all":
         for fn in sets.values():
