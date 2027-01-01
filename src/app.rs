@@ -727,10 +727,13 @@ pub struct App {
     /// The SI5 position search's report counters (the completed scan's
     /// matched / no-match / rejected / corrupt — the status readout).
     si5_pos_report: Option<crate::si5_position::PositionSearchReport>,
-    /// A pending SI5 position-search hit jump: (the game index, the ply) —
-    /// consumed by the frame loop after the window closure (the board
-    /// borrow discipline — the same pattern as `position_jump_pending`).
-    si5_pos_jump_pending: Option<(u64, u32)>,
+    /// A pending SI5 position-search hit jump: (the game index, the ply,
+    /// the query FEN) — consumed by the frame loop after the window closure
+    /// (the board borrow discipline — the same pattern as
+    /// `position_jump_pending`). The FEN rides along so the jump is
+    /// POSITION-VERIFIED (the variation-jump fix): the ply alone can name a
+    /// DIFFERENT line in a variation-heavy game.
+    si5_pos_jump_pending: Option<(u64, u32, String)>,
     /// The SI5 position-sidecar build job's progress channel (the sidecar,
     /// commit 3: "📦 Build position index…" — the tree/index job pattern: own
     /// thread, own channel, the frame-loop poll, `catch_unwind`). `None` when
@@ -4888,15 +4891,16 @@ impl App {
             self.start_si5_position_search();
         }
         if let Some((game_index, ply)) = jump {
-            self.si5_pos_jump_pending = Some((game_index, ply));
+            self.si5_pos_jump_pending =
+                Some((game_index, ply, self.si5_pos_fen.trim().to_string()));
         }
         if close {
             self.si5_pos_open = false;
         }
         // The jump is consumed HERE (after the window closure) so the board
         // borrow inside `show` cannot conflict.
-        if let Some((game_index, ply)) = self.si5_pos_jump_pending.take() {
-            self.load_and_jump_si5_to_ply(game_index, ply);
+        if let Some((game_index, ply, fen)) = self.si5_pos_jump_pending.take() {
+            self.load_and_jump_si5_to_ply(game_index, ply, &fen);
         }
     }
 
@@ -7409,49 +7413,32 @@ impl App {
                     Ok(b) => b,
                     Err(e) => return Err(e),
                 };
-                let mut report = crate::si5_position::PositionSearchReport::default();
-                let mut done = 0u64;
-                for &n in &indices_owned {
-                    // The matsig pre-filter (the raw index record — no blob).
-                    let off = n as usize * 56;
-                    let Some(rec) = index_bytes.get(off..off + 56) else {
-                        report.index_errors += 1;
-                        done += 1;
-                        continue;
-                    };
-                    let mut bytes = [0u8; 56];
-                    bytes.copy_from_slice(rec);
-                    // The hpSig pre-filter FIRST (the stronger — the 3b
-                    // decision 5's order), then the matsig check.
-                    let raw = crate::si5_position::RawIndex { bytes };
-                    if !raw.hpsig_possible_match(query.hpsig()) {
-                        report.rejected_by_hpsig += 1;
-                        done += 1;
-                        continue;
-                    }
-                    if !raw.matsig_reachable(query.matsig()) {
-                        report.rejected_by_matsig += 1;
-                        done += 1;
-                        continue;
-                    }
-                    // The replay (the blob read + the shakmaty replay).
-                    match crate::si5_position::replay_mainline(&mut reader, n, &query) {
-                        Ok(Some(ply)) => {
-                            report
-                                .hits
-                                .push(crate::si5_position::PositionHit { game: n, ply });
-                            report.matched += 1;
+                // THE ONE SCAN (the v2 pre-filter skip lives in
+                // `find_positions` and nowhere else — every production
+                // path routes through it; see the sync twin's note).
+                // The tick relays the games-done count to the App's
+                // frame-loop poll; a failed send (the App stopped
+                // polling) is ignored — the scan runs to completion
+                // either way (the old inline loop aborted early; the
+                // receiver is only dropped when the App is torn down,
+                // and the process is exiting then anyway).
+                let tx_for_tick = tx.clone();
+                let tick =
+                    move |done: u64,
+                          _total: u64,
+                          _report: &crate::si5_position::PositionSearchReport| {
+                        if done.is_multiple_of(20_000) {
+                            let _ = tx_for_tick.send(PositionSearchMsg::Tick(done));
                         }
-                        Ok(None) => report.no_match += 1,
-                        Err(_) => report.corrupt += 1, // the corpus's own damage
-                    }
-                    done += 1;
-                    if done.is_multiple_of(20_000)
-                        && tx.send(PositionSearchMsg::Tick(done)).is_err()
-                    {
-                        break;
-                    }
-                }
+                    };
+                let report = crate::si5_position::find_positions(
+                    &mut reader,
+                    &index_bytes,
+                    &query,
+                    &indices_owned,
+                    Some(&tick),
+                    20_000,
+                )?;
                 Ok(report)
             }));
             let out = match result {
@@ -7555,37 +7542,25 @@ impl App {
                 return;
             }
         };
-        let mut report = crate::si5_position::PositionSearchReport::default();
-        for &n in &indices {
-            let off = n as usize * 56;
-            let Some(rec) = index_bytes.get(off..off + 56) else {
-                report.index_errors += 1;
-                continue;
-            };
-            let mut bytes = [0u8; 56];
-            bytes.copy_from_slice(rec);
-            // The hpSig pre-filter FIRST (the stronger — the 3b decision
-            // 5's order), then the matsig check.
-            let raw = crate::si5_position::RawIndex { bytes };
-            if !raw.hpsig_possible_match(query.hpsig()) {
-                report.rejected_by_hpsig += 1;
-                continue;
+        // THE ONE SCAN (the v2 pre-filter skip lives in `find_positions` and
+        // nowhere else — the production paths all route through it; the
+        // variation-jump fix's test-first discovery: an inline loop here
+        // WITHOUT the skip wrongly rejects variation-heavy games on their
+        // mainline-derived fields).
+        let report = match crate::si5_position::find_positions(
+            &mut reader,
+            &index_bytes,
+            &query,
+            &indices,
+            None,
+            0,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.si5_pos_error = Some(e);
+                return;
             }
-            if !raw.matsig_reachable(query.matsig()) {
-                report.rejected_by_matsig += 1;
-                continue;
-            }
-            match crate::si5_position::replay_mainline(&mut reader, n, &query) {
-                Ok(Some(ply)) => {
-                    report
-                        .hits
-                        .push(crate::si5_position::PositionHit { game: n, ply });
-                    report.matched += 1;
-                }
-                Ok(None) => report.no_match += 1,
-                Err(_) => report.corrupt += 1,
-            }
-        }
+        };
         self.si5_pos_error = None;
         self.finish_si5_position_search(report);
     }
@@ -7677,15 +7652,32 @@ impl App {
         }
     }
 
-    /// Load an SI5 game by index and jump the board to the given ply (the
-    /// position-search hit's load-and-jump — the 3a row-click path + the
-    /// Build-2 jump machinery). The jump is consumed by the frame loop after
-    /// the window closure (the board borrow discipline).
-    fn load_and_jump_si5_to_ply(&mut self, game_index: u64, ply: u32) {
+    /// Load an SI5 game by index and jump the board to the QUERIED
+    /// POSITION (the position-search hit's load-and-jump — the 3a row-click
+    /// path + the Build-2 jump machinery). The jump is POSITION-VERIFIED,
+    /// not ply-based (the variation-jump fix, user-signed-off 2027-01-01):
+    /// a ply names MANY nodes in a variation-heavy game (mainline + every
+    /// branch; creation order interleaves them), so the old "first node with
+    /// that ply" rule routinely landed on a DIFFERENT LINE — possibly a
+    /// different position — and reported the ply as if it were the match.
+    /// The fix mirrors the library path's `position_node_of`: after the
+    /// rebuild, scan EVERY node for the query's normalized key (the FEN's
+    /// first four fields, `EnPassantMode::Always` — the SAME normalization
+    /// discipline the search uses), PREFERRING the reported ply, falling
+    /// back to any matching node (the search guarantees one exists in the
+    /// tree); `goto_node` there; the status reports the actual landing. The
+    /// recorded ep caveat: a pseudo-but-illegal ep square simply won't
+    /// match — an honest "could not be reached" status, NEVER a wrong
+    /// landing.
+    fn load_and_jump_si5_to_ply(&mut self, game_index: u64, ply: u32, fen: &str) {
         let Some(store) = self.si5_store.as_mut() else {
             self.load_error = Some("Position search: no SI5 store open.".to_string());
             return;
         };
+        // The query's normalized key (the Build-2 identity — the first four
+        // FEN fields). An unparseable FEN cannot be verified against: the
+        // honest no-match path below reports it (never a wrong landing).
+        let key = si5_position_key(fen);
         match store.read_game(game_index) {
             Ok(decoded) => {
                 let game = crate::si5_library::decoded_to_pgn_game(&decoded);
@@ -7694,17 +7686,30 @@ impl App {
                 self.si5_selected_index = Some(game_index);
                 self.rebuild_board();
                 self.load_error = None;
-                // Jump to the ply (the FIRST node with that ply — the same
-                // first-wins rule the positions table uses).
-                let node = self
-                    .board
-                    .as_ref()
-                    .and_then(|b| b.nodes.iter().position(|n| n.ply == ply));
+                // THE POSITION-VERIFIED SCAN: prefer the reported ply, fall
+                // back to any matching node (the tree holds every position
+                // — `BoardState::from_game` builds the full tree, variations
+                // included; the search guarantees one exists).
+                let node = self.board.as_ref().and_then(|b| {
+                    let mut fallback = None;
+                    for (idx, n) in b.nodes.iter().enumerate() {
+                        if node_key_matches(&n.pos, key.as_deref()) {
+                            if n.ply == ply {
+                                return Some(idx);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(idx);
+                            }
+                        }
+                    }
+                    fallback
+                });
                 match node {
                     Some(node) => {
                         if let Some(board) = self.board.as_mut() {
                             if board.goto_node(node) {
-                                self.status = format!("Position search: jumped to ply {ply}.");
+                                self.status =
+                                    "Position search: jumped to the matched position.".to_string();
                             } else {
                                 self.status = "Position search: the position could not be reached."
                                     .to_string();
@@ -7713,7 +7718,7 @@ impl App {
                     }
                     None => {
                         self.status =
-                            "Position search: the game no longer contains that ply.".to_string();
+                            "Position search: the position could not be reached.".to_string();
                     }
                 }
             }
@@ -9456,6 +9461,40 @@ enum WordIndexBuildMsg {
     Failed(String),
 }
 
+/// The position-search jump's key normalization (the variation-jump fix,
+/// user-signed-off 2027-01-01): the query FEN's Build-2 identity — the first
+/// four FEN fields (placement, side, castling, ep), the counters excluded.
+/// The SAME string-split rule `si5_position::normalize_position_fen` uses
+/// (the library's `normalize_position_fen` is private; si5_position.rs
+/// carries its own copy — this is the third copy, deliberately: the
+/// normalization rule is small, stable, and must not drift between the
+/// search and the jump). None when the FEN does not parse / lacks the
+/// identity fields (the jump then reports the honest no-match — NEVER a
+/// wrong landing).
+fn si5_position_key(fen: &str) -> Option<String> {
+    let mut fields = fen.split_whitespace();
+    let placement = fields.next()?;
+    let turn = fields.next()?;
+    let castling = fields.next()?;
+    let ep = fields.next()?;
+    if turn != "w" && turn != "b" {
+        return None;
+    }
+    Some(format!("{placement} {turn} {castling} {ep}"))
+}
+
+/// Whether a board node's position matches the query's normalized key: the
+/// node rendered in `EnPassantMode::Always` (the SAME mode the search's
+/// `matches` uses — the ep caveat rides on it: a pseudo-but-illegal ep
+/// square on the query side simply never matches, and the jump reports the
+/// honest no-match).
+fn node_key_matches(pos: &shakmaty::Chess, key: Option<&str>) -> bool {
+    let Some(key) = key else { return false };
+    use shakmaty::fen::Fen;
+    let fen = Fen::from_position(pos, shakmaty::EnPassantMode::Always).to_string();
+    si5_position_key(&fen).is_some_and(|k| k == key)
+}
+
 /// The SI5 position-search job's messages (Phase 3c, commit 3) — the typed
 /// channel the worker relays into (the `WordIndexBuildMsg` pattern: a tick
 /// can never masquerade as a result).
@@ -10644,6 +10683,24 @@ mod tests {
 
     const OPERA: &str = include_str!("../examples/opera_game.pgn");
 
+    /// The unique test dir (the repo's discipline — /tmp is SHARED; PID +
+    /// nanos + a counter, the si5_posindex.rs pattern).
+    fn unique_test_dir(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pgnreader-{tag}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// Build an `App` for a test with an ISOLATED config file: a per-test
     /// temp path injected directly into `App::config_path`, so no test ever
     /// touches the process-global `PGNREADER_CONFIG` env var (UB under
@@ -11489,7 +11546,11 @@ mod tests {
 
         // The load-and-jump: game 0 loads, the board lands on ply 1.
         app.si5_pos_filter = String::new();
-        app.load_and_jump_si5_to_ply(0, 1);
+        app.load_and_jump_si5_to_ply(
+            0,
+            1,
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+        );
         assert!(app.load_error.is_none(), "the game loaded");
         assert_eq!(app.si5_selected_index, Some(0));
         // The board's current node is at ply 1 (the position after 1.e4).
@@ -11497,6 +11558,165 @@ mod tests {
         assert!(
             fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
             "the board is at the position after 1.e4: {fen}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The first FOUR FEN fields — the Build-2 position identity (the same
+    /// rule `si5_position::PositionQuery::new` normalizes by). A node whose
+    /// key equals this is THE queried position.
+    fn fen4(fen: &str) -> String {
+        fen.split_whitespace().take(4).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The v2 sign-off's deferred item, FIXED (user-signed-off 2027-01-01,
+    /// "failing test first"): the load-and-jump is POSITION-VERIFIED, not
+    /// ply-based. The game opens 1.e4 e5 2.Nf3 with a variation 2...c5 (a
+    /// WHITE move in PGN — the v2 fixture trap: `c5` after 1...e5 is illegal).
+    /// The position after 2...c5 exists ONLY on the branch; the query's
+    /// reported ply (4) is ALSO reached by the mainline's 2...Nf6 — the old
+    /// ply-based jump landed on the WRONG LINE (the mainline node at ply 4,
+    /// a different position). The fixed jump must land on the QUERIED
+    /// position (the branch), and the mainline position at the same ply is
+    /// a DIFFERENT key (the regression pin).
+    #[test]
+    fn si5_position_jump_lands_on_the_queried_variation_position() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_posjump_var");
+
+        let dir = unique_test_dir("si5-posjump-var");
+        // One game with a variation off 1...e5: the mainline is 1.e4 e5
+        // 2.Nf3 Nf6; the branch is 2...c5 3.Nf3 (a variation off a BLACK
+        // move is a WHITE move in PGN — the v2 fixture trap). The branch
+        // position after 2...c5 3.Nf3 sits at ply 3; the mainline reaches
+        // ply 3 too (its own 2.Nf3 — a DIFFERENT position), so the old
+        // ply-based jump lands on the wrong line.
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n\
+                    1. e4 e5 (1... c5 2. Nf3) 2. Nf3 Nf6 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+        assert_eq!(app.si5_rows_total, 1);
+
+        // The search finds the branch-only position at ply 3 (the v2
+        // full-tree replay — the search half already worked; this pins the
+        // hit the jump must land on).
+        let branch_fen = "rnbqkbnr/pp1ppppp/8/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 0 2";
+        app.si5_pos_fen = branch_fen.to_string();
+        app.si5_pos_filter = String::new();
+        app.run_si5_position_search_sync();
+        assert!(
+            app.si5_pos_error.is_none(),
+            "no error: {:?}",
+            app.si5_pos_error
+        );
+        let report = app.si5_pos_report.as_ref().expect("report");
+        assert_eq!(report.hits.len(), 1, "one game reaches the position");
+        assert_eq!(report.hits[0].game, 0);
+        assert_eq!(report.hits[0].ply, 3, "the branch position is at ply 3");
+
+        // THE JUMP (the click path carries the query FEN — the pending
+        // tuple's third element): the board must land on the QUERIED
+        // position (the 2...c5 3.Nf3 branch), NOT the mainline's different
+        // position at the same ply 3 (its own 2.Nf3).
+        app.si5_pos_jump_pending = Some((0, 3, branch_fen.to_string()));
+        app.si5_pos_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.load_error.is_none(), "the game loaded");
+        assert_eq!(app.si5_selected_index, Some(0));
+        let fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert_eq!(
+            fen4(&fen),
+            fen4(branch_fen),
+            "the board sits on the QUERIED variation position, not another line at the same ply: {fen}"
+        );
+        assert!(
+            app.status.contains("jumped to the matched position"),
+            "the status reports the actual landing: {}",
+            app.status
+        );
+
+        // THE REGRESSION PIN (the mainline half): the position after the
+        // mainline's 2...Nf6 — a DIFFERENT position at the SAME ply 4 —
+        // still lands where the old ply-based jump would (the mainline
+        // node), unchanged.
+        let main_fen = "rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3";
+        app.si5_pos_fen = main_fen.to_string();
+        app.si5_pos_filter = String::new();
+        app.run_si5_position_search_sync();
+        let report = app.si5_pos_report.as_ref().expect("report");
+        assert_eq!(
+            report.hits.len(),
+            1,
+            "one game reaches the mainline position"
+        );
+        assert_eq!(report.hits[0].ply, 4);
+        app.si5_pos_jump_pending = Some((0, 4, main_fen.to_string()));
+        app.si5_pos_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        let fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert_eq!(
+            fen4(&fen),
+            fen4(main_fen),
+            "the mainline landing is unchanged: {fen}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The ep-edge case (the recorded caveat): a query whose ep square is
+    /// PSEUDO-BUT-ILLEGAL can never match a node's Always-mode FEN — the
+    /// jump must report the honest "could not be reached" status and leave
+    /// the board where it was, NEVER land on a wrong position and never
+    /// panic.
+    #[test]
+    fn si5_position_jump_reports_when_the_position_cannot_be_reached() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_posjump_ep");
+
+        let dir = unique_test_dir("si5-posjump-ep");
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n\
+                    1. e4 e5 2. Nf3 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The position after 1.e4 carries the REAL ep square e3; the query
+        // asks for a pseudo-but-illegal ep square (c3) — no node can match.
+        let bogus = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq c3 0 1";
+        app.si5_pos_fen = bogus.to_string();
+        app.si5_pos_filter = String::new();
+        app.run_si5_position_search_sync();
+        let report = app.si5_pos_report.as_ref().expect("report");
+        assert_eq!(report.hits.len(), 0, "the bogus-ep query matches nothing");
+
+        // The jump (the click path with the same FEN) reports honestly.
+        app.si5_pos_jump_pending = Some((0, 1, bogus.to_string()));
+        app.si5_pos_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+        assert!(app.load_error.is_none(), "the game still loaded");
+        assert_eq!(app.si5_selected_index, Some(0));
+        assert!(
+            app.status.contains("could not be reached"),
+            "the honest no-match status: {}",
+            app.status
+        );
+        // The board sits at the game start — NOT on a wrong landing.
+        let fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert!(
+            fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w"),
+            "the board was left at the start, not a wrong position: {fen}"
         );
 
         std::fs::remove_dir_all(&dir).ok();

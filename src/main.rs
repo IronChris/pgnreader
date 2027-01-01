@@ -1353,8 +1353,12 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
         }
     };
 
-    // The scan: the matsig pre-filter + the replay over the survivors, with
-    // a printed progress tick (the job pattern's headless twin).
+    // The scan: THE ONE SCAN — `find_positions` carries the v2 pre-filter
+    // skip (a variation-heavy game skips the mainline-derived hpSig/matsig
+    // fields) and the full-tree replay; the CLI, the App's worker and the
+    // App's sync twin ALL route through it, so the skip lives in exactly
+    // one place. The progress tick prints every 50,000 games (the job
+    // pattern's headless twin).
     let mut reader = match si5::Si5Reader::open(stem) {
         Ok(r) => r,
         Err(e) => {
@@ -1363,53 +1367,33 @@ fn find_position_job(stem: &str, fen: &str, filter_spec: Option<&str>) {
         }
     };
     let t0 = std::time::Instant::now();
-    let query_ref = &query;
-    let mut report = si5_position::PositionSearchReport::default();
-    let mut done = 0u64;
     let set_len = indices.len() as u64;
-    for &n in &indices {
-        // The matsig pre-filter (the raw index record — no blob read).
-        let off = n as usize * 56;
-        let Some(rec) = index_bytes.get(off..off + 56) else {
-            report.index_errors += 1;
-            done += 1;
-            continue;
-        };
-        let mut bytes = [0u8; 56];
-        bytes.copy_from_slice(rec);
-        let raw = si5_position::RawIndex { bytes };
-        // The hpSig pre-filter FIRST (the stronger — the 3b decision 5's
-        // order hpSig -> matsig -> replay), then the matsig check.
-        if !raw.hpsig_possible_match(query_ref.hpsig()) {
-            report.rejected_by_hpsig += 1;
-            done += 1;
-            continue;
-        }
-        if !raw.matsig_reachable(query_ref.matsig()) {
-            report.rejected_by_matsig += 1;
-            done += 1;
-            continue;
-        }
-        // The replay (the blob read + the shakmaty replay).
-        match si5_position::replay_mainline(&mut reader, n, query_ref) {
-            Ok(Some(ply)) => {
-                report.hits.push(si5_position::PositionHit { game: n, ply });
-                report.matched += 1;
-            }
-            Ok(None) => report.no_match += 1,
-            Err(_) => report.corrupt += 1, // the corpus's own damage — skip
-        }
-        done += 1;
+    let progress = |done: u64, total: u64, report: &si5_position::PositionSearchReport| {
         if done.is_multiple_of(50_000) {
             let el = t0.elapsed().as_secs_f64();
             println!(
-                "  progress: {done}/{set_len} games, {el:.1}s, {} hits, {} rejected by matsig",
+                "  progress: {done}/{total} games, {el:.1}s, {} hits, {} rejected by matsig",
                 report.hits.len(),
                 report.rejected_by_matsig
             );
         }
-    }
+    };
+    let report = match si5_position::find_positions(
+        &mut reader,
+        &index_bytes,
+        &query,
+        &indices,
+        Some(&progress),
+        50_000,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("FIND POSITION FAILED: {e}");
+            std::process::exit(1);
+        }
+    };
     let el = t0.elapsed().as_secs_f64();
+    let done = set_len;
 
     // The report.
     println!();

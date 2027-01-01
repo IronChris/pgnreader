@@ -563,25 +563,40 @@ fn position_key(pos: &Chess) -> Option<String> {
 
 /// The position search over a store: the matsig pre-filter pass over the
 /// raw index, then the replay over the survivors. This is the FULL-CORPUS
-/// scan (option 1); the filtered-subset path (option 2) feeds `games` a
+/// scan (option 1); the filtered-subset path (option 2) feeds `indices` a
 /// pre-selected index list instead of `0..count`.
 ///
-/// `progress` (optional) is called with (games_done, games_total) every
-/// `progress_every` games — the job pattern's tick (the App's frame-loop
-/// poll drives it; the CLI prints it).
+/// `indices` is the set of game indices to scan — the WHOLE store
+/// (`0..count`) or a FILTERED SUBSET (the 3a filter's `matching_indices`,
+/// which is NOT contiguous, hence a slice and not a range). This is the
+/// ONE scan the production paths (the CLI `--find-position`, the App's
+/// worker + the sync twin) all run — the v2 pre-filter skip
+/// (`variation_count() == 0`) lives HERE and nowhere else, so every
+/// caller gets it by construction.
+///
+/// The scan's progress callback: (games_done, games_total, &the live
+/// report) — the job pattern's tick (the App's frame-loop poll drives it;
+/// the CLI prints it). The report rides along so the tick can read the
+/// live hit/reject counters.
+pub type ProgressFn<'a> = dyn Fn(u64, u64, &PositionSearchReport) + Sync + 'a;
+
+/// `progress` (optional) is called with (games_done, games_total, &report)
+/// every `progress_every` games — the job pattern's tick (the App's
+/// frame-loop poll drives it; the CLI prints it). The report is passed so
+/// the tick can read the live hit/reject counters.
 pub fn find_positions(
     reader: &mut Si5Reader,
     index: &[u8], // the whole .si5 file (56 bytes/game)
     query: &PositionQuery,
-    games: std::ops::Range<u64>,
-    progress: Option<&(dyn Fn(u64, u64) + Sync)>,
+    indices: &[u64],
+    progress: Option<&ProgressFn<'_>>,
     progress_every: u64,
 ) -> Result<PositionSearchReport, String> {
     let count = reader.game_count();
     let mut report = PositionSearchReport::default();
-    let total = games.end.saturating_sub(games.start);
+    let total = indices.len() as u64;
     let mut done = 0u64;
-    for n in games {
+    for &n in indices {
         // The raw index record (the pre-filters read it directly — no
         // blob read). The filter order is hpSig FIRST (the stronger),
         // then matsig (the 3b decision 5).
@@ -624,12 +639,12 @@ pub fn find_positions(
         done += 1;
         if let Some(p) = progress {
             if progress_every != 0 && done.is_multiple_of(progress_every) {
-                p(done, total);
+                p(done, total, &report);
             }
         }
     }
     if let Some(p) = progress {
-        p(done, total);
+        p(done, total, &report);
     }
     let _ = count;
     Ok(report)
@@ -884,7 +899,15 @@ mod tests {
         let q =
             PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 2 3")
                 .expect("query");
-        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        let report = find_positions(
+            &mut reader,
+            &index,
+            &q,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search");
         assert_eq!(report.hit_count(), 1, "the game is found");
         assert_eq!(
             report.rejected_by_hpsig, 0,
@@ -896,14 +919,30 @@ mod tests {
         // the chain) — but the hpSig filter rejects NOTHING.
         let q2 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
             .expect("query2");
-        let report2 = find_positions(&mut reader, &index, &q2, 0..total, None, 0).expect("search2");
+        let report2 = find_positions(
+            &mut reader,
+            &index,
+            &q2,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search2");
         assert_eq!(report2.rejected_by_hpsig, 0, "the standard start passes");
         // A query with the d2 pawn off home only (bit 12) — the record
         // (1.e4 e5: departures [11, 3]) clears bit 11 first; the query
         // needs bit 11 home -> early-exit rejects (never replayed).
         let q3 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPP1PPPP/RNBQKBNR w KQkq - 0 1")
             .expect("query3");
-        let report3 = find_positions(&mut reader, &index, &q3, 0..total, None, 0).expect("search3");
+        let report3 = find_positions(
+            &mut reader,
+            &index,
+            &q3,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search3");
         assert_eq!(
             report3.rejected_by_hpsig, 1,
             "the hpSig pre-filter rejects the game (the early-exit)"
@@ -1115,7 +1154,15 @@ mod tests {
         let total = reader.game_count();
         let q = PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq e6 0 2")
             .expect("query");
-        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        let report = find_positions(
+            &mut reader,
+            &index,
+            &q,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search");
         assert_eq!(report.hit_count(), 1, "one game contains the position");
         assert_eq!(report.hits[0].game, 0);
         assert_eq!(report.hits[0].ply, 2, "the position after 2 plies");
@@ -1144,7 +1191,15 @@ mod tests {
         // Game 0 opens 1.e4 c6 — the position after 1.e4.
         let q = PositionQuery::new("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")
             .expect("query");
-        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        let report = find_positions(
+            &mut reader,
+            &index,
+            &q,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search");
         assert!(
             report.hits.iter().any(|h| h.game == 0 && h.ply == 1),
             "game 0 reaches the position after 1.e4 at ply 1: {:?}",
@@ -1186,7 +1241,15 @@ mod tests {
         let q =
             PositionQuery::new("rnbqkbnr/pppp1ppp/8/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR b KQkq - 1 2")
                 .expect("query");
-        let report = find_positions(&mut reader, &index, &q, 0..total, None, 0).expect("search");
+        let report = find_positions(
+            &mut reader,
+            &index,
+            &q,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search");
         assert_eq!(
             report.hit_count(),
             1,
@@ -1206,7 +1269,15 @@ mod tests {
         // VARIATION game is never rejected (it skips the filters).
         let q2 = PositionQuery::new("rnbqkbnr/pppppppp/8/8/8/8/PPP1PPPP/RNBQKBNR w KQkq - 0 1")
             .expect("query2");
-        let report2 = find_positions(&mut reader, &index, &q2, 0..total, None, 0).expect("search2");
+        let report2 = find_positions(
+            &mut reader,
+            &index,
+            &q2,
+            &(0..total).collect::<Vec<_>>()[..],
+            None,
+            0,
+        )
+        .expect("search2");
         assert_eq!(
             report2.rejected_by_hpsig, 1,
             "the variation-FREE game is hpSig-rejected; the variation game skips\n            // the filter (the sign-off's decision 1): {:?}",
