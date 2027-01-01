@@ -59,6 +59,14 @@ lib.cairo_surface_destroy.argtypes = [ctypes.c_void_p]
 lib.cairo_destroy.argtypes = [ctypes.c_void_p]
 lib.cairo_save.argtypes = [ctypes.c_void_p]
 lib.cairo_restore.argtypes = [ctypes.c_void_p]
+# The clip-path capability (the Sahne set's <clipPath>/<use> — scope record
+# 2027-01-01). cairo_clip CLIPS to the current path (the path is NOT cleared
+# by clipping, but the clip is consumed by the next save/restore pair); the
+# argtypes are declared on EVERY call — the recorded ctypes trap (a wrapper
+# without argtypes segfaults).
+lib.cairo_clip.argtypes = [ctypes.c_void_p]
+lib.cairo_clip_preserve.argtypes = [ctypes.c_void_p]
+lib.cairo_reset_clip.argtypes = [ctypes.c_void_p]
 
 
 # cairo_matrix_t as a REAL struct (cxx.h: double xx, yx, xy, yy, x0, y0).
@@ -964,12 +972,28 @@ def _circle_d(cx, cy, r):
     return d + "Z"
 
 
-def _shape_to_d(rect_attrs, circle_attrs):
-    """Convert a <rect> or <circle> attribute blob to equivalent path data.
-    Returns None if the element is missing/invalid. Only the attributes the
-    rhosgfx set actually uses are handled: rect x/y/width/height/rx/ry and
-    circle cx/cy/r (the transform= is applied separately by the paint loop,
-    NOT baked into the path)."""
+def _ellipse_d(cx, cy, rx, ry):
+    """An <ellipse> as path data: two elliptical-arc halves (the SVG arc
+    parameterization _flatten_arc already implements). The Sahne knights'
+    eye is an <ellipse> with a rotate(a cx cy) transform — the transform is
+    applied by the paint loop (the same contract as <rect>/<circle>), NOT
+    baked into the path."""
+    if rx <= 0 or ry <= 0:
+        return None
+    # Start at the leftmost point; sweep 180 deg to the right, then back.
+    return (
+        f"M{cx - rx:.4f} {cy:.4f}"
+        f"A{rx:.4f} {ry:.4f} 0 0 1 {cx + rx:.4f} {cy:.4f}"
+        f"A{rx:.4f} {ry:.4f} 0 0 1 {cx - rx:.4f} {cy:.4f}Z"
+    )
+
+
+def _shape_to_d(rect_attrs=None, circle_attrs=None, ellipse_attrs=None):
+    """Convert a <rect>, <circle> or <ellipse> attribute blob to equivalent
+    path data. Returns None if the element is missing/invalid. Only the
+    attributes the vendored sets actually use are handled: rect x/y/width/
+    height/rx/ry, circle cx/cy/r, ellipse cx/cy/rx/ry (the transform= is
+    applied separately by the paint loop, NOT baked into the path)."""
 
     def num(attrs, name, default=0.0):
         m = re.search(rf'\b{name}="([^"+]*)"', attrs)
@@ -992,7 +1016,215 @@ def _shape_to_d(rect_attrs, circle_attrs):
         if r <= 0:
             return None
         return _circle_d(cx, cy, r)
+    if ellipse_attrs is not None:
+        cx = num(ellipse_attrs, "cx")
+        cy = num(ellipse_attrs, "cy")
+        rx = num(ellipse_attrs, "rx")
+        ry = num(ellipse_attrs, "ry")
+        return _ellipse_d(cx, cy, rx, ry)
     return None
+
+
+def _build_path(cr, d, svg_path):
+    """Build the cairo current path from SVG path data `d` (M/L/H/V/C/S/Q/T/
+    A/Z, relative and absolute). Used by BOTH the main paint loop and the
+    clip-path builder — ONE implementation of the command set (the recorded
+    S-double-offset / Q-cubic-conversion / sequential-relative-arc lessons
+    live here, once)."""
+    x = y = 0.0
+    started = False
+    prev_c2 = None
+    for cmd, nums in tokenize(d):
+        up = cmd.upper()
+        rel = cmd.islower()
+        if up == "M":
+            for i in range(0, len(nums), 2):
+                nx, ny = nums[i], nums[i + 1]
+                if rel:
+                    nx += x
+                    ny += y
+                if not started:
+                    lib.cairo_move_to(cr, nx, ny)
+                    started = True
+                else:
+                    lib.cairo_line_to(cr, nx, ny)
+                x, y = nx, ny
+            prev_c2 = None
+        elif up == "L":
+            for i in range(0, len(nums), 2):
+                nx, ny = nums[i], nums[i + 1]
+                if rel:
+                    nx += x
+                    ny += y
+                lib.cairo_line_to(cr, nx, ny)
+                x, y = nx, ny
+            prev_c2 = None
+        elif up == "H":
+            for nx in nums:
+                if rel:
+                    nx += x
+                lib.cairo_line_to(cr, nx, y)
+                x = nx
+            prev_c2 = None
+        elif up == "V":
+            for ny in nums:
+                if rel:
+                    ny += y
+                lib.cairo_line_to(cr, x, ny)
+                y = ny
+            prev_c2 = None
+        elif up in ("C", "S"):
+            stride = 6 if up == "C" else 4
+            for i in range(0, len(nums), stride):
+                if up == "C":
+                    x1, y1, x2, y2, x3, y3 = nums[i : i + 6]
+                    if rel:
+                        x1 += x
+                        y1 += y
+                        x2 += x
+                        y2 += y
+                        x3 += x
+                        y3 += y
+                else:
+                    # S (smooth cubic): the FIRST control point is the
+                    # reflection of the previous cubic's second control
+                    # point through the current point — already an
+                    # ABSOLUTE coordinate; it must NOT get the relative
+                    # offset added again (the double-offset threw the
+                    # control point ~33 units away and smeared a spike
+                    # across the piece — the rhosgfx bishop/queen/king
+                    # artifacts). Only the command's OWN parameters
+                    # (x2/y2/x3/y3) are relative offsets.
+                    x2, y2, x3, y3 = nums[i : i + 4]
+                    if rel:
+                        x2 += x
+                        y2 += y
+                        x3 += x
+                        y3 += y
+                    if prev_c2 is None:
+                        x1, y1 = x, y
+                    else:
+                        x1 = 2 * x - prev_c2[0]
+                        y1 = 2 * y - prev_c2[1]
+                lib.cairo_curve_to(cr, x1, y1, x2, y2, x3, y3)
+                prev_c2 = (x2, y2)
+                x, y = x3, y3
+        elif up in ("Q", "T"):
+            # SVG 2 quadratic curves (the rhosgfx set's q commands).
+            # Q/T take ONE control point (+ endpoint); a quadratic is
+            # converted to an equivalent cubic:
+            #   C1 = P0 + 2/3 (Q - P0),  C2 = P1 + 2/3 (Q - P1).
+            # T reflects the previous quadratic control point (like S
+            # for cubics); without one, the control IS the endpoint.
+            # prev_c2 doubles as "last control point" for the T
+            # reflection (a Q's control plays the S role).
+            for i in range(0, len(nums), 4):
+                if up == "Q":
+                    x1, y1, x3, y3 = nums[i : i + 4]
+                    if rel:
+                        x1 += x
+                        y1 += y
+                        x3 += x
+                        y3 += y
+                else:  # T
+                    x3, y3 = nums[i : i + 2]
+                    if rel:
+                        x3 += x
+                        y3 += y
+                    if prev_c2 is None:
+                        x1, y1 = x3, y3
+                    else:
+                        x1 = 2 * x - prev_c2[0]
+                        y1 = 2 * y - prev_c2[1]
+                c1x = x + 2.0 / 3.0 * (x1 - x)
+                c1y = y + 2.0 / 3.0 * (y1 - y)
+                c2x = x3 + 2.0 / 3.0 * (x1 - x3)
+                c2y = y3 + 2.0 / 3.0 * (y1 - y3)
+                lib.cairo_curve_to(cr, c1x, c1y, c2x, c2y, x3, y3)
+                prev_c2 = (x1, y1)
+                x, y = x3, y3
+        elif up == "A":
+            # The relative form (a) carries endpoint OFFSETS —
+            # _flatten_arc converts them SEQUENTIALLY (each implicit
+            # repeated segment is relative to the previous segment's
+            # endpoint; a batch conversion against the command's start
+            # point threw multi-segment `a` commands off — the rhosgfx
+            # rook's phantom offset blob).
+            pts, x, y = _flatten_arc(nums, x, y, rel=rel)
+            for px, py in pts:
+                lib.cairo_line_to(cr, px, py)
+            prev_c2 = None
+        elif up == "Z":
+            lib.cairo_close_path(cr)
+            prev_c2 = None
+        else:
+            raise ValueError(f"unsupported command {cmd!r} in {svg_path}")
+
+
+def _collect_defs(text):
+    """Collect the <defs> shapes and <clipPath> definitions by id (the Sahne
+    set's <use href="#id"> / clip-path="url(#id)" — scope record 2027-01-01).
+
+    Returns (shapes, clips): shapes maps an id to {"d", "transform"} (the
+    referenced <path>/<rect>/<circle>/<ellipse> — the transform= is kept and
+    applied by the paint loop, the same contract as a direct shape element);
+    clips maps an id to the list of its child shape ids (a <clipPath> wraps
+    a <use href="#x"> or a bare shape — the child ids resolve through the
+    SAME shapes map, so a clip of a <use> works).
+
+    The defs are scanned in a PRE-PASS, separate from the document-order
+    collector: the <defs> block must NOT paint (an SVG <defs> child is never
+    rendered directly — it exists to be referenced), and a <use> may forward-
+    reference a shape defined LATER in the file. The shipped sets are
+    UNAFFECTED by this pass: rhosgfx's <defs> hold only <style> rules (no
+    shapes), livius/arifantasy have no <defs> shapes at all, and NO shipped
+    SVG references a def by id (url(#/href="# = 0 files — verified
+    2027-01-01) — the new code paths are unreachable for them; the
+    byte-identity gate is the proof)."""
+    shapes = {}
+    clips = {}
+    defs_blocks = [
+        m.group(1)
+        for m in re.finditer(r"<defs[^>]*>(.*?)</defs>", text, re.S)
+    ]
+    # A <clipPath> may live outside <defs> in principle; scan the whole text
+    # for clipPath elements (the shipped sets have none — unreachable).
+    search_texts = defs_blocks + [text]
+    for block in search_texts:
+        for m in re.finditer(r'<clipPath\b([^>]*)>(.*?)</clipPath>', block, re.S):
+            cid = re.search(r'\bid="([^"]+)"', m.group(1))
+            if not cid:
+                continue
+            child_ids = []
+            for um in re.finditer(
+                r'<use\b[^>]*?(?:href|xlink:href)="#([^"]+)"', m.group(2)
+            ):
+                child_ids.append(um.group(1))
+            for sm in re.finditer(
+                r'<(path|rect|circle|ellipse)\b[^>]*?\bid="([^"]+)"', m.group(2)
+            ):
+                child_ids.append(sm.group(2))
+            clips[cid.group(1)] = child_ids
+    for block in defs_blocks:
+        for m in re.finditer(
+            r'<(path|rect|circle|ellipse)\b([^>]*?\bid="([^"]+)"[^>]*)>', block
+        ):
+            tag, attrs, sid = m.group(1), m.group(2), m.group(3)
+            if tag == "path":
+                dm = re.search(r'(?:(?<=\s)|^)d="([^"]*)"', attrs)
+                if not dm:
+                    continue
+                d = dm.group(1)
+            else:
+                rect_a = attrs if tag == "rect" else None
+                circ_a = attrs if tag == "circle" else None
+                ell_a = attrs if tag == "ellipse" else None
+                d = _shape_to_d(rect_a, circ_a, ell_a)
+                if d is None:
+                    continue
+            tm = re.search(r'transform="([^"]+)"', attrs)
+            shapes[sid] = {"d": d, "transform": tm.group(1) if tm else None}
+    return shapes, clips
 
 
 def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
@@ -1011,6 +1243,12 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
 
     rules = _collect_style_rules(text)
     grads = _collect_gradients(text)
+    # The <defs> shapes + <clipPath> defs by id (the Sahne set's
+    # <use href="#id"> / clip-path="url(#id)" — scope record 2027-01-01).
+    # Empty for the shipped sets (verified: rhosgfx's defs hold only <style>
+    # rules; livius/arifantasy have no defs shapes; no shipped SVG references
+    # a def by id) — the new branches below are unreachable for them.
+    def_shapes, def_clips = _collect_defs(text)
 
     # Inherited presentation attributes from the ROOT <svg> tag first: SVG
     # presentation attributes inherit from the root (the arifantasy set's
@@ -1047,7 +1285,10 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
     # <circle> details paint BETWEEN the <path> layers — a path-only
     # collector dropped them and the cross lost its horizontal arm).
     for m in re.finditer(
-        r"<g\b([^>]*)>|</g>|<path\s([^>]*)>|<rect\s([^>]*)>|<circle\s([^>]*)>", text, re.S
+        r"<g\b([^>]*)>|</g>|<path\s([^>]*)>|<rect\s([^>]*)>|<circle\s([^>]*)>"
+        r"|<ellipse\s([^>]*)>|<use\b([^>]*)>|<clipPath\b([^>]*)>",
+        text,
+        re.S,
     ):
         if m.group(0) == "</g>":
             group_style = {}
@@ -1058,13 +1299,55 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
                 if k in gs:
                     group_style[k] = gs[k]
             continue
-        # <rect> / <circle> carry NO d= — convert them to an equivalent path
-        # `d` here so the single paint loop below stays unchanged. The
-        # rhosgfx set uses <rect rx ry [transform=rotate]> (the king's cross
-        # arm) and <circle> (the pawn/queen head details).
-        if m.group(3) is not None or m.group(4) is not None:
-            dm = _shape_to_d(m.group(3), m.group(4))
-            attrs = m.group(3) if m.group(3) is not None else m.group(4)
+        # <clipPath> is a DEFINITION container (the Sahne set's clips wrap a
+        # <use href="#x">) — it never paints; the clip is applied at the
+        # referencing element's paint time (the clip_id arm below).
+        # (Group 7 = clipPath — `</g>` carries NO capture group, so the
+        # alternation's groups are g=1, path=2, rect=3, circle=4, ellipse=5,
+        # use=6, clipPath=7.)
+        if m.group(7) is not None:
+            continue
+        # <use href="#id"> (the Sahne set's paint idiom: a <use> of a <defs>
+        # shape carrying its OWN fill/stroke — the referenced shape has none)
+        # resolves to the referenced shape's path data, painted in document
+        # order with the use element's style winning (the merged style below
+        # already gives the element's own attrs precedence over the group).
+        if m.group(6) is not None:
+            attrs = m.group(6)
+            hm = re.search(r'(?:href|xlink:href)="#([^"]+)"', attrs)
+            if not hm:
+                continue
+            ref = def_shapes.get(hm.group(1))
+            if ref is None:
+                continue
+            dm = ref["d"]
+            # The referenced shape's OWN transform composes with the <use>'s
+            # (the Sahne knights' eye: an ellipse with rotate(a cx cy),
+            # referenced by a <use> inside a clipPath).
+            use_tm = re.search(r'transform="([^"]+)"', attrs)
+            tms = [t for t in (ref["transform"], use_tm.group(1) if use_tm else None) if t]
+            attrs = attrs + (" transform=\"" + " ".join(tms) + "\"" if tms else "")
+            # The <use> arm resolved `dm` itself — skip the shape/path
+            # conversion branches below (a <use> match has m.group(2) = None,
+            # which would crash the d= extraction).
+            use_resolved = True
+        else:
+            use_resolved = False
+        # <rect> / <circle> / <ellipse> carry NO d= — convert them to an
+        # equivalent path `d` here so the single paint loop below stays
+        # unchanged. The rhosgfx set uses <rect rx ry [transform=rotate]>
+        # (the king's cross arm) and <circle> (the pawn/queen head details);
+        # the Sahne knights' eye is an <ellipse> (the transform= rides the
+        # same paint-loop contract).
+        if use_resolved:
+            pass
+        elif m.group(3) is not None or m.group(4) is not None or m.group(5) is not None:
+            dm = _shape_to_d(m.group(3), m.group(4), m.group(5))
+            attrs = (
+                m.group(3)
+                if m.group(3) is not None
+                else (m.group(4) if m.group(4) is not None else m.group(5))
+            )
             if dm is None:
                 continue
         else:
@@ -1127,6 +1410,12 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
         # `dm` is a Match for <path> (group 1 = the d= value) and a plain
         # string for <rect>/<circle> (the converted path data).
         d_attr = dm.group(1) if hasattr(dm, "group") else dm
+        # clip-path="url(#id)" (the Sahne set's shading accents: a <g> or a
+        # path clipped to a <defs> shape's outline). The id is resolved at
+        # paint time against def_clips; an unresolved clip paints UNCLIPPED
+        # (the magenta-unresolved-gradient precedent — loud in the eyes-on,
+        # never a crash).
+        clip_m = re.search(r'clip-path="url\(#([^)]+)\)"', attrs)
         paths.append(
             {
                 "d": d_attr,
@@ -1134,6 +1423,7 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
                 "stroke": stroke,
                 "width": width,
                 "transform": (re.search(r'transform="([^"]+)"', attrs) or [None, None])[1],
+                "clip": clip_m.group(1) if clip_m else None,
             }
         )
     if not paths:
@@ -1154,135 +1444,24 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
     for p in paths:
         lib.cairo_save(cr)
         _apply_transform(cr, p["transform"])
+        # --- the clip (the Sahne set's clip-path="url(#id)") ---
+        # The clip geometry is built in USER space (the CTM is already
+        # transformed — the same space the path is painted in), clipped,
+        # then the path is painted inside the clip. cairo_clip consumes the
+        # current path, so the path is (re)b BELOW the clip call.
+        clip_id = p.get("clip")
+        if clip_id and clip_id in def_clips:
+            for cid in def_clips[clip_id]:
+                ref = def_shapes.get(cid)
+                if ref is None:
+                    continue
+                lib.cairo_save(cr)
+                _apply_transform(cr, ref["transform"])
+                _build_path(cr, ref["d"], svg_path)
+                lib.cairo_clip(cr)
+                lib.cairo_restore(cr)
         # --- the path ---
-        x = y = 0.0
-        started = False
-        prev_c2 = None
-        for cmd, nums in tokenize(p["d"]):
-            up = cmd.upper()
-            rel = cmd.islower()
-            if up == "M":
-                for i in range(0, len(nums), 2):
-                    nx, ny = nums[i], nums[i + 1]
-                    if rel:
-                        nx += x
-                        ny += y
-                    if not started:
-                        lib.cairo_move_to(cr, nx, ny)
-                        started = True
-                    else:
-                        lib.cairo_line_to(cr, nx, ny)
-                    x, y = nx, ny
-                prev_c2 = None
-            elif up == "L":
-                for i in range(0, len(nums), 2):
-                    nx, ny = nums[i], nums[i + 1]
-                    if rel:
-                        nx += x
-                        ny += y
-                    lib.cairo_line_to(cr, nx, ny)
-                    x, y = nx, ny
-                prev_c2 = None
-            elif up == "H":
-                for nx in nums:
-                    if rel:
-                        nx += x
-                    lib.cairo_line_to(cr, nx, y)
-                    x = nx
-                prev_c2 = None
-            elif up == "V":
-                for ny in nums:
-                    if rel:
-                        ny += y
-                    lib.cairo_line_to(cr, x, ny)
-                    y = ny
-                prev_c2 = None
-            elif up in ("C", "S"):
-                stride = 6 if up == "C" else 4
-                for i in range(0, len(nums), stride):
-                    if up == "C":
-                        x1, y1, x2, y2, x3, y3 = nums[i : i + 6]
-                        if rel:
-                            x1 += x
-                            y1 += y
-                            x2 += x
-                            y2 += y
-                            x3 += x
-                            y3 += y
-                    else:
-                        # S (smooth cubic): the FIRST control point is the
-                        # reflection of the previous cubic's second control
-                        # point through the current point — already an
-                        # ABSOLUTE coordinate; it must NOT get the relative
-                        # offset added again (the double-offset threw the
-                        # control point ~33 units away and smeared a spike
-                        # across the piece — the rhosgfx bishop/queen/king
-                        # artifacts). Only the command's OWN parameters
-                        # (x2/y2/x3/y3) are relative offsets.
-                        x2, y2, x3, y3 = nums[i : i + 4]
-                        if rel:
-                            x2 += x
-                            y2 += y
-                            x3 += x
-                            y3 += y
-                        if prev_c2 is None:
-                            x1, y1 = x, y
-                        else:
-                            x1 = 2 * x - prev_c2[0]
-                            y1 = 2 * y - prev_c2[1]
-                    lib.cairo_curve_to(cr, x1, y1, x2, y2, x3, y3)
-                    prev_c2 = (x2, y2)
-                    x, y = x3, y3
-            elif up in ("Q", "T"):
-                # SVG 2 quadratic curves (the rhosgfx set's q commands).
-                # Q/T take ONE control point (+ endpoint); a quadratic is
-                # converted to an equivalent cubic:
-                #   C1 = P0 + 2/3 (Q - P0),  C2 = P1 + 2/3 (Q - P1).
-                # T reflects the previous quadratic control point (like S
-                # for cubics); without one, the control IS the endpoint.
-                # prev_c2 doubles as "last control point" for the T
-                # reflection (a Q's control plays the S role).
-                for i in range(0, len(nums), 4):
-                    if up == "Q":
-                        x1, y1, x3, y3 = nums[i : i + 4]
-                        if rel:
-                            x1 += x
-                            y1 += y
-                            x3 += x
-                            y3 += y
-                    else:  # T
-                        x3, y3 = nums[i : i + 2]
-                        if rel:
-                            x3 += x
-                            y3 += y
-                        if prev_c2 is None:
-                            x1, y1 = x3, y3
-                        else:
-                            x1 = 2 * x - prev_c2[0]
-                            y1 = 2 * y - prev_c2[1]
-                    c1x = x + 2.0 / 3.0 * (x1 - x)
-                    c1y = y + 2.0 / 3.0 * (y1 - y)
-                    c2x = x3 + 2.0 / 3.0 * (x1 - x3)
-                    c2y = y3 + 2.0 / 3.0 * (y1 - y3)
-                    lib.cairo_curve_to(cr, c1x, c1y, c2x, c2y, x3, y3)
-                    prev_c2 = (x1, y1)
-                    x, y = x3, y3
-            elif up == "A":
-                # The relative form (a) carries endpoint OFFSETS —
-                # _flatten_arc converts them SEQUENTIALLY (each implicit
-                # repeated segment is relative to the previous segment's
-                # endpoint; a batch conversion against the command's start
-                # point threw multi-segment `a` commands off — the rhosgfx
-                # rook's phantom offset blob).
-                pts, x, y = _flatten_arc(nums, x, y, rel=rel)
-                for px, py in pts:
-                    lib.cairo_line_to(cr, px, py)
-                prev_c2 = None
-            elif up == "Z":
-                lib.cairo_close_path(cr)
-                prev_c2 = None
-            else:
-                raise ValueError(f"unsupported command {cmd!r} in {svg_path}")
+        _build_path(cr, p["d"], svg_path)
         # --- paint ---
         # `pat` must exist for the post-fill cleanup below on EVERY path
         # (not just gradient fills) — the UnboundLocalError on chessnut's
