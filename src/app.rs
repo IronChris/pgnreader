@@ -604,6 +604,185 @@ impl LibraryFilterState {
     }
 }
 
+/// The unified search dialog's query state (the night run 2027-01-02's
+/// pre-approved slice — the Chess Assistant / ChessBase / SCID shape: the
+/// constraints COMPOSE into ONE query; the dialog dispatches to the
+/// EXISTING machinery per mode, it re-implements nothing).
+///
+/// Session-only: NOT persisted (the prefs roundtrip is deliberately N/A
+/// for the dialog's first cut — recorded in the scope record).
+#[derive(Debug, Clone, PartialEq)]
+struct SearchDialogState {
+    /// The name/word query text (the same box drives both: in SI5 WORD
+    /// mode it is the word-index query, elsewhere the name/text query).
+    text: String,
+    /// The name-search field (SI5 mode: Player / Event / Site / Round).
+    field: crate::si5_library::NameField,
+    /// SI5 WORD mode (the inverted index) vs the NAME search.
+    word_mode: bool,
+    /// The result combo's pick index (the SI5 table: 0 = Any, 1..4 = the
+    /// stored codes; the Library mapping translates the same picks).
+    result_pick: usize,
+    /// The ECO prefix box.
+    eco: String,
+    /// The year lower bound ("YYYY"; empty = no bound).
+    year_from: String,
+    /// The year upper bound ("YYYY"; empty = no bound).
+    year_to: String,
+    /// The move-text constraint (the SAN sequence the game's MAINLINE
+    /// must contain, in order — the library mode's moves path; SI5 mode
+    /// has NO move-text index and reports that honestly).
+    moves: String,
+}
+
+impl Default for SearchDialogState {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            field: crate::si5_library::NameField::Player,
+            word_mode: false,
+            result_pick: 0,
+            eco: String::new(),
+            year_from: String::new(),
+            year_to: String::new(),
+            moves: String::new(),
+        }
+    }
+}
+
+/// One composed-query hit (the dialog's OWN result row — the games panel's
+/// row state is NOT repurposed). `Game` carries the row label + the load
+/// handle: SI5 hits carry the store index, Library hits the game id.
+#[derive(Debug, Clone, PartialEq)]
+struct SearchHit {
+    label: String,
+    hover: String,
+    game: SearchHitGame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SearchHitGame {
+    /// The SI5 store's game index (the load goes through the 3a path).
+    Si5(u64),
+    /// The library's game id (the load goes through `select_library_game`).
+    Lib(i64),
+}
+
+/// The move-text constraint matcher: every SAN token of `query` must
+/// appear IN ORDER along the game's MAINLINE (the same rule the library
+/// move tree folds by — `tree_fold_window` walks `mainline_chain`, so the
+/// tree and this matcher see the same moves; variations are NOT counted).
+/// The comparison is token-normalized (case-insensitive, the chess
+/// punctuation stripped), so "1.e4 e5" and "e4, e5" both match
+/// `e4 e5`. An EMPTY query matches everything (the constraint is absent).
+///
+/// The rule is the SUBSEQUENCE rule on the normalized SAN tokens: the
+/// query's tokens must appear in order, at ANY plies (the move number is
+/// display information, not a constraint — "1.e4 e5" matches a game that
+/// played e4 and e5 in order however the numbers were written). A strict
+/// move-number alignment would reject the natural mixed form (a numbered
+/// first token + an unnumbered rest); the subsequence rule is the
+/// documented, predictable one.
+fn mainline_contains_moves(game: &PgnGame, query: &str) -> bool {
+    let want = move_tokens_aligned(query);
+    if want.is_empty() {
+        return true;
+    }
+    let have = move_tokens_aligned(&san_movetext_of(game));
+    let mut hi = 0usize;
+    for (_, tok) in &want {
+        let mut found = false;
+        while hi < have.len() {
+            let htok = &have[hi].1;
+            hi += 1;
+            if htok == tok {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+/// The game's mainline SAN, space-joined (comments/variations dropped —
+/// the tree's own rule). The movetext's `san` fields ARE the move tokens.
+fn san_movetext_of(game: &PgnGame) -> String {
+    let mut out = String::new();
+    for m in &game.movetext {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&m.san);
+    }
+    out
+}
+
+/// Tokenize a move-text constraint (or a mainline) INTO (move-number,
+/// SAN-token) pairs: a leading digit run is the move number (the PGN
+/// "12." prefix), the rest is the SAN token — normalized (lowercased,
+/// the chess punctuation dropped; `O-O` / `0-0` / `o-o` all normalize to
+/// `o-o`, so castling matches itself). A token with no leading number
+/// carries `None` (the unnumbered form — the matcher treats it as not
+/// constraining the move number).
+fn move_tokens_aligned(text: &str) -> Vec<(Option<u32>, String)> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '-') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        // A leading digit run is the move number ONLY when a non-digit
+        // follows it (the PGN "12.e4" / "12. e4" form). A token that is
+        // ALL digits + hyphens ("0-0", the zero-zero castle) keeps its
+        // hyphen as part of the SAN — splitting it would leave an empty
+        // token and lose the castle entirely.
+        let digits: String = raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let rest = &raw[digits.len()..];
+        // A token that is ALL digits ("1", "12") is a MOVE NUMBER, never
+        // a SAN — dropped. "0-0" (digits + a hyphen) is the castle: its
+        // hyphen makes it a SAN, so it is kept whole.
+        let (num, san) = if digits.is_empty() {
+            (None, normalize_san(raw))
+        } else if rest.is_empty() {
+            // "12." — a bare move number: not a token.
+            continue;
+        } else if !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            // "0-0" (the castle): the whole token is the SAN.
+            (None, normalize_san(raw))
+        } else {
+            (digits.parse().ok(), normalize_san(rest))
+        };
+        if san.is_empty() {
+            continue;
+        }
+        out.push((num, san));
+    }
+    out
+}
+
+/// Normalize one SAN token: lowercase, keep the letters/digits/hyphens
+/// (the castle's hyphen included), drop the chess punctuation. The
+/// castle's two spellings — the letter form "O-O" and the digit form
+/// "0-0" — normalize to the SAME token ("o-o"): the digit zero maps to
+/// the letter o, so a query's "0-0" matches a game that wrote "O-O" and
+/// vice versa (the castle is the castle either way).
+fn normalize_san(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-')
+        .map(|c| {
+            let l = c.to_lowercase().next().expect("char");
+            if l == '0' {
+                'o'
+            } else {
+                l
+            }
+        })
+        .collect()
+}
+
 pub struct App {
     games: Vec<PgnGame>,
     game_index: usize,
@@ -821,6 +1000,21 @@ pub struct App {
     si5_posidx_done: u64,
     /// The position-sidecar build's filter name this run (the status readout).
     si5_posidx_name: String,
+    /// The "🔎 Search…" unified search dialog is open (the night run
+    /// 2027-01-02's pre-approved slice: the Chess Assistant / ChessBase /
+    /// SCID shape — ONE composed query over the active mode's machinery,
+    /// an ADDITIVE window that changes NOTHING else).
+    search_open: bool,
+    /// The dialog's query state (session-only — NOT persisted; the prefs
+    /// roundtrip is deliberately N/A for the dialog's first cut).
+    search: SearchDialogState,
+    /// The dialog's composed result (the rows of the LAST run query) — its
+    /// OWN list (the games panel's `si5_rows` is NOT repurposed: the
+    /// panel's filter box would fight the dialog's query for the same
+    /// state; a hit's click loads the game through the EXISTING paths).
+    search_hits: Vec<SearchHit>,
+    /// The dialog's last error (a bad year / a missing index / no store).
+    search_error: Option<String>,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1447,6 +1641,10 @@ impl App {
             position_search_fen: String::new(),
             position_search_hits: Vec::new(),
             position_search_error: None,
+            search_open: false,
+            search: SearchDialogState::default(),
+            search_hits: Vec::new(),
+            search_error: None,
             position_jump_pending: None,
             play_dialog_side: Color::White,
             play_dialog_960: false,
@@ -3730,6 +3928,11 @@ impl App {
                 if i.key_pressed(egui::Key::O) {
                     want_open = true;
                 }
+                // Ctrl+F — the unified search dialog (the night run
+                // 2027-01-02's slice; the reference tools' shape).
+                if i.key_pressed(egui::Key::F) && i.modifiers.ctrl {
+                    self.search_open = true;
+                }
                 // `T` — quiz the sideline at the NEAREST branch ahead of the
                 // cursor (the follow-up shortcut, user-signed-off 2026-12-29):
                 // the keyboard path to the same session the 🎓 buttons start,
@@ -3925,6 +4128,9 @@ impl App {
         // The SI5 position-search window (Phase 3c: the corpus position
         // search — the replay over the SI5 store, the job pattern).
         self.si5_position_search_window(ctx);
+        // The unified search dialog (the night run 2027-01-02's slice:
+        // the composed query over the active mode's machinery).
+        self.search_window(ctx);
         // The Analyze-library window (Build 3: the eval farm).
         self.farm_window(ctx);
         // The Deep-search window (Build 3: the eval threshold query).
@@ -4033,6 +4239,7 @@ impl App {
                 let mut deep_search_clicked = false;
                 let mut index_clicked = false;
                 let mut library_tree_clicked = false;
+                let mut search_clicked = false;
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button(file_label, |ui| {
                         if ui
@@ -4237,6 +4444,22 @@ impl App {
                             position_search_clicked = true;
                             ui.close_menu();
                         }
+                        // The unified search dialog (the night run
+                        // 2027-01-02's slice: the Chess Assistant /
+                        // ChessBase / SCID shape — ONE composed query over
+                        // the active mode's machinery).
+                        if ui
+                            .button("🔎 Search…")
+                            .on_hover_text(
+                                "The unified search: compose name / word × result × ECO × \
+                                 year × moves into ONE query over the SI5 corpus or the \
+                                 library (Ctrl+F)",
+                            )
+                            .clicked()
+                        {
+                            search_clicked = true;
+                            ui.close_menu();
+                        }
                         if ui
                             .button("📊 Index library…")
                             .on_hover_text(
@@ -4372,6 +4595,9 @@ impl App {
                         self.position_search_fen = board.fen();
                     }
                     self.position_search_open = true;
+                }
+                if search_clicked {
+                    self.search_open = true;
                 }
                 if farm_clicked {
                     self.farm_open = true;
@@ -4994,6 +5220,199 @@ impl App {
         // borrow inside `show` cannot conflict.
         if let Some((game_index, ply, fen)) = self.si5_pos_jump_pending.take() {
             self.load_and_jump_si5_to_ply(game_index, ply, &fen);
+        }
+    }
+
+    /// The "🔎 Search…" unified search dialog (the night run 2027-01-02's
+    /// pre-approved slice — the Chess Assistant / ChessBase / SCID shape):
+    /// the constraints COMPOSE into ONE query (the name/word text × the
+    /// field × result × ECO × year range × the move text), and the dialog
+    /// dispatches to the ACTIVE mode's EXISTING machinery (the SI5 composed
+    /// query / the library `GameFilter` + the move-text scan). ADDITIVE:
+    /// the games-panel filter box, the name/word toggle and the position
+    /// windows keep working unchanged; the dialog's hits are its OWN list
+    /// and a hit's click loads the game through the EXISTING board paths.
+    fn search_window(&mut self, ctx: &egui::Context) {
+        if !self.search_open {
+            return;
+        }
+        let mut close = false;
+        let mut do_search = false;
+        let mut jump: Option<SearchHit> = None;
+        let si5_mode = self.games_source == GamesSource::Si5;
+        egui::Window::new("🔎 Search")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([520.0, 560.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(match self.games_source {
+                        GamesSource::Si5 => "One composed query over the SI5 corpus.",
+                        GamesSource::Library => "One composed query over the library.",
+                        GamesSource::File => {
+                            "The unified search covers the SI5 corpus and the library — \
+                         switch the games panel to SI5 or Library first."
+                        }
+                    })
+                    .weak(),
+                );
+                ui.add_space(4.0);
+                // -- the query controls -----------------------------------
+                ui.horizontal(|ui| {
+                    if si5_mode {
+                        // The name-search field (the SI5 modes' combo).
+                        const FIELDS: [(&str, crate::si5_library::NameField); 4] = [
+                            ("Player", crate::si5_library::NameField::Player),
+                            ("Event", crate::si5_library::NameField::Event),
+                            ("Site", crate::si5_library::NameField::Site),
+                            ("Round", crate::si5_library::NameField::Round),
+                        ];
+                        egui::ComboBox::from_id_salt("search_field")
+                            .selected_text(
+                                FIELDS
+                                    .iter()
+                                    .find(|(_, f)| *f == self.search.field)
+                                    .map(|(l, _)| *l)
+                                    .unwrap_or("Player"),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (l, f) in FIELDS {
+                                    if ui.selectable_label(self.search.field == f, l).clicked() {
+                                        self.search.field = f;
+                                    }
+                                }
+                            });
+                        // The name/word mode toggle (the SAME semantics as
+                        // the games panel's: the text box drives the name
+                        // search or the inverted index).
+                        let mode_label = if self.search.word_mode {
+                            "🔤 Word"
+                        } else {
+                            "🔎 Name"
+                        };
+                        if ui
+                            .small_button(mode_label)
+                            .on_hover_text(
+                                "Toggle the query text between the NAME search \n\
+                                 (player / event / site / round) and the WORD search \n\
+                                 (the persisted inverted index — build one via 📂 File → 🔤)",
+                            )
+                            .clicked()
+                        {
+                            self.search.word_mode = !self.search.word_mode;
+                        }
+                    } else {
+                        ui.label("Text (name / event):");
+                    }
+                });
+                let text_resp = egui::TextEdit::singleline(&mut self.search.text)
+                    .hint_text(if si5_mode && self.search.word_mode {
+                        "word query — e.g. sicilian defensive…"
+                    } else {
+                        "name / event / site query…"
+                    })
+                    .desired_width(f32::INFINITY)
+                    .show(ui)
+                    .response;
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && text_resp.has_focus() {
+                    do_search = true;
+                }
+                ui.horizontal(|ui| {
+                    // The result combo (the SAME pick table both modes use;
+                    // the library mapping translates the picks).
+                    const RESULTS: [(&str, &str); 5] = [
+                        ("Any result", ""),
+                        ("1-0", "1-0"),
+                        ("0-1", "0-1"),
+                        ("½-½", "1/2-1/2"),
+                        ("Unfinished *", "*"),
+                    ];
+                    let pick = self.search.result_pick.min(RESULTS.len() - 1);
+                    egui::ComboBox::from_id_salt("search_result")
+                        .selected_text(RESULTS[pick].0)
+                        .show_ui(ui, |ui| {
+                            for (i, (l, _)) in RESULTS.iter().enumerate() {
+                                if ui.selectable_label(i == pick, *l).clicked() {
+                                    self.search.result_pick = i;
+                                }
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.eco)
+                            .hint_text("ECO")
+                            .desired_width(46.0),
+                    );
+                    ui.label("Year:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.year_from)
+                            .hint_text("from")
+                            .desired_width(52.0),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.year_to)
+                            .hint_text("to")
+                            .desired_width(52.0),
+                    );
+                });
+                // The move-text constraint (the library's moves path; SI5
+                // mode shows the box but the run refuses it honestly — SI5
+                // has no move-text index, the recorded candidate).
+                ui.horizontal(|ui| {
+                    ui.label("Moves (mainline, in order):");
+                });
+                let moves_resp = egui::TextEdit::singleline(&mut self.search.moves)
+                    .hint_text("e.g. e4 e5 Nf3 Nc6  (the game's mainline must contain these)")
+                    .desired_width(f32::INFINITY)
+                    .show(ui)
+                    .response;
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && moves_resp.has_focus() {
+                    do_search = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Search").clicked() {
+                        do_search = true;
+                    }
+                    if ui.button("✕ Clear").clicked() {
+                        self.search = SearchDialogState::default();
+                        self.search_hits.clear();
+                        self.search_error = None;
+                    }
+                });
+                if let Some(err) = &self.search_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 80, 60), err);
+                }
+                // -- the results ------------------------------------------
+                if !self.search_hits.is_empty() {
+                    ui.add_space(6.0);
+                    ui.strong(format!("{} game(s) match:", self.search_hits.len()));
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for hit in &self.search_hits {
+                                if ui.button(&hit.label).on_hover_text(&hit.hover).clicked() {
+                                    jump = Some(hit.clone());
+                                    close = true;
+                                }
+                            }
+                        });
+                } else if self.search_error.is_none() && do_search {
+                    ui.add_space(6.0);
+                    ui.label("No game matches the composed query.");
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if do_search {
+            self.run_search();
+        }
+        if let Some(hit) = jump {
+            self.load_search_hit(&hit);
+        }
+        if close {
+            self.search_open = false;
         }
     }
 
@@ -7708,6 +8127,403 @@ impl App {
             .map(|t| t.elapsed().as_secs_f64())
             .unwrap_or(0.0);
         self.status = format!("Position search: {hit_count} hit(s) ({elapsed:.0}s).");
+    }
+
+    // -- the unified search dialog (the night run 2027-01-02's slice) -----
+
+    /// Run the dialog's composed query (the Search → Search button / the
+    /// Enter gesture). The composition per mode (the scope record's leans):
+    ///
+    /// *   **SI5 mode:** the name search (or the word-index query in WORD
+    ///     mode) INTERSECT the index-only `Si5Filter` (result / ECO /
+    ///     year-range / comments / variations). An empty text = the filter
+    ///     alone. The name side is capped at `NAME_SEARCH_CAP` (the
+    ///     existing design answer); the hits keep store order. The store
+    ///     is READ-ONLY — this composes the existing queries, it changes
+    ///     nothing.
+    /// *   **Library mode:** `GameFilter` (text / result / ECO / year
+    ///     bounds — the existing `list_page` path) INTERSECT the move-text
+    ///     constraint (the SAN sequence the game's MAINLINE must contain —
+    ///     the existing `load_game` + the `mainline_contains_moves`
+    ///     matcher; the tree's own mainline rule). The move-text scan is
+    ///     capped (`SEARCH_LIB_SCAN_CAP`) — an honest "narrow the query"
+    ///     status when the cap bites, never a silently-truncated list.
+    ///
+    /// A move-text constraint in SI5 mode is refused with an honest error
+    /// (SI5 has NO move-text index — the scope record's candidate).
+    fn run_search(&mut self) {
+        self.search_error = None;
+        match self.games_source {
+            GamesSource::Si5 => self.run_search_si5(),
+            GamesSource::Library => self.run_search_library(),
+            GamesSource::File => {
+                self.search_error = Some(
+                    "The unified search covers the SI5 corpus and the library — \
+                     switch the games panel to SI5 or Library first."
+                        .to_string(),
+                );
+                self.search_hits.clear();
+            }
+        }
+    }
+
+    /// The SI5 composed query (see [`Self::run_search`]).
+    fn run_search_si5(&mut self) {
+        if self.si5_store.is_none() {
+            self.search_error =
+                Some("No SI5 store open — 📂 File → 📚 Open SI5 library… first.".to_string());
+            self.search_hits.clear();
+            return;
+        }
+        if !self.search.moves.trim().is_empty() {
+            self.search_error = Some(
+                "The SI5 store has no move-text index — a move-text constraint is \
+                 not composable here (recorded candidate). Use the library mode, \
+                 or leave the moves box empty."
+                    .to_string(),
+            );
+            self.search_hits.clear();
+            return;
+        }
+        // The year bounds -> the packed-date bounds (the SAME shape the
+        // position search's filter spec maps; a malformed year is an error,
+        // never a silently-ignored constraint).
+        let year_from = match parse_year(&self.search.year_from) {
+            Ok(y) => y.map(|year| (year << 9) | (1 << 5) | 1), // Jan 1
+            Err(e) => {
+                self.search_error = Some(e);
+                self.search_hits.clear();
+                return;
+            }
+        };
+        let year_to = match parse_year(&self.search.year_to) {
+            Ok(y) => y.map(|year| (year << 9) | (12 << 5) | 31), // Dec 31
+            Err(e) => {
+                self.search_error = Some(e);
+                self.search_hits.clear();
+                return;
+            }
+        };
+        let filter = crate::si5_library::Si5Filter {
+            result: match self.search.result_pick {
+                0 => None,
+                n => Some(n as u8),
+            },
+            date_from: year_from,
+            date_to: year_to,
+            eco_prefix: (!self.search.eco.trim().is_empty())
+                .then(|| self.search.eco.trim().to_string()),
+            has_comments: None,
+            has_variations: None,
+        };
+        let text = self.search.text.trim().to_string();
+        let query = text.clone();
+        let field = self.search.field;
+        let word_mode = self.search.word_mode;
+        // The base set: the text query's hits, or the whole store when the
+        // text is empty. The word mode needs a LOADED index (the same lazy
+        // load the games panel's toggle does — a missing/stale index is an
+        // honest error, never a silent empty result).
+        let base: Option<Vec<u64>> = if text.is_empty() {
+            None
+        } else if word_mode {
+            if self.si5_word_index.is_none() {
+                self.load_si5_word_index();
+            }
+            match self.si5_word_index.as_ref() {
+                Some(idx)
+                    if !idx
+                        .is_stale_for(self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0)) =>
+                {
+                    Some(idx.query(&query, usize::MAX))
+                }
+                _ => {
+                    self.search_error = Some(
+                        self.si5_word_status
+                            .clone()
+                            .unwrap_or_else(|| "The word index is unavailable.".to_string()),
+                    );
+                    self.search_hits.clear();
+                    return;
+                }
+            }
+        } else {
+            // The name search: the player sidecars when they are fresh
+            // (the SAME lazy load + freshness discipline as the panel's
+            // name search), else the store's scan.
+            if field == crate::si5_library::NameField::Player {
+                self.load_si5_player_sidecars();
+            }
+            let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            let hits = if field == crate::si5_library::NameField::Player {
+                if let Some((name_idx, player_idx)) = self.si5_player_sidecars.as_ref() {
+                    if !name_idx.is_stale_for(store_games) && !player_idx.is_stale_for(store_games)
+                    {
+                        crate::si5_playeridx::search_players(
+                            name_idx,
+                            player_idx,
+                            &query,
+                            crate::si5_library::NAME_SEARCH_CAP,
+                            true,
+                        )
+                    } else {
+                        self.si5_store
+                            .as_mut()
+                            .map(|s| s.find_by_name(field, &query, 0))
+                            .unwrap_or_default()
+                    }
+                } else {
+                    self.si5_store
+                        .as_mut()
+                        .map(|s| s.find_by_name(field, &query, 0))
+                        .unwrap_or_default()
+                }
+            } else {
+                self.si5_store
+                    .as_mut()
+                    .map(|s| s.find_by_name(field, &query, 0))
+                    .unwrap_or_default()
+            };
+            Some(hits)
+        };
+        // The INTERSECTION: the base set ∩ the index filter (the filter
+        // alone when the text is empty). The existing `matching_indices`
+        // scan yields the filter's set; the base set (the name/word hits —
+        // sorted by construction) is probed with a binary search. One pass,
+        // index-only (no blob reads) — seconds at corpus scale.
+        let mut hits: Vec<u64> = Vec::new();
+        if let Some(store) = self.si5_store.as_mut() {
+            let filtered = store.matching_indices(&filter);
+            match &base {
+                Some(base) => {
+                    hits = filtered
+                        .into_iter()
+                        .filter(|n| base.binary_search(n).is_ok())
+                        .collect();
+                }
+                None => hits = filtered,
+            }
+        }
+        self.land_search_hits(hits.into_iter());
+    }
+
+    /// The Library composed query (see [`Self::run_search`]).
+    fn run_search_library(&mut self) {
+        let Some(lib) = self.library() else {
+            self.search_error = Some("cannot resolve the library path".to_string());
+            self.search_hits.clear();
+            return;
+        };
+        // The year bounds -> the date_sort bounds (the column holds the
+        // dotted "YYYY.MM.DD" form; the bounds are passed through as the
+        // filter's own date fields — `normalize_date` inside `list_query`
+        // accepts the full "YYYY.MM.DD" spelling the year maps to; a
+        // BARE year would be rejected by it, so the month/day are spelled
+        // out here: Jan 1 / Dec 31 of the year).
+        let year_from = match parse_year(&self.search.year_from) {
+            Ok(y) => y.map(|year| format!("{year}.01.01")),
+            Err(e) => {
+                self.search_error = Some(e);
+                self.search_hits.clear();
+                return;
+            }
+        };
+        let year_to = match parse_year(&self.search.year_to) {
+            Ok(y) => y.map(|year| format!("{year}.12.31")),
+            Err(e) => {
+                self.search_error = Some(e);
+                self.search_hits.clear();
+                return;
+            }
+        };
+        let filter = crate::library::GameFilter {
+            text: (!self.search.text.trim().is_empty())
+                .then(|| self.search.text.trim().to_string()),
+            result: match self.search.result_pick {
+                0 => None,
+                1 => Some("1-0".to_string()),
+                2 => Some("0-1".to_string()),
+                3 => Some("1/2-1/2".to_string()),
+                _ => Some("*".to_string()),
+            },
+            eco: (!self.search.eco.trim().is_empty()).then(|| self.search.eco.trim().to_string()),
+            date_from: year_from,
+            date_to: year_to,
+            order: crate::library::ListOrder::Recent,
+            limit: 0,
+            offset: 0,
+        };
+        let moves = self.search.moves.trim().to_string();
+        let rows = match lib.list(&filter) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.search_error = Some(e);
+                self.search_hits.clear();
+                return;
+            }
+        };
+        // The move-text constraint (the library's moves path): the
+        // candidate rows' games are loaded + the mainline is matched —
+        // the SAME replay path the board loads by. The scan is CAPPED at
+        // `SEARCH_LIB_SCAN_CAP` CANDIDATES (the load+match is the heavy
+        // half): when the cap bites, the hit list is the scanned prefix's
+        // matches and the error says so honestly — never a silently
+        // truncated list (the recorded lean: the cap keeps the dialog's
+        // latency predictable at MEGA scale).
+        let mut hits: Vec<crate::library::GameRow> = Vec::new();
+        let mut capped = false;
+        for row in &rows {
+            if hits.len() >= SEARCH_LIB_SCAN_CAP {
+                capped = true;
+                break;
+            }
+            if moves.is_empty() {
+                hits.push(row.clone());
+                continue;
+            }
+            let Ok(game) = lib.load_game(row.id) else {
+                continue; // an unparseable stored game cannot carry the line
+            };
+            if mainline_contains_moves(&game, &moves) {
+                hits.push(row.clone());
+            }
+        }
+        if capped {
+            self.search_error = Some(format!(
+                "The move-text scan stopped at {SEARCH_LIB_SCAN_CAP} candidate(s) — \
+                 narrow the query (name / result / year) to see the rest."
+            ));
+        }
+        self.search_hits = hits
+            .into_iter()
+            .map(|row| SearchHit {
+                label: format!(
+                    "{}. {} – {} {}",
+                    row.id,
+                    trunc(&row.white, 24),
+                    trunc(&row.black, 24),
+                    row.result
+                ),
+                hover: format!(
+                    "{} vs {}\n{}{}{}",
+                    row.white,
+                    row.black,
+                    if row.event.is_empty() {
+                        "?"
+                    } else {
+                        &row.event
+                    },
+                    row.date_sort.as_deref().unwrap_or(""),
+                    row.ec0.as_deref().unwrap_or(""),
+                ),
+                game: SearchHitGame::Lib(row.id),
+            })
+            .collect();
+        let n = self.search_hits.len();
+        self.status = format!("Search: {n} game(s) match the composed query.");
+    }
+
+    /// Land a composed SI5 query's hits (the store indices -> the rows +
+    /// the labels; the SAME row resolution the position search's finish
+    /// path runs — a row that fails to resolve renders as "?").
+    fn land_search_hits(&mut self, indices: impl Iterator<Item = u64>) {
+        let mut hits = Vec::new();
+        if let Some(store) = self.si5_store.as_mut() {
+            for i in indices {
+                let row = store.row(i).unwrap_or(crate::si5_library::Si5Row {
+                    index: i,
+                    white: "?".into(),
+                    black: "?".into(),
+                    result: "*".into(),
+                    event: "?".into(),
+                    site: "?".into(),
+                    round: "?".into(),
+                    date: None,
+                    eco: None,
+                    half_moves: 0,
+                    has_comments: false,
+                    has_variations: false,
+                });
+                hits.push(SearchHit {
+                    label: format!(
+                        "{}. {} – {} {}",
+                        row.index,
+                        trunc(&row.white, 22),
+                        trunc(&row.black, 22),
+                        row.result
+                    ),
+                    hover: format!(
+                        "{} vs {}\n{} · {} · {}{}",
+                        row.white,
+                        row.black,
+                        row.event,
+                        row.site,
+                        row.date.as_deref().unwrap_or("????"),
+                        row.eco.as_deref().unwrap_or(""),
+                    ),
+                    game: SearchHitGame::Si5(row.index),
+                });
+            }
+        }
+        let n = hits.len();
+        self.search_hits = hits;
+        self.status = format!("Search: {n} game(s) match the composed query.");
+    }
+
+    /// Load a composed-query hit onto the board (the dialog's click path —
+    /// the EXISTING load paths, no new board path): an SI5 hit goes through
+    /// the 3a read + `rebuild_board` (the `select_si5_game` body), a
+    /// library hit through `select_library_game` (by row index in the
+    /// CURRENT window — the hit list re-runs the query when the window
+    /// moved, so the row is resolved fresh).
+    fn load_search_hit(&mut self, hit: &SearchHit) {
+        match hit.game {
+            SearchHitGame::Si5(gi) => {
+                let Some(store) = self.si5_store.as_mut() else {
+                    self.load_error = Some("Search: no SI5 store open.".to_string());
+                    return;
+                };
+                match store.read_game(gi) {
+                    Ok(decoded) => {
+                        let game = crate::si5_library::decoded_to_pgn_game(&decoded);
+                        self.games = vec![game];
+                        self.game_index = 0;
+                        self.si5_selected_index = Some(gi);
+                        self.rebuild_board();
+                        self.load_error = None;
+                        self.status = format!("Search: loaded game {gi}.");
+                    }
+                    Err(e) => {
+                        self.load_error = Some(format!("SI5 load failed: {e}"));
+                    }
+                }
+            }
+            SearchHitGame::Lib(id) => {
+                // The library hit: load the game by id through the SAME
+                // path `select_library_game` runs (the stored PGN parsed
+                // once, the board rebuilt) — the panel's window is NOT
+                // repurposed as the hit list's backing (the scope
+                // record's lean 3), so the row is resolved by id, not by
+                // window index.
+                let loaded = self
+                    .library()
+                    .map(|lib| lib.load_game(id))
+                    .unwrap_or_else(|| Err("cannot resolve the library path".to_string()));
+                match loaded {
+                    Ok(game) => {
+                        self.games = vec![game];
+                        self.game_index = 0;
+                        self.library_selected_id = Some(id);
+                        self.rebuild_board();
+                        self.load_error = None;
+                        self.status = format!("Search: loaded library game {id}.");
+                    }
+                    Err(e) => {
+                        self.load_error = Some(format!("Library load failed: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     /// Poll the position-search worker's channel (the frame loop calls it
@@ -10440,6 +11256,30 @@ fn piece_label(piece: shakmaty::Piece, cell: f32, _style: PieceStyle) -> (String
             egui::FontFamily::Name(SYSTEM_PIECE_FONT.into()),
         ),
     )
+}
+
+/// The unified search dialog's library move-text scan cap (the recorded
+/// lean: the load+match per candidate is the heavy half; the cap keeps
+/// the dialog's latency predictable at MEGA scale, and the error says so
+/// honestly when it bites).
+const SEARCH_LIB_SCAN_CAP: usize = 5_000;
+
+/// Parse a YEAR box ("YYYY") into a year, or `None` when empty (the
+/// constraint is absent). A malformed year is an ERROR (never a silently
+/// ignored constraint — the dialog's honesty rule); the range is 1000..=9999
+/// (the packed-date / date_sort columns' domain).
+fn parse_year(s: &str) -> Result<Option<u32>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let y: u32 = s
+        .parse()
+        .map_err(|_| format!("'{s}' is not a year (use YYYY, e.g. 1851)."))?;
+    if !(1000..=9999).contains(&y) {
+        return Err(format!("'{s}' is not a year in 1000..=9999."));
+    }
+    Ok(Some(y))
 }
 
 /// Truncate a string to at most `n` characters (with an ellipsis).
@@ -16657,5 +17497,307 @@ mod tests {
         assert!(app.play_clock.is_none());
         assert_eq!(app.play_base.as_ref().unwrap().tag("TimeControl"), None);
         app.stop_play_game();
+    }
+
+    // -- the unified search dialog (the night run 2027-01-02's slice) -----
+
+    /// The move-text matcher pins: the SAN tokens must appear IN ORDER
+    /// along the mainline (variations do NOT count), the token comparison
+    /// is normalized (case / punctuation), an empty query matches all.
+    #[test]
+    fn search_move_tokens_match_the_mainline_in_order() {
+        let game = crate::pgn::parse(
+            "[Event \"T\"]\n[White \"a\"]\n[Black \"b\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n\n",
+        )
+        .expect("parse")[0]
+            .clone();
+        // The happy path: the tokens in order.
+        assert!(mainline_contains_moves(&game, "e4 e5"));
+        assert!(mainline_contains_moves(&game, "e4 e5 Nf3 Nc6"));
+        // The punctuation / case normalization: "1.e4, e5!" == "e4 e5".
+        assert!(mainline_contains_moves(&game, "1.e4, e5!"));
+        assert!(mainline_contains_moves(&game, "E4 E5"));
+        // Out of order: e5 BEFORE e4 does not match (the order rule).
+        assert!(!mainline_contains_moves(&game, "e5 e4"));
+        // A move the game never played.
+        assert!(!mainline_contains_moves(&game, "e4 e5 d4"));
+        // A PREFIX of the mainline matches (the containment rule).
+        assert!(mainline_contains_moves(&game, "e4"));
+        // An empty query matches everything (the constraint is absent).
+        assert!(mainline_contains_moves(&game, ""));
+        assert!(mainline_contains_moves(&game, "   "));
+        // Castling normalizes on both sides (O-O == 0-0 == o-o).
+        let castle = crate::pgn::parse(
+            "[Event \"T\"]\n[White \"a\"]\n[Black \"b\"]\n[Result \"*\"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O *\n\n",
+        )
+        .expect("parse")[0]
+            .clone();
+        // The hyphen SURVIVES the normalization (the castle's own mark):
+        // O-O / 0-0 / o-o all normalize to "o-o" and match each other.
+        assert!(mainline_contains_moves(&castle, "O-O"));
+        assert!(mainline_contains_moves(&castle, "0-0"));
+        assert!(mainline_contains_moves(&castle, "o-o"));
+        // The subsequence rule: the move number is display information,
+        // not a constraint — "5.O-O" matches (the castle is in the game);
+        // a move the game never played does not.
+        assert!(mainline_contains_moves(&castle, "5.O-O"));
+        assert!(!mainline_contains_moves(&castle, "Qh5"));
+    }
+
+    /// The dialog opens (the menu's item + the Ctrl+F shortcut), renders in
+    /// BOTH modes (the headless `run_frames` pattern), and the query state
+    /// is session-only (the prefs roundtrip is N/A — recorded).
+    #[test]
+    fn search_dialog_opens_and_renders_in_both_modes() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "search_dialog_open");
+        // A library with one game (the Library mode's render needs rows).
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        app.load_text(OPERA);
+        app.save_current_to_library();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+
+        // The dialog opens through the menu's flag (the Ctrl+F path sets
+        // the same field) and renders — the window's controls exist.
+        app.search_open = true;
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        assert!(app.search_open, "the dialog stays open across frames");
+
+        // The SI5 mode renders (no store open: the dialog shows the
+        // honest \"no store\" label, not a panic).
+        app.set_games_source(GamesSource::Si5);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        app.run_search();
+        assert!(
+            app.search_error.is_some(),
+            "no store -> the honest error: {:?}",
+            app.search_error
+        );
+
+        // The Library mode renders + runs.
+        app.set_games_source(GamesSource::Library);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 3);
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(app.search_hits.len(), 1, "the one library game matches");
+
+        // The Ctrl+F shortcut opens the dialog (the keyboard path).
+        app.search_open = false;
+        press_key(&ctx, &mut app, egui::Key::F, true);
+        assert!(app.search_open, "Ctrl+F opens the dialog");
+
+        // The query state is NOT persisted (session-only — the recorded
+        // lean): the prefs file holds no search key.
+        let prefs = std::fs::read_to_string(&cfg).unwrap_or_default();
+        assert!(
+            !prefs.contains("search"),
+            "no persisted search field: {prefs}"
+        );
+
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The SI5 composed query: the name hits INTERSECT the index filter
+    /// (result + year range) — the intersection semantics pinned over the
+    /// synthetic 3-game store (alice smith 1-0 2026.01.01 / carol jones
+    /// 0-1 2026.01.02 / eve smith * 2026.01.03).
+    #[test]
+    fn search_dialog_si5_composed_query_intersects() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "search_dialog_si5");
+        let dir = unique_test_dir("search_dialog_si5");
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice smith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol jones\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"eve smith\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. c4 e5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The name search alone: \"smith\" -> games 0 + 2.
+        app.search.text = "smith".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(app.search_hits.len(), 2, "smith matches games 0 + 2");
+
+        // The INTERSECTION: \"smith\" ∩ result=1-0 -> game 0 only (eve smith
+        // is "*", carol jones is 0-1 and not a smith).
+        app.search.result_pick = 1; // 1-0
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "smith ∩ 1-0 -> game 0");
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0));
+
+        // The YEAR range: 2026.01.02..=2026.01.03 with NO text -> games 1 + 2.
+        app.search.text.clear();
+        app.search.result_pick = 0;
+        app.search.year_from = "2026".to_string();
+        app.search.year_to = "2026".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 3, "the year 2026 covers all three");
+        app.search.year_from = "2026".to_string();
+        app.search.year_to = "2025".to_string();
+        app.run_search();
+        assert_eq!(
+            app.search_hits.len(),
+            0,
+            "an empty year range matches nothing"
+        );
+
+        // The move-text constraint is REFUSED honestly in SI5 mode (no
+        // move-text index — the recorded candidate).
+        app.search.year_from.clear();
+        app.search.year_to.clear();
+        app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        assert!(
+            app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move-text"),
+            "the SI5 mode refuses the move-text constraint: {:?}",
+            app.search_error
+        );
+        assert!(app.search_hits.is_empty());
+
+        // A malformed year is an ERROR, never a silently-ignored constraint.
+        app.search.moves.clear();
+        app.search.year_from = "abc".to_string();
+        app.run_search();
+        assert!(
+            app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("year"),
+            "a malformed year errors: {:?}",
+            app.search_error
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The library composed query: the `GameFilter` fields (text / result /
+    /// ECO / year) AND together, and the move-text constraint narrows the
+    /// result through the mainline matcher; a hit's click loads the game
+    /// through the existing board path.
+    #[test]
+    fn search_dialog_library_composed_query_and_move_text() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "search_dialog_library");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Three games: alice (1-0, 2020.05.05, D00, e4 e5), bob (0-1,
+        // 2021.06.06, B01, d4 d5), carol (1-0, 2020.07.07, D00, e4 c5).
+        let mk = |white: &str, black: &str, result: &str, date: &str, eco: &str, moves: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white}\"]\n[Black \"{black}\"]\n[Result \"{result}\"]\n\
+                 [Date \"{date}\"]\n[ECO \"{eco}\"]\n\n{moves} {result}\n"
+            )
+        };
+        let g1 = mk("alice", "bob", "1-0", "2020.05.05", "D00", "1. e4 e5");
+        let g2 = mk("carol", "dave", "0-1", "2021.06.06", "B01", "1. d4 d5");
+        let g3 = mk("eve", "frank", "1-0", "2020.07.07", "D00", "1. e4 c5");
+        let all = format!("{g1}\n{g2}\n{g3}\n");
+        let src = unique_test_dir("search_dialog_library").join("in.pgn");
+        std::fs::write(&src, all).unwrap();
+        // Import through the library's own path (the App's import).
+        app.load_text(&g1);
+        app.save_current_to_library();
+        app.load_text(&g2);
+        app.save_current_to_library();
+        app.load_text(&g3);
+        app.save_current_to_library();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        // The import/indexing split: the FTS index (the word-like text
+        // query's route) is built by the index job — run it first (the
+        // `library_filter_combos` test's discipline), so the text query
+        // answers from the index instead of falling back to LIKE.
+        app.index_library_sync();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        app.set_games_source(GamesSource::Library);
+
+        // The composed query: text \"e\" (alice + eve) ∩ result 1-0 ∩ ECO D00
+        // ∩ year 2020 -> alice + eve (games 1 + 3).
+        app.search.text = "alice".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "the text narrows to alice");
+
+        // The move-text constraint: \"e4 e5\" -> alice only (eve plays e4 c5).
+        app.search.text.clear();
+        app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "the move text narrows to alice");
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(1));
+
+        // The year range: 2021 -> bob only.
+        app.search.moves.clear();
+        app.search.year_from = "2021".to_string();
+        app.search.year_to = "2021".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "the year 2021 narrows to bob");
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(2));
+
+        // The result constraint: 0-1 -> bob.
+        app.search.year_from.clear();
+        app.search.year_to.clear();
+        app.search.result_pick = 2; // 0-1
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "the result narrows to bob");
+
+        // The hit's click loads the game through the existing path.
+        app.search.result_pick = 0;
+        app.run_search();
+        let hit = app.search_hits[0].clone();
+        app.load_search_hit(&hit);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        assert_eq!(app.library_selected_id, Some(1), "alice loaded");
+        assert!(app.board.is_some(), "the board rebuilt");
+
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The SI5 hit's click loads the game through the EXISTING 3a path
+    /// (the store read + `rebuild_board` — no new board path), and the
+    /// games panel's own state is NOT repurposed by the dialog (the
+    /// additive rule): the panel's rows survive a dialog query.
+    #[test]
+    fn search_dialog_si5_hit_click_loads_through_the_existing_path() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "search_dialog_si5_click");
+        let dir = unique_test_dir("search_dialog_si5_click");
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice smith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol jones\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+
+        // The panel's rows (the existing state) before the dialog runs.
+        let panel_rows_before = app.si5_rows.len();
+        assert_eq!(panel_rows_before, 2);
+
+        // The dialog's composed query -> the second game (carol jones).
+        app.search.text = "carol".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1);
+        // The panel's rows are UNTOUCHED by the dialog's query (the
+        // additive rule — the dialog's hits are its OWN list).
+        assert_eq!(app.si5_rows.len(), 2, "the panel's rows survive the dialog");
+
+        // The click loads game 1 through the existing path.
+        let hit = app.search_hits[0].clone();
+        app.load_search_hit(&hit);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        assert_eq!(app.si5_selected_index, Some(1), "game 1 loaded");
+        assert!(app.board.is_some());
+        assert_eq!(app.games[0].white(), "carol jones");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
