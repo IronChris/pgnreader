@@ -998,14 +998,35 @@ def render_svg_general(svg_path, out_path, colorway=None, margin_frac=0.0):
     rules = _collect_style_rules(text)
     grads = _collect_gradients(text)
 
+    # Inherited presentation attributes from the ROOT <svg> tag first: SVG
+    # presentation attributes inherit from the root (the arifantasy set's
+    # root is `<svg ... fill="none">` and its outline/detail paths carry NO
+    # fill attribute — they rely on that inheritance; without the seed they
+    # fell through to the missing-fill default below and the white pieces
+    # rendered as black blobs — the Gap-2 root-cause, traced + pixel-proven
+    # 2027-01-01). Attribute form only (fill/stroke/stroke-width — NOT
+    # style=, matching _parse_style_attrs' attribute parsing); the
+    # `"</svg>" in attrs` guard skips a false match when there is no root
+    # open tag. All 12 vendored SVGs have NO root presentation attributes,
+    # so the seed is {} for them — structurally byte-identical (verified:
+    # livius 12/12 + rhosgfx 12/12 re-render byte-identical after the change).
+    group_style = {}
+    svg_root = re.search(r"<svg\b([^>]*)>", text)
+    if svg_root and "</svg>" not in svg_root.group(1):
+        for k in ("fill", "stroke", "stroke-width"):
+            km = re.search(rf'\b{k}="([^"]*)"', svg_root.group(1))
+            if km:
+                group_style[k] = km.group(1)
+
     # Inherited presentation attributes from ancestor <g> elements: the
     # firi files wrap their paths in `<g stroke="#000">` and the paths
     # carry NO stroke of their own — without this inheritance every firi
     # piece rendered as a bare gradient fill with no outline (and the
     # 8-digit-hex gradient stops failed, leaving the canvases empty).
     # The vendored sets use flat, non-nested groups, so a running dict of
-    # the innermost enclosing group's style attrs is enough.
-    group_style = {}
+    # the innermost enclosing group's style attrs is enough. A <g> open
+    # OVERWRITES the root seed per key (the existing semantics — the root
+    # is the base of the inheritance chain, a <g> narrows it).
     paths = []
     # <g> open/close, <path>, <rect> and <circle> are all collected in
     # DOCUMENT ORDER (the rhosgfx king's cross-arm <rect> and the pawn/queen
