@@ -1015,6 +1015,23 @@ pub struct App {
     search_hits: Vec<SearchHit>,
     /// The dialog's last error (a bad year / a missing index / no store).
     search_error: Option<String>,
+    /// The loaded move-text index (night run 2, 2027-01-02 — the user's
+    /// word): the SI5 composed query's move-text constraint's candidate
+    /// set (the games whose mainline contains EVERY query term — the
+    /// order is verified by the existing `mainline_contains_moves`
+    /// matcher on the candidates). `None` = not loaded / no sidecar yet
+    /// (the query then reports the honest "build one" hint — the
+    /// wordindex's pattern).
+    si5_move_index: Option<crate::si5_moveindex::MoveIndex>,
+    /// The status the move-index mode reports: a stale index (the store
+    /// grew since the build) or a missing sidecar (build one first). The
+    /// dialog shows it + the 📂 File menu offers the build (the
+    /// word-index pattern, mirrored).
+    si5_move_status: Option<String>,
+    /// The move-index build job's result channel (night run 2 — the
+    /// word-index build's pattern: own thread, own channel, the
+    /// frame-loop poll). `None` when no build runs.
+    si5_move_build_rx: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// Side-panel layout metrics (visible and content height, in points),
     /// recorded each frame; used by the layout regression test.
     side_view_h: f32,
@@ -1645,6 +1662,9 @@ impl App {
             search: SearchDialogState::default(),
             search_hits: Vec::new(),
             search_error: None,
+            si5_move_index: None,
+            si5_move_status: None,
+            si5_move_build_rx: None,
             position_jump_pending: None,
             play_dialog_side: Color::White,
             play_dialog_960: false,
@@ -3789,6 +3809,13 @@ impl App {
             self.poll_si5_position_search();
             ctx.request_repaint();
         }
+        // The move-index build's result (night run 2 — the user's word):
+        // poll the worker's channel every frame while it runs (the same
+        // pattern); the landing reloads the fresh sidecar lazily.
+        if self.si5_move_build_rx.is_some() {
+            self.poll_si5_moveindex_build();
+            ctx.request_repaint();
+        }
         // The SI5 position-sidecar build's progress (the sidecar, commit 3):
         // poll the worker's channel every frame while it runs (the same pattern).
         if self.si5_posidx_rx.is_some() {
@@ -4228,6 +4255,7 @@ impl App {
                 let mut si5_export_clicked = false;
                 let mut si5_wordindex_fast_clicked = false;
                 let mut si5_wordindex_full_clicked = false;
+                let mut si5_moveindex_clicked = false;
                 let mut si5_posidx_clicked = false;
                 let mut si5_playeridx_clicked = false;
                 let mut si5_pos_search_clicked = false;
@@ -4361,6 +4389,23 @@ impl App {
                         // answers from the sidecar (milliseconds) instead of a
                         // replay scan. The store is READ-ONLY (the sidecar is a
                         // DERIVED, rebuildable file).
+                        // The move-text index build (night run 2 — the
+                        // user's word): the SI5 composed query's move-text
+                        // constraint's candidate index. The store is
+                        // READ-ONLY (the sidecar is derived + rebuildable).
+                        if ui
+                            .button("♟️ Build move index… (SI5 corpus)")
+                            .on_hover_text(
+                                "Build the move-text index over the open SI5 store's \n\
+                                 mainlines (one decode pass — the word-index pattern). The \n\
+                                 search dialog's move-text constraint then answers from it. \n\
+                                 The store is read-only; the sidecar is derived and rebuildable.",
+                            )
+                            .clicked()
+                        {
+                            si5_moveindex_clicked = true;
+                            ui.close_menu();
+                        }
                         if ui
                             .button("📦 Build position index… (SI5 corpus)")
                             .on_hover_text(
@@ -4562,6 +4607,9 @@ impl App {
                 }
                 if si5_wordindex_full_clicked {
                     self.start_si5_wordindex_build(true);
+                }
+                if si5_moveindex_clicked {
+                    self.start_si5_moveindex_build();
                 }
                 if si5_pos_search_clicked {
                     // Pre-fill the box with the CURRENT board position when
@@ -7119,6 +7167,118 @@ impl App {
         }
     }
 
+    // -- Night run 2 (2027-01-02, the user's word): the move-text index ---
+
+    /// Load the move-text index sidecar for the open store (night run 2 —
+    /// the word-index pattern, mirrored): LAZILY when a move-text
+    /// constraint runs. A missing sidecar / a stale index (the store grew
+    /// since the build) sets the status line (the dialog shows it + the
+    /// 📂 File menu offers the build); the query then reports the honest
+    /// "build one" error — never a silent empty result.
+    fn load_si5_move_index(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.si5_move_index = None;
+            self.si5_move_status = Some("No SI5 store open.".to_string());
+            return;
+        };
+        match crate::si5_moveindex::MoveIndex::load(&stem) {
+            Ok(Some(idx)) => {
+                let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+                if idx.is_stale_for(games) {
+                    self.si5_move_status = Some(format!(
+                        "Move index is STALE (built for {} games, the store holds {}) — rebuild it.",
+                        idx.built_for_games, games
+                    ));
+                } else {
+                    self.si5_move_status = None;
+                }
+                self.si5_move_index = Some(idx);
+            }
+            Ok(None) => {
+                self.si5_move_index = None;
+                self.si5_move_status = Some(
+                    "No move index yet — build one (📂 File → ♟️ Build move index…).".to_string(),
+                );
+            }
+            Err(e) => {
+                self.si5_move_index = None;
+                self.si5_move_status = Some(format!("Move index unreadable: {e} — rebuild it."));
+            }
+        }
+    }
+
+    /// Start the move-index build (night run 2 — the word-index build's
+    /// pattern: own thread, own channel, the frame-loop poll,
+    /// `catch_unwind`). The build is ONE decode pass over the store's
+    /// mainlines (the wordindex's full-mode shape); the sidecar is
+    /// `<stem>.si5moveindex` (the store triple is NEVER touched — rule 6).
+    /// The worker carries ONLY the build; the status + the lazy reload
+    /// land on the App thread when the build finishes (the worker cannot
+    /// touch `self` — the channel discipline).
+    fn start_si5_moveindex_build(&mut self) {
+        let Some(stem) = self.si5_path.clone() else {
+            self.status = "Move index: no SI5 store open.".to_string();
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let stem_owned = stem.clone();
+        std::thread::spawn(move || {
+            // The worker-crash discipline (the import/word-index pattern):
+            // `catch_unwind` so a panic is REPORTED, not silent.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut reader = match crate::si5::Si5Reader::open(&stem_owned) {
+                    Ok(r) => r,
+                    Err(e) => return Err(format!("open {stem_owned}: {e}")),
+                };
+                crate::si5_moveindex::build(&mut reader, &stem_owned, None, None)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(payload) => Err(format!(
+                    "the move-index worker panicked: {}",
+                    panic_message(&*payload)
+                )),
+            };
+            let _ = tx.send(out);
+        });
+        // The App-thread landing: poll the channel (the frame loop's hook —
+        // the word-index pattern). The first cut polls it on the next
+        // frame's `poll_si5_moveindex_build` call; the status line shows
+        // the build is running.
+        self.si5_move_build_rx = Some(rx);
+        self.status = "Move index: building …".to_string();
+    }
+
+    /// Poll the move-index build's channel (the frame loop's hook — the
+    /// word-index pattern): land the result (the status + the lazy reload
+    /// of the fresh sidecar) when the build finishes.
+    fn poll_si5_moveindex_build(&mut self) {
+        let Some(rx) = self.si5_move_build_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {
+                self.si5_move_build_rx = None;
+                self.status = "Move index built.".to_string();
+                // The lazy reload: the next move-text query loads the
+                // fresh sidecar (the status clears then).
+                self.load_si5_move_index();
+            }
+            Ok(Err(e)) => {
+                self.si5_move_build_rx = None;
+                self.status = format!("Move index build failed: {e}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.si5_move_build_rx = None;
+                self.status =
+                    "Move index build failed: the worker stopped without reporting.".to_string();
+            }
+        }
+    }
+
     // -- The player-search speedup: the sidecar load + the build job --------
 
     /// Load the player-search sidecars (the sorted-name index + the
@@ -8149,8 +8309,13 @@ impl App {
     ///     capped (`SEARCH_LIB_SCAN_CAP`) — an honest "narrow the query"
     ///     status when the cap bites, never a silently-truncated list.
     ///
-    /// A move-text constraint in SI5 mode is refused with an honest error
-    /// (SI5 has NO move-text index — the scope record's candidate).
+    /// A move-text constraint in SI5 mode rides the move-text index
+    /// (night run 2, 2027-01-02 — the user's word): the index's AND-query
+    /// yields the CANDIDATE set (the games whose mainline contains EVERY
+    /// term), and the existing `mainline_contains_moves` matcher verifies
+    /// the ORDER on the candidates' decoded games. A missing / stale sidecar
+    /// is an honest "build one" error (the word-index pattern) — never a
+    /// silent empty result.
     fn run_search(&mut self) {
         self.search_error = None;
         match self.games_source {
@@ -8175,15 +8340,53 @@ impl App {
             self.search_hits.clear();
             return;
         }
-        if !self.search.moves.trim().is_empty() {
-            self.search_error = Some(
-                "The SI5 store has no move-text index — a move-text constraint is \
-                 not composable here (recorded candidate). Use the library mode, \
-                 or leave the moves box empty."
-                    .to_string(),
-            );
-            self.search_hits.clear();
-            return;
+        // The move-text constraint (night run 2): the move-text index
+        // yields the CANDIDATE set; the existing matcher verifies the
+        // order on the candidates. A missing / stale sidecar is an honest
+        // "build one" error (the word-index pattern) — never a silent
+        // empty result. The lazy load mirrors the word-index's.
+        let moves_query = self.search.moves.trim().to_string();
+        if !moves_query.is_empty() {
+            if self.si5_move_index.is_none() {
+                self.load_si5_move_index();
+            }
+            let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            match self.si5_move_index.as_ref() {
+                Some(idx) if !idx.is_stale_for(store_games) => {
+                    let candidates = idx.query(&moves_query, usize::MAX);
+                    // The ORDER verification on the candidates (the
+                    // existing matcher — NO second implementation): each
+                    // candidate's decoded game is loaded + the mainline
+                    // is matched. The candidate set is the cheap half (an
+                    // index lookup); the decode is the expensive half and
+                    // stays here (the same shape the library path runs).
+                    let mut verified: Vec<u64> = Vec::new();
+                    if let Some(store) = self.si5_store.as_mut() {
+                        for gi in candidates {
+                            match store.read_game(gi) {
+                                Ok(decoded) => {
+                                    let game = crate::si5_library::decoded_to_pgn_game(&decoded);
+                                    if mainline_contains_moves(&game, &moves_query) {
+                                        verified.push(gi);
+                                    }
+                                }
+                                Err(_e) => continue, // a corrupt candidate is skipped
+                            }
+                        }
+                    }
+                    self.land_search_hits(verified.into_iter());
+                    return;
+                }
+                _ => {
+                    self.search_error = Some(
+                        self.si5_move_status
+                            .clone()
+                            .unwrap_or_else(|| "The move-text index is unavailable.".to_string()),
+                    );
+                    self.search_hits.clear();
+                    return;
+                }
+            }
         }
         // The year bounds -> the packed-date bounds (the SAME shape the
         // position search's filter spec maps; a malformed year is an error,
@@ -17650,15 +17853,17 @@ mod tests {
             "an empty year range matches nothing"
         );
 
-        // The move-text constraint is REFUSED honestly in SI5 mode (no
-        // move-text index — the recorded candidate).
+        // The move-text constraint WITHOUT a built index is the honest
+        // "build one" error (night run 2 replaced the old refusal — the
+        // index is the user's word; a missing sidecar is never a silent
+        // empty result).
         app.search.year_from.clear();
         app.search.year_to.clear();
         app.search.moves = "e4 e5".to_string();
         app.run_search();
         assert!(
-            app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move-text"),
-            "the SI5 mode refuses the move-text constraint: {:?}",
+            app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move index"),
+            "a missing move index is the honest build-hint error: {:?}",
             app.search_error
         );
         assert!(app.search_hits.is_empty());
@@ -17797,6 +18002,96 @@ mod tests {
         assert_eq!(app.si5_selected_index, Some(1), "game 1 loaded");
         assert!(app.board.is_some());
         assert_eq!(app.games[0].white(), "carol jones");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Night run 2 (2027-01-02, the user's word): the SI5 composed query's
+    /// MOVE-TEXT constraint rides the move-text index — the index's
+    /// AND-query yields the candidate set, the existing
+    /// `mainline_contains_moves` matcher verifies the order. Pinned over
+    /// the synthetic 3-game store (alice e4 e5 / carol d4 d5 / eve e4 c5):
+    /// "e4 e5" -> game 0 only (eve plays e4 c5 — the order check rejects
+    /// her); "e4" -> games 0 + 2; a missing sidecar is the honest
+    /// build-hint error; the hit's click loads through the existing path.
+    #[test]
+    fn search_dialog_si5_move_text_rides_the_index() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "search_dialog_si5_moves");
+        let dir = unique_test_dir("search_dialog_si5_moves");
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"eve\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. e4 c5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The move-text constraint WITHOUT a built index: the honest
+        // build-hint error (never a silent empty result).
+        app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        assert!(
+            app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move index"),
+            "a missing move index is the honest build-hint error: {:?}",
+            app.search_error
+        );
+        assert!(app.search_hits.is_empty());
+
+        // Build the index (the synchronous twin of the menu's worker —
+        // the test path; the production path is the 📂 File menu).
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        crate::si5_moveindex::build(&mut reader, &stem, None, None).expect("build");
+        drop(reader);
+        app.si5_move_index = None; // force the lazy reload
+        app.si5_move_status = None;
+
+        // "e4 e5" -> game 0 ONLY (alice plays e4 e5; eve plays e4 c5 —
+        // the order check rejects her even though she has both terms...
+        // wait: eve plays e4 THEN c5, so "e4 e5" as a subsequence needs
+        // e5 after e4 — eve has no e5, so she is not even a candidate.
+        // The candidate set is "e4" AND "e5" -> game 0 only; the order
+        // check confirms it.)
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(app.search_hits.len(), 1, "e4 e5 -> game 0 only");
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0));
+
+        // "e4" -> games 0 + 2 (alice + eve; carol plays d4).
+        app.search.moves = "e4".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 2, "e4 -> games 0 + 2");
+
+        // "d4 d5" -> game 1 (carol).
+        app.search.moves = "d4 d5".to_string();
+        app.run_search();
+        assert_eq!(app.search_hits.len(), 1, "d4 d5 -> game 1");
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(1));
+
+        // The order check: "e5 e4" (the REVERSE order) matches NOTHING —
+        // no game plays e5 before e4 (alice plays e4 THEN e5; the
+        // subsequence rule is order-sensitive).
+        app.search.moves = "e5 e4".to_string();
+        app.run_search();
+        assert_eq!(
+            app.search_hits.len(),
+            0,
+            "the reverse order matches nothing"
+        );
+
+        // The hit's click loads through the existing path.
+        app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        let hit = app.search_hits[0].clone();
+        app.load_search_hit(&hit);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        assert_eq!(app.si5_selected_index, Some(0), "game 0 loaded");
+        assert!(app.board.is_some());
 
         std::fs::remove_dir_all(&dir).ok();
     }

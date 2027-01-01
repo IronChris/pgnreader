@@ -12,6 +12,7 @@ mod serializer;
 mod si5;
 mod si5_import;
 mod si5_library;
+mod si5_moveindex;
 mod si5_patch;
 mod si5_playeridx;
 mod si5_posindex;
@@ -154,6 +155,34 @@ fn main() -> eframe::Result<()> {
             }
             None => {
                 eprintln!("usage: --build-wordindex <stem> [--full [limit]]");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Headless move-text index build (night run 2, 2027-01-02 — the
+    // user's word): the build over a store's MAINLINE SANs (one decode
+    // pass per game — the wordindex's full-mode pattern; the variations
+    // are NOT indexed, the dialog's rule). Written to the
+    // `<stem>.si5moveindex` sidecar. The store is READ-ONLY (the index is
+    // a separate derived sidecar; the SI5 triple is never touched). No
+    // config is read or written (the stem is the argument) — the isolated
+    // discipline. An optional `<limit>` bounds the games indexed (a
+    // bounded prefix — for tests / a bounded first pass; the sidecar is
+    // keyed to the FULL game count, so a prefix build is a partial index
+    // by design — the full rebuild is the recovery for a complete
+    // answer).
+    //   --build-moveindex <stem> [limit]
+    if let Some(pos) = args.iter().position(|a| a == "--build-moveindex") {
+        let stem = args.get(pos + 1).cloned();
+        let limit = args.get(pos + 2).and_then(|a| a.parse::<u64>().ok());
+        match stem {
+            Some(stem) => {
+                build_moveindex_job(&stem, limit);
+                return Ok(());
+            }
+            None => {
+                eprintln!("usage: --build-moveindex <stem> [limit]");
                 std::process::exit(2);
             }
         }
@@ -655,6 +684,70 @@ fn build_wordindex_job(stem: &str, full: bool, limit: Option<u64>) {
                 idx.built_for_games as f64 / secs.max(1e-9)
             );
             println!("sidecar: {}", si5_wordindex::wordindex_path(stem).display());
+        }
+        Err(e) => {
+            eprintln!("BUILD FAILED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The headless move-text index build (`--build-moveindex <stem>
+/// [limit]`; night run 2, 2027-01-02 — the user's word): the build over
+/// a store's MAINLINE SANs (one decode pass per game — the wordindex's
+/// full-mode pattern; the variations are NOT indexed, the dialog's
+/// rule). Written to the `<stem>.si5moveindex` sidecar. The store is
+/// READ-ONLY (the index is a separate derived sidecar; the SI5 triple is
+/// never touched). Prints the progress + the term/posting counts. A
+/// `<limit>` bounds the games indexed (a bounded prefix — the sidecar is
+/// keyed to the FULL game count, so a prefix build is a partial index by
+/// design; the full rebuild is the recovery). Exit 0 = built, 1 = failed.
+fn build_moveindex_job(stem: &str, limit: Option<u64>) {
+    println!("== pgnreader --build-moveindex ==");
+    println!("stem: {stem}");
+    let mut reader = match si5::Si5Reader::open(stem) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("BUILD FAILED: open {stem}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let n = reader.game_count();
+    println!("games: {n}");
+    if let Some(l) = limit {
+        println!("limit: {l} (a bounded prefix — a PARTIAL index by design)");
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<si5_moveindex::BuildProgress>();
+    // The progress printer on a thread (the build job's pattern).
+    let handle = std::thread::spawn(move || {
+        let mut last = 0u64;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                si5_moveindex::BuildProgress::Tick(done) if done != last => {
+                    println!("  ... {done}/{n} games indexed");
+                    last = done;
+                }
+                si5_moveindex::BuildProgress::Done { .. } => break,
+                _ => {}
+            }
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let result = si5_moveindex::build(&mut reader, stem, Some(tx), limit);
+    let _ = handle.join();
+    match result {
+        Ok(idx) => {
+            let secs = t0.elapsed().as_secs_f64();
+            let postings: u64 = idx.terms.values().map(|v| v.len() as u64).sum();
+            println!(
+                "MOVEINDEX: {} terms, {} postings, built for {} games in {:.1}s => {:.0} games/s",
+                idx.terms.len(),
+                postings,
+                idx.built_for_games,
+                secs,
+                idx.built_for_games as f64 / secs.max(1e-9)
+            );
+            println!("sidecar: {}", si5_moveindex::moveindex_path(stem).display());
         }
         Err(e) => {
             eprintln!("BUILD FAILED: {e}");
