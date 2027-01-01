@@ -1681,7 +1681,11 @@ impl App {
             position_search_hits: Vec::new(),
             position_search_error: None,
             search_open: false,
-            search: SearchDialogState::default(),
+            // Night run 5 (the persisted query state): the dialog's query
+            // state is seeded from the persisted prefs (the user's LAST
+            // query is one Ctrl+F away on the next launch). A MISSING key
+            // falls back to the default (the loader's discipline).
+            search: saved.search_query.clone(),
             search_hits: Vec::new(),
             search_error: None,
             si5_move_index: None,
@@ -3770,6 +3774,7 @@ impl App {
             tree_label_px: self.tree_label_px,
             show_tree_view: self.show_tree_view,
             si5_library_path: self.si5_path.clone(),
+            search_query: self.search.clone(),
         }
     }
 
@@ -11605,6 +11610,15 @@ struct Prefs {
     /// source) — persisted so the corpus reopens on launch. `None` until
     /// "📚 Open SI5 library…" opens one.
     si5_library_path: Option<String>,
+    /// The unified search dialog's query state (night run 5, 2027-01-02 —
+    /// the user's word): persisted so the user's LAST query is one Ctrl+F
+    /// away on the next launch. The CONSTRAINT fields only (the hit list is
+    /// re-derived by re-running the query — persisting it would stale
+    /// against the store/library; the window-open flag is NOT persisted —
+    /// the dialog opens on demand). A MISSING key falls back to the default
+    /// (the existing loader's discipline — an old config file loads
+    /// unchanged).
+    search_query: SearchDialogState,
 }
 
 impl Default for Prefs {
@@ -11630,6 +11644,7 @@ impl Default for Prefs {
             tree_label_px: TREE_LABEL_PX_DEFAULT,
             show_tree_view: false,
             si5_library_path: None,
+            search_query: SearchDialogState::default(),
         }
     }
 }
@@ -11693,6 +11708,38 @@ fn load_prefs_from(path: &Option<std::path::PathBuf>) -> Prefs {
                     } else {
                         Some(v.to_string())
                     };
+                // Night run 5 (the persisted query state): the dialog's
+                // constraint fields — one key=value line each (the
+                // `si5_library_path` pattern). A MISSING key falls back to
+                // the default (the existing loader's discipline — an old
+                // config file loads unchanged). The values are stored RAW
+                // (the query text / the FEN / the moves may carry spaces —
+                // the line is `key=<rest of line>`, so a space is just part
+                // of the value).
+                } else if let Some(v) = line.strip_prefix("search_text=") {
+                    prefs.search_query.text = v.to_string();
+                } else if let Some(v) = line.strip_prefix("search_field=") {
+                    prefs.search_query.field = match v.trim() {
+                        "Event" => crate::si5_library::NameField::Event,
+                        "Site" => crate::si5_library::NameField::Site,
+                        "Round" => crate::si5_library::NameField::Round,
+                        _ => crate::si5_library::NameField::Player,
+                    };
+                } else if let Some(v) = line.strip_prefix("search_word_mode=") {
+                    prefs.search_query.word_mode = v.trim() == "true";
+                } else if let Some(v) = line.strip_prefix("search_result_pick=") {
+                    prefs.search_query.result_pick =
+                        v.trim().parse().unwrap_or(prefs.search_query.result_pick);
+                } else if let Some(v) = line.strip_prefix("search_eco=") {
+                    prefs.search_query.eco = v.to_string();
+                } else if let Some(v) = line.strip_prefix("search_year_from=") {
+                    prefs.search_query.year_from = v.to_string();
+                } else if let Some(v) = line.strip_prefix("search_year_to=") {
+                    prefs.search_query.year_to = v.to_string();
+                } else if let Some(v) = line.strip_prefix("search_moves=") {
+                    prefs.search_query.moves = v.to_string();
+                } else if let Some(v) = line.strip_prefix("search_fen=") {
+                    prefs.search_query.fen = v.to_string();
                 }
             }
         }
@@ -11730,7 +11777,34 @@ fn save_prefs_to(path: &Option<std::path::PathBuf>, prefs: &Prefs) {
     if let Some(p) = &prefs.si5_library_path {
         text += &format!("si5_library_path={}\n", p);
     }
+    // Night run 5 (the persisted query state): the dialog's constraint
+    // fields — one key=value line each (the `si5_library_path` pattern).
+    // The values are stored RAW (the query text / the FEN / the moves may
+    // carry spaces — the line is `key=<rest of line>`, so a space is just
+    // part of the value; the loader reads the rest of the line verbatim).
+    let q = &prefs.search_query;
+    text += &format!("search_text={}\n", q.text);
+    text += &format!("search_field={}\n", search_field_name(q.field));
+    text += &format!("search_word_mode={}\n", q.word_mode);
+    text += &format!("search_result_pick={}\n", q.result_pick);
+    text += &format!("search_eco={}\n", q.eco);
+    text += &format!("search_year_from={}\n", q.year_from);
+    text += &format!("search_year_to={}\n", q.year_to);
+    text += &format!("search_moves={}\n", q.moves);
+    text += &format!("search_fen={}\n", q.fen);
     let _ = std::fs::write(path, text);
+}
+
+/// The name-search field's persisted name (the loader's twin — the
+/// `NameField` enum <-> the string form the config file holds).
+fn search_field_name(field: crate::si5_library::NameField) -> &'static str {
+    use crate::si5_library::NameField;
+    match field {
+        NameField::Player => "Player",
+        NameField::Event => "Event",
+        NameField::Site => "Site",
+        NameField::Round => "Round",
+    }
 }
 
 /// Fill color for a piece of the given side. Merida glyphs are drawn in
@@ -15079,6 +15153,19 @@ mod tests {
             tree_label_px: 11.5,
             show_tree_view: true,
             si5_library_path: Some("/tmp/si5-corpus/lumbras_mega".to_string()),
+            // Night run 5: the persisted query state roundtrips too (the
+            // test's contract is "all fields roundtrip").
+            search_query: SearchDialogState {
+                text: "sicilian".to_string(),
+                field: crate::si5_library::NameField::Site,
+                word_mode: true,
+                result_pick: 3,
+                eco: "B9".to_string(),
+                year_from: "1990".to_string(),
+                year_to: "2000".to_string(),
+                moves: "e4 c5".to_string(),
+                fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".to_string(),
+            },
         };
         save_prefs_to(&cfg, &saved);
         assert_eq!(load_prefs_from(&cfg), saved, "all fields roundtrip");
@@ -18161,12 +18248,14 @@ mod tests {
         press_key(&ctx, &mut app, egui::Key::F, true);
         assert!(app.search_open, "Ctrl+F opens the dialog");
 
-        // The query state is NOT persisted (session-only — the recorded
-        // lean): the prefs file holds no search key.
+        // Night run 5 REVERSED the session-only lean (the user's word): the
+        // query state IS persisted now — the prefs file holds the search
+        // keys (the roundtrip + the reload are pinned by
+        // `search_dialog_query_state_persists_and_reloads`).
         let prefs = std::fs::read_to_string(&cfg).unwrap_or_default();
         assert!(
-            !prefs.contains("search"),
-            "no persisted search field: {prefs}"
+            prefs.contains("search_text="),
+            "the query state persists (night run 5): {prefs}"
         );
 
         std::fs::remove_file(&lib_path).ok();
@@ -18894,5 +18983,110 @@ mod tests {
         );
 
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    // -- NIGHT RUN 5 (2027-01-02, the user's word): THE PERSISTED QUERY
+    // STATE. Test-first: these tests pin the dialog's query-state
+    // persistence (the scope record's leans). They FAIL on the pre-
+    // persistence code (the query state is session-only) and pass once the
+    // persistence lands.
+
+    /// The prefs roundtrip: the dialog's query state persists to the config
+    /// file (the frame-loop's change-detection persist fires), and a NEW
+    /// App over the same config path RESTORES it. The hit list does NOT
+    /// persist (the hits are re-derived by re-running the query).
+    #[test]
+    fn search_dialog_query_state_persists_and_reloads() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "search_dialog_persist");
+        // A library with one game (the dialog's Library-mode render needs
+        // a resolvable library path; the query state is what persists).
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Set the dialog's query state (every constraint field).
+        app.search.text = "caro".to_string();
+        app.search.field = crate::si5_library::NameField::Event;
+        app.search.word_mode = true;
+        app.search.result_pick = 2;
+        app.search.eco = "D4".to_string();
+        app.search.year_from = "1851".to_string();
+        app.search.year_to = "1900".to_string();
+        app.search.moves = "e4 e5".to_string();
+        app.search.fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string();
+
+        // Run a frame — the change-detection persist fires (the query state
+        // differs from the default the App was constructed with).
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // The config file holds the query state (the key=value lines — the
+        // `si5_library_path` pattern). The pre-persistence code writes NO
+        // query keys — this assertion FAILS until the persistence lands.
+        let saved_text = std::fs::read_to_string(&cfg).expect("read config");
+        assert!(
+            saved_text.contains("search_text=caro"),
+            "the query text persists: {saved_text}"
+        );
+        assert!(
+            saved_text.contains("search_year_from=1851")
+                && saved_text.contains("search_year_to=1900"),
+            "the year bounds persist: {saved_text}"
+        );
+        assert!(
+            saved_text.contains("search_moves=e4 e5"),
+            "the move-text constraint persists: {saved_text}"
+        );
+
+        // A NEW App over the same config path RESTORES the query state.
+        let app2 = App::new_with_ctx_isolated(&ctx, vec![], Some(cfg.clone()));
+        assert_eq!(app2.search.text, "caro", "the text reloads");
+        assert_eq!(app2.search.field, crate::si5_library::NameField::Event);
+        assert!(app2.search.word_mode, "the word mode reloads");
+        assert_eq!(app2.search.result_pick, 2);
+        assert_eq!(app2.search.eco, "D4");
+        assert_eq!(app2.search.year_from, "1851");
+        assert_eq!(app2.search.year_to, "1900");
+        assert_eq!(app2.search.moves, "e4 e5");
+        assert_eq!(
+            app2.search.fen,
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+        );
+        // The hit list does NOT persist (the hits are re-derived — the
+        // reload starts with an empty hit list).
+        assert!(
+            app2.search_hits.is_empty(),
+            "the hit list is re-derived, not persisted"
+        );
+
+        std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The old-config compatibility: a config file WITHOUT the query keys
+    /// loads with the DEFAULT query state (the existing loader's discipline
+    /// — a missing key falls back to the default; an old config file loads
+    /// unchanged). The pre-persistence code trivially passes this (there are
+    /// no query keys to miss) — the test pins that the persistence does NOT
+    /// break the old-config path.
+    #[test]
+    fn search_dialog_query_state_old_config_loads_default() {
+        let ctx = egui::Context::default();
+        let (_app, cfg) = test_app(&ctx, "search_dialog_old_config");
+        // Write an OLD-style config (the existing keys, NO query keys).
+        std::fs::write(
+            &cfg,
+            "show_game_list=true\nengine_threads=2\nboard_theme=0\n",
+        )
+        .expect("write old config");
+        // A NEW App over the old config: the query state is the DEFAULT.
+        let app2 = App::new_with_ctx_isolated(&ctx, vec![], Some(cfg.clone()));
+        assert_eq!(
+            app2.search,
+            SearchDialogState::default(),
+            "the old config loads the default query state"
+        );
+        // The existing keys still load (the persistence is additive).
+        assert!(app2.show_game_list);
+        assert_eq!(app2.engine_threads, 2);
     }
 }
