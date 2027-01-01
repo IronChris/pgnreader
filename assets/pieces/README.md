@@ -38,3 +38,47 @@ Gotchas found the hard way (all fixed in the script):
 
 The original CC0 SVG sources (plus their LICENSE), kept for attribution
 and regeneration.
+
+## The piece-set library — CC0/public domain ONLY
+
+**The library rule (user-signed-off 2027-01-01): only license-free
+(CC0 / public-domain) piece sets ship.** No attribution conditions,
+no license notices — the set's folder carries its CC0/public-domain
+statement and nothing else is required.
+
+| set     | author / source                            | license  | output                  |
+|---------|--------------------------------------------|----------|-------------------------|
+| livius  | Martin Sedlák — kmar/chess_svg_piece_sets  | CC0      | `pieces_<wb><role>.png` |
+| rhosgfx | RhosGFX — lichess `public/piece/rhosgfx`   | CC0 1.0  | `rhosgfx_<wb><role>.png` |
+
+The history, all dropped 2027-01-01 by the user's words:
+
+- fantasy + staunton — "eliminate the staunton and fantasy sets, they
+  are looking not good" (eyes-on verdict).
+- firi (CC BY 4.0) + chessnut (Apache 2.0) — "only take licence free
+  pieces" (permissive-but-not-CC0 sets excluded by the rule; the
+  CC BY 4.0 attribution requirement is exactly what the rule removes).
+
+rhosgfx was added at the user's word "add it if it is free" (CC0 1.0 —
+the one genuinely license-free set found; see its PROVENANCE).
+
+A persisted `piece_set` value of any dropped set in an old config falls
+back to Livius (`PieceSet::parse`).
+
+Regenerating (both sets need only cairo via ctypes — no Pillow):
+
+```sh
+python3 assets/pieces/rasterize.py            # all sets
+python3 assets/pieces/rasterize.py rhosgfx    # one set
+```
+
+**Credits:**
+- livius — Martin Sedlák, kmar/chess_svg_piece_sets, **CC0 / public
+  domain**.
+- rhosgfx — **RhosGFX**, https://rhosgfx.itch.io/, **CC0 1.0**
+  (https://creativecommons.org/publicdomain/zero/1.0/) — sourced from
+  lichess `public/piece/rhosgfx` (no attribution required; the credit
+  is recorded in the set's PROVENANCE for provenance only).
+
+Each set's folder carries its license text + a PROVENANCE file with
+the pinned source commit and the credit lines.

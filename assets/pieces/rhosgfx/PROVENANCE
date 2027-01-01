@@ -1,0 +1,23 @@
+rhosgfx piece set — PROVENANCE
+==============================
+
+Source:  lichess `public/piece/rhosgfx/` (12 SVGs: wK wQ wR wB wN wP
+         bK bQ bR bB bN bP)
+Repo:    https://github.com/lichess-org/lila
+Commit:  449e2499feede01e25aac016f89d1cb668ff4fe2  (lila master, fetched
+         2027-01-01; every file verified HTTP 200 at this SHA and
+         byte-identical to the vendored copies)
+Author:  RhosGFX — https://rhosgfx.itch.io/
+License: CC0 1.0 Universal (public domain dedication)
+         lichess COPYING.MD exceptions-table row (verbatim):
+         "public/piece/rhosgfx | [RhosGFX](https://rhosgfx.itch.io/) |
+          [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)"
+         Full license text: LICENSE (this folder).
+
+CC0 1.0 means NO attribution is required — the set is free of any
+licensing condition, which is why it is the one piece-set library entry
+that satisfies pgnreader's "only license-free pieces" rule (user
+signed-off 2027-01-01). The credit line above is recorded for
+provenance, not as a license obligation.
+
+Vendored: 2027-01-01, user's word: "add it if it is free".
