@@ -18006,6 +18006,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Night run 2 (2027-01-02, the user's word): the move-text index's
+    /// tokenizer and the app's matcher produce the SAME tokens — the
+    /// index's candidate set and the matcher's order check agree by
+    /// construction (the module doc's rule; pinned here so a future
+    /// change to either side cannot silently split them).
+    #[test]
+    fn move_index_tokens_agree_with_the_app_matcher() {
+        // The query side: the index's `move_tokens` and the app's
+        // `move_tokens_aligned` (the SAN strings only) must be equal.
+        for q in [
+            "e4 e5",
+            "1. e4 e5",
+            "e4, e5!",
+            "E4 E5",
+            "O-O",
+            "0-0",
+            "o-o",
+            "e4 e5 Nf3 Nc6",
+            "d4 d5 c4 e6",
+            "e8=Q",
+            "12. d4",
+            "",
+            "   ",
+            "Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5",
+        ] {
+            let idx = crate::si5_moveindex::move_tokens(q);
+            let app: Vec<String> = move_tokens_aligned(q).into_iter().map(|(_, s)| s).collect();
+            assert_eq!(idx, app, "the tokenizers disagree on {q:?}");
+        }
+        // The mainline side: a game's mainline SANs, tokenized by the
+        // index's function per SAN, equal the app's matcher's tokens for
+        // the joined mainline (the SAN tokens never span a separator).
+        let game = crate::pgn::parse(OPERA).expect("parse")[0].clone();
+        let per_san: Vec<String> = game
+            .movetext
+            .iter()
+            .flat_map(|m| crate::si5_moveindex::move_tokens(&m.san))
+            .collect();
+        let joined = move_tokens_aligned(&san_movetext_of(&game))
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<String>>();
+        assert_eq!(per_san, joined, "the mainline tokenizations disagree");
+    }
+
     /// Night run 2 (2027-01-02, the user's word): the SI5 composed query's
     /// MOVE-TEXT constraint rides the move-text index — the index's
     /// AND-query yields the candidate set, the existing
