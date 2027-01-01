@@ -631,8 +631,15 @@ struct SearchDialogState {
     year_to: String,
     /// The move-text constraint (the SAN sequence the game's MAINLINE
     /// must contain, in order — the library mode's moves path; SI5 mode
-    /// has NO move-text index and reports that honestly).
+    /// rides the move-text index, night run 2).
     moves: String,
+    /// The POSITION constraint (night run 3 — the FEN the game must
+    /// reach): SI5 mode resolves it through the posindex sidecars
+    /// (the sidecar-first design; a missing sidecar is the honest
+    /// build-hint error — the replay scan stays in the dedicated window);
+    /// library mode through `find_by_position` (the positions table — the
+    /// existing, indexed path). Empty = the constraint is absent.
+    fen: String,
 }
 
 impl Default for SearchDialogState {
@@ -646,6 +653,7 @@ impl Default for SearchDialogState {
             year_from: String::new(),
             year_to: String::new(),
             moves: String::new(),
+            fen: String::new(),
         }
     }
 }
@@ -663,9 +671,16 @@ struct SearchHit {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum SearchHitGame {
     /// The SI5 store's game index (the load goes through the 3a path).
-    Si5(u64),
+    /// The optional ply is the POSITION constraint's hit's ply (night run
+    /// 3): the load is POSITION-VERIFIED (the existing
+    /// `load_and_jump_si5_to_ply`); `None` loads at ply 0 (today's
+    /// behavior — the non-position hits).
+    Si5(u64, Option<u32>),
     /// The library's game id (the load goes through `select_library_game`).
-    Lib(i64),
+    /// The optional ply is the POSITION constraint's hit's ply: the load
+    /// is POSITION-VERIFIED (the existing `load_and_jump_to_position` via
+    /// `position_node_of`); `None` loads at ply 0.
+    Lib(i64, Option<u32>),
 }
 
 /// The move-text constraint matcher: every SAN token of `query` must
@@ -5404,8 +5419,7 @@ impl App {
                     );
                 });
                 // The move-text constraint (the library's moves path; SI5
-                // mode shows the box but the run refuses it honestly — SI5
-                // has no move-text index, the recorded candidate).
+                // mode rides the move-text index — night run 2).
                 ui.horizontal(|ui| {
                     ui.label("Moves (mainline, in order):");
                 });
@@ -5415,6 +5429,35 @@ impl App {
                     .show(ui)
                     .response;
                 if ui.input(|i| i.key_pressed(egui::Key::Enter)) && moves_resp.has_focus() {
+                    do_search = true;
+                }
+                // The POSITION constraint (night run 3 — the FEN the game
+                // must reach): SI5 mode resolves it through the posindex
+                // sidecars (the sidecar-first design); library mode through
+                // `find_by_position` (the positions table). The "Use current
+                // position" button fills the box with the board's FEN (the
+                // existing windows' gesture).
+                ui.horizontal(|ui| {
+                    ui.label("Position (FEN):");
+                    if ui
+                        .small_button("Use current position")
+                        .on_hover_text("Fill the box with the board's current FEN")
+                        .clicked()
+                    {
+                        if let Some(board) = self.board.as_ref() {
+                            self.search.fen = board.fen();
+                        } else {
+                            self.search_error =
+                                Some("No board loaded — open a game first.".to_string());
+                        }
+                    }
+                });
+                let fen_resp = egui::TextEdit::singleline(&mut self.search.fen)
+                    .hint_text("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+                    .desired_width(f32::INFINITY)
+                    .show(ui)
+                    .response;
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && fen_resp.has_focus() {
                     do_search = true;
                 }
                 ui.horizontal(|ui| {
@@ -8344,8 +8387,12 @@ impl App {
         // yields the CANDIDATE set; the existing matcher verifies the
         // order on the candidates. A missing / stale sidecar is an honest
         // "build one" error (the word-index pattern) — never a silent
-        // empty result. The lazy load mirrors the word-index's.
+        // empty result. The lazy load mirrors the word-index's. The
+        // verified set becomes the BASE the intersection below composes
+        // with the name/word base, the index filter AND the position
+        // constraint (night run 3 — the move-text + position compose).
         let moves_query = self.search.moves.trim().to_string();
+        let mut move_verified: Option<Vec<u64>> = None;
         if !moves_query.is_empty() {
             if self.si5_move_index.is_none() {
                 self.load_si5_move_index();
@@ -8374,8 +8421,7 @@ impl App {
                             }
                         }
                     }
-                    self.land_search_hits(verified.into_iter());
-                    return;
+                    move_verified = Some(verified);
                 }
                 _ => {
                     self.search_error = Some(
@@ -8489,25 +8535,116 @@ impl App {
             };
             Some(hits)
         };
-        // The INTERSECTION: the base set ∩ the index filter (the filter
-        // alone when the text is empty). The existing `matching_indices`
-        // scan yields the filter's set; the base set (the name/word hits —
-        // sorted by construction) is probed with a binary search. One pass,
+        // The move-text verified set (night run 2) INTERSECT the name/word
+        // base (night run 3 — the move-text + name/word compose): the
+        // move-text verified set is already sorted (the index's order);
+        // the name/word base is sorted by construction — a merge-intersect.
+        let base: Option<Vec<u64>> = match (base, move_verified) {
+            (Some(mut b), Some(mv)) => {
+                b.retain(|n| mv.binary_search(n).is_ok());
+                Some(b)
+            }
+            (Some(b), None) => Some(b),
+            (None, Some(mv)) => Some(mv),
+            (None, None) => None,
+        };
+        // The POSITION constraint (night run 3 — the posindex sidecar-first
+        // design): the position hits resolve through the FRESH sidecars the
+        // store has (the "all" + the ECO-named ones the build job makes);
+        // a hit is a (game, ply). NO fresh sidecar -> the honest build-hint
+        // error (the replay scan stays in the dedicated window — the dialog
+        // NEVER blocks on minutes). The position side is the CHEAP half (the
+        // sidecar's binary search).
+        let fen = self.search.fen.trim().to_string();
+        let pos_hits: Option<Vec<(u64, u32)>> = if fen.is_empty() {
+            None
+        } else {
+            let Some(query) = crate::si5_position::PositionQuery::new(&fen) else {
+                self.search_error = Some(
+                    "The position FEN does not parse / lacks the identity fields.".to_string(),
+                );
+                self.search_hits.clear();
+                return;
+            };
+            let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+            // The sidecar names to try: "all" first (the common subset),
+            // then the ECO-named ones (the build job's naming). The FIRST
+            // FRESH sidecar that has the key answers; a sidecar that is
+            // absent or stale is skipped (the sidecar-first design — the
+            // replay scan is NOT the dialog's path).
+            let mut names = vec!["all".to_string()];
+            if let Some(eco) = filter.eco_prefix.as_deref() {
+                if !eco.is_empty() {
+                    names.push(eco.to_lowercase());
+                }
+            }
+            let mut found: Option<Vec<(u64, u32)>> = None;
+            if let Some(stem) = self.si5_path.clone() {
+                for name in &names {
+                    let path = crate::si5_posindex::posindex_path(&stem, name);
+                    if let Ok(idx) = crate::si5_posindex::PosIndex::load(&path) {
+                        if idx.is_stale_for(store_games) {
+                            continue;
+                        }
+                        let hits = idx.query(query.key());
+                        if !hits.is_empty() {
+                            found = Some(hits);
+                            break;
+                        }
+                    }
+                }
+            }
+            match found {
+                Some(hits) => Some(hits),
+                None => {
+                    self.search_error = Some(
+                        "No fresh position index covers this position — build one \
+                         (📂 File → 📦 Build position index…); the replay scan stays \
+                         in the dedicated Position search window (the dialog never \
+                         blocks on minutes)."
+                            .to_string(),
+                    );
+                    self.search_hits.clear();
+                    return;
+                }
+            }
+        };
+        // The INTERSECTION: the base set ∩ the index filter ∩ the position
+        // hits. The existing `matching_indices` scan yields the filter's
+        // set; the base set (the name/word hits — sorted by construction)
+        // and the position hits are probed with a binary search. One pass,
         // index-only (no blob reads) — seconds at corpus scale.
         let mut hits: Vec<u64> = Vec::new();
         if let Some(store) = self.si5_store.as_mut() {
             let filtered = store.matching_indices(&filter);
-            match &base {
-                Some(base) => {
-                    hits = filtered
-                        .into_iter()
-                        .filter(|n| base.binary_search(n).is_ok())
-                        .collect();
-                }
-                None => hits = filtered,
-            }
+            // The position hits' game set (sorted, for the binary search).
+            let pos_games: Option<Vec<u64>> = pos_hits.as_ref().map(|hits| {
+                let mut g: Vec<u64> = hits.iter().map(|(g, _)| *g).collect();
+                g.sort_unstable();
+                g.dedup();
+                g
+            });
+            hits = filtered
+                .into_iter()
+                .filter(|n| base.as_ref().is_none_or(|b| b.binary_search(n).is_ok()))
+                .filter(|n| {
+                    pos_games
+                        .as_ref()
+                        .is_none_or(|pg| pg.binary_search(n).is_ok())
+                })
+                .collect();
         }
-        self.land_search_hits(hits.into_iter());
+        // The position hits carry their ply (the position-verified jump):
+        // a game the position constraint matched loads at its earliest
+        // matched ply; a non-position hit loads at ply 0.
+        let ply_by_game: std::collections::HashMap<u64, u32> = pos_hits
+            .unwrap_or_default()
+            .into_iter()
+            .fold(std::collections::HashMap::new(), |mut m, (g, ply)| {
+                m.entry(g).and_modify(|e| *e = (*e).min(ply)).or_insert(ply);
+                m
+            });
+        self.land_search_hits_with_ply(hits.into_iter(), &ply_by_game);
     }
 
     /// The Library composed query (see [`Self::run_search`]).
@@ -8557,6 +8694,24 @@ impl App {
             offset: 0,
         };
         let moves = self.search.moves.trim().to_string();
+        let fen = self.search.fen.trim().to_string();
+        // The POSITION constraint (night run 3 — the library's positions
+        // table): `find_by_position` (the existing, indexed path) yields
+        // the (game, ply) hits; the game-id set is the constraint's half.
+        // A bad FEN is an error (never a silently-ignored constraint).
+        let pos_games: Option<std::collections::HashSet<i64>> = if fen.is_empty() {
+            None
+        } else {
+            let hits = match lib.find_by_position(&fen) {
+                Ok(hits) => hits,
+                Err(e) => {
+                    self.search_error = Some(e);
+                    self.search_hits.clear();
+                    return;
+                }
+            };
+            Some(hits.into_iter().map(|h| h.game_id).collect())
+        };
         let rows = match lib.list(&filter) {
             Ok(rows) => rows,
             Err(e) => {
@@ -8572,13 +8727,23 @@ impl App {
         // half): when the cap bites, the hit list is the scanned prefix's
         // matches and the error says so honestly — never a silently
         // truncated list (the recorded lean: the cap keeps the dialog's
-        // latency predictable at MEGA scale).
+        // latency predictable at MEGA scale). The position constraint
+        // (night run 3) narrows the candidate rows FIRST (the cheap half —
+        // an indexed set membership), so the move-text scan only loads the
+        // games the position constraint already matched.
         let mut hits: Vec<crate::library::GameRow> = Vec::new();
         let mut capped = false;
         for row in &rows {
             if hits.len() >= SEARCH_LIB_SCAN_CAP {
                 capped = true;
                 break;
+            }
+            // The position constraint: the row's game must be in the
+            // position hits' set (the cheap indexed half).
+            if let Some(pg) = &pos_games {
+                if !pg.contains(&row.id) {
+                    continue;
+                }
             }
             if moves.is_empty() {
                 hits.push(row.clone());
@@ -8597,29 +8762,54 @@ impl App {
                  narrow the query (name / result / year) to see the rest."
             ));
         }
+        // The position hits' ply (the position-verified jump — night run
+        // 3): a game the position constraint matched loads at its earliest
+        // matched ply; a non-position hit loads at ply 0.
+        let ply_by_id: std::collections::HashMap<i64, u32> = if fen.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            lib.find_by_position(&fen)
+                .unwrap_or_default()
+                .into_iter()
+                .fold(std::collections::HashMap::new(), |mut m, h| {
+                    // The library's PositionHit.ply is i64 (the positions
+                    // table's column); the dialog's jump carries u32 — the
+                    // cast is safe (a ply is never negative; the column
+                    // holds the replay's ply counts).
+                    let ply = h.ply.max(0) as u32;
+                    m.entry(h.game_id)
+                        .and_modify(|e| *e = (*e).min(ply))
+                        .or_insert(ply);
+                    m
+                })
+        };
         self.search_hits = hits
             .into_iter()
-            .map(|row| SearchHit {
-                label: format!(
-                    "{}. {} – {} {}",
-                    row.id,
-                    trunc(&row.white, 24),
-                    trunc(&row.black, 24),
-                    row.result
-                ),
-                hover: format!(
-                    "{} vs {}\n{}{}{}",
-                    row.white,
-                    row.black,
-                    if row.event.is_empty() {
-                        "?"
-                    } else {
-                        &row.event
-                    },
-                    row.date_sort.as_deref().unwrap_or(""),
-                    row.ec0.as_deref().unwrap_or(""),
-                ),
-                game: SearchHitGame::Lib(row.id),
+            .map(|row| {
+                let ply = ply_by_id.get(&row.id).copied();
+                SearchHit {
+                    label: format!(
+                        "{}. {} – {} {}{}",
+                        row.id,
+                        trunc(&row.white, 24),
+                        trunc(&row.black, 24),
+                        row.result,
+                        ply.map(|p| format!("  (ply {p})")).unwrap_or_default()
+                    ),
+                    hover: format!(
+                        "{} vs {}\n{}{}{}",
+                        row.white,
+                        row.black,
+                        if row.event.is_empty() {
+                            "?"
+                        } else {
+                            &row.event
+                        },
+                        row.date_sort.as_deref().unwrap_or(""),
+                        row.ec0.as_deref().unwrap_or(""),
+                    ),
+                    game: SearchHitGame::Lib(row.id, ply),
+                }
             })
             .collect();
         let n = self.search_hits.len();
@@ -8628,8 +8818,16 @@ impl App {
 
     /// Land a composed SI5 query's hits (the store indices -> the rows +
     /// the labels; the SAME row resolution the position search's finish
-    /// path runs — a row that fails to resolve renders as "?").
-    fn land_search_hits(&mut self, indices: impl Iterator<Item = u64>) {
+    /// path runs — a row that fails to resolve renders as "?"). The
+    /// optional `ply_by_game` carries the POSITION constraint's hits' ply
+    /// (night run 3): a game in the map loads POSITION-VERIFIED at its
+    /// earliest matched ply; a game absent from it loads at ply 0 (today's
+    /// behavior — the non-position hits).
+    fn land_search_hits_with_ply(
+        &mut self,
+        indices: impl Iterator<Item = u64>,
+        ply_by_game: &std::collections::HashMap<u64, u32>,
+    ) {
         let mut hits = Vec::new();
         if let Some(store) = self.si5_store.as_mut() {
             for i in indices {
@@ -8647,13 +8845,15 @@ impl App {
                     has_comments: false,
                     has_variations: false,
                 });
+                let ply = ply_by_game.get(&row.index).copied();
                 hits.push(SearchHit {
                     label: format!(
-                        "{}. {} – {} {}",
+                        "{}. {} – {} {}{}",
                         row.index,
                         trunc(&row.white, 22),
                         trunc(&row.black, 22),
-                        row.result
+                        row.result,
+                        ply.map(|p| format!("  (ply {p})")).unwrap_or_default()
                     ),
                     hover: format!(
                         "{} vs {}\n{} · {} · {}{}",
@@ -8664,7 +8864,7 @@ impl App {
                         row.date.as_deref().unwrap_or("????"),
                         row.eco.as_deref().unwrap_or(""),
                     ),
-                    game: SearchHitGame::Si5(row.index),
+                    game: SearchHitGame::Si5(row.index, ply),
                 });
             }
         }
@@ -8676,12 +8876,22 @@ impl App {
     /// Load a composed-query hit onto the board (the dialog's click path —
     /// the EXISTING load paths, no new board path): an SI5 hit goes through
     /// the 3a read + `rebuild_board` (the `select_si5_game` body), a
-    /// library hit through `select_library_game` (by row index in the
-    /// CURRENT window — the hit list re-runs the query when the window
-    /// moved, so the row is resolved fresh).
+    /// library hit through the stored-PGN parse + `rebuild_board` (the
+    /// `select_library_game` body). The POSITION constraint's hit (night
+    /// run 3 — the optional ply) is POSITION-VERIFIED: the SI5 hit routes
+    /// through `load_and_jump_si5_to_ply` (the existing position-verified
+    /// jump), the library hit through `load_and_jump_to_position` (the
+    /// existing `position_node_of` jump). A non-position hit loads at
+    /// ply 0 (today's behavior).
     fn load_search_hit(&mut self, hit: &SearchHit) {
         match hit.game {
-            SearchHitGame::Si5(gi) => {
+            SearchHitGame::Si5(gi, Some(ply)) => {
+                // The position-verified jump (the existing path — the FEN
+                // rides along so the jump is verified, not ply-based).
+                let fen = self.search.fen.trim().to_string();
+                self.load_and_jump_si5_to_ply(gi, ply, &fen);
+            }
+            SearchHitGame::Si5(gi, None) => {
                 let Some(store) = self.si5_store.as_mut() else {
                     self.load_error = Some("Search: no SI5 store open.".to_string());
                     return;
@@ -8701,7 +8911,13 @@ impl App {
                     }
                 }
             }
-            SearchHitGame::Lib(id) => {
+            SearchHitGame::Lib(id, Some(_ply)) => {
+                // The position-verified jump (the existing path — the FEN
+                // rides along; `position_node_of` finds the node).
+                let fen = self.search.fen.trim().to_string();
+                self.load_and_jump_to_position(id, &fen);
+            }
+            SearchHitGame::Lib(id, None) => {
                 // The library hit: load the game by id through the SAME
                 // path `select_library_game` runs (the stored PGN parsed
                 // once, the board rebuilt) — the panel's window is NOT
@@ -17835,7 +18051,7 @@ mod tests {
         app.search.result_pick = 1; // 1-0
         app.run_search();
         assert_eq!(app.search_hits.len(), 1, "smith ∩ 1-0 -> game 0");
-        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0));
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0, None));
 
         // The YEAR range: 2026.01.02..=2026.01.03 with NO text -> games 1 + 2.
         app.search.text.clear();
@@ -17934,7 +18150,7 @@ mod tests {
         app.search.moves = "e4 e5".to_string();
         app.run_search();
         assert_eq!(app.search_hits.len(), 1, "the move text narrows to alice");
-        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(1));
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(1, None));
 
         // The year range: 2021 -> bob only.
         app.search.moves.clear();
@@ -17942,7 +18158,7 @@ mod tests {
         app.search.year_to = "2021".to_string();
         app.run_search();
         assert_eq!(app.search_hits.len(), 1, "the year 2021 narrows to bob");
-        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(2));
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(2, None));
 
         // The result constraint: 0-1 -> bob.
         app.search.year_from.clear();
@@ -18105,7 +18321,7 @@ mod tests {
         app.run_search();
         assert!(app.search_error.is_none(), "{:?}", app.search_error);
         assert_eq!(app.search_hits.len(), 1, "e4 e5 -> game 0 only");
-        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0));
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(0, None));
 
         // "e4" -> games 0 + 2 (alice + eve; carol plays d4).
         app.search.moves = "e4".to_string();
@@ -18116,7 +18332,7 @@ mod tests {
         app.search.moves = "d4 d5".to_string();
         app.run_search();
         assert_eq!(app.search_hits.len(), 1, "d4 d5 -> game 1");
-        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(1));
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Si5(1, None));
 
         // The order check: "e5 e4" (the REVERSE order) matches NOTHING —
         // no game plays e5 before e4 (alice plays e4 THEN e5; the
@@ -18139,5 +18355,194 @@ mod tests {
         assert!(app.board.is_some());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Night run 3 (2027-01-02, the user's "continue"): the POSITION
+    /// constraint in the SI5 composed query rides the posindex sidecar
+    /// (the sidecar-first design). Pinned over the synthetic 3-game store
+    /// (alice e4 e5 / carol d4 d5 / eve e4 c5) + a built "all" sidecar:
+    /// the position constraint's hits are position-verified (the ply
+    /// rides), a missing sidecar is the honest build-hint error (never a
+    /// replay scan), and the position + name constraints compose.
+    #[test]
+    fn search_dialog_si5_position_rides_the_posindex() {
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "search_dialog_si5_pos");
+        let dir = unique_test_dir("search_dialog_si5_pos");
+        let text = "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n\
+                    [Event \"B\"]\n[Site \"S\"]\n[Date \"2026.01.02\"]\n[Round \"-\"]\n\
+                    [White \"carol\"]\n[Black \"dave\"]\n[Result \"0-1\"]\n\n1. d4 d5 0-1\n\n\
+                    [Event \"C\"]\n[Site \"S\"]\n[Date \"2026.01.03\"]\n[Round \"-\"]\n\
+                    [White \"eve\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n1. e4 c5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        app.import_to_si5_sync(&pgn.to_string_lossy(), &stem);
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // The position constraint WITHOUT a built sidecar: the honest
+        // build-hint error (the replay scan stays in the dedicated window —
+        // the dialog never blocks on minutes).
+        app.search.fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string();
+        app.run_search();
+        assert!(
+            app.search_error.is_some()
+                && app
+                    .search_error
+                    .as_ref()
+                    .unwrap()
+                    .contains("position index"),
+            "a missing sidecar is the honest build-hint error: {:?}",
+            app.search_error
+        );
+        assert!(app.search_hits.is_empty());
+
+        // Build the "all" sidecar (the synchronous twin of the menu's
+        // worker — the test path; the production path is the 📂 File menu).
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        let total = reader.game_count();
+        let indices: Vec<u64> = (0..total).collect();
+        let idx = crate::si5_posindex::build_posindex(
+            &mut reader,
+            total,
+            &crate::si5_library::Si5Filter::default(),
+            &indices,
+            None,
+            0,
+        )
+        .expect("build posindex");
+        let path = crate::si5_posindex::posindex_path(&stem, "all");
+        idx.save(&path).expect("save posindex");
+        drop(reader);
+
+        // The position constraint WITH the sidecar: the position after 1.e4
+        // (game 0 reaches it at ply 1; game 2 also plays e4 — the sidecar
+        // stores EVERY position the game reaches, so game 2 reaches it too
+        // at its own ply). The hits are position-verified (the ply rides).
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert!(
+            !app.search_hits.is_empty(),
+            "the position constraint finds the games that reach it"
+        );
+        for hit in &app.search_hits {
+            match hit.game {
+                SearchHitGame::Si5(_, Some(ply)) => assert!(ply >= 1, "the ply rides"),
+                other => panic!("a position hit must carry its ply: {other:?}"),
+            }
+        }
+
+        // The position + name composition: "alice" ∩ the position -> the
+        // games that are BOTH alice AND reach the position.
+        app.search.text = "alice".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert!(
+            app.search_hits
+                .iter()
+                .all(|h| matches!(h.game, SearchHitGame::Si5(0, _))),
+            "alice ∩ the position -> game 0 only"
+        );
+
+        // The position-verified jump: the hit's click loads the game AND
+        // the board lands on the queried position (the existing jump —
+        // `load_and_jump_si5_to_ply`).
+        app.search.text.clear();
+        app.run_search();
+        let hit = app.search_hits[0].clone();
+        app.load_search_hit(&hit);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        let board_fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert!(
+            board_fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
+            "the board is at the queried position: {board_fen}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Night run 3: the POSITION constraint in the LIBRARY composed query
+    /// rides `find_by_position` (the positions table — the existing,
+    /// indexed path). Pinned over the synthetic 3-game library: the
+    /// position constraint's hits are position-verified (the ply rides),
+    /// the position + move-text constraints compose, and the hit's click
+    /// is POSITION-VERIFIED (the existing `load_and_jump_to_position`).
+    #[test]
+    fn search_dialog_library_position_rides_find_by_position() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "search_dialog_library_pos");
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+
+        // Three games: alice (e4 e5), carol (d4 d5), eve (e4 c5).
+        let mk = |white: &str, black: &str, result: &str, moves: &str| {
+            format!(
+                "[Event \"F\"]\n[White \"{white}\"]\n[Black \"{black}\"]\n[Result \"{result}\"]\n\
+                 [Date \"2020.05.05\"]\n[ECO \"D00\"]\n\n{moves} {result}\n"
+            )
+        };
+        let g1 = mk("alice", "bob", "1-0", "1. e4 e5");
+        let g2 = mk("carol", "dave", "0-1", "1. d4 d5");
+        let g3 = mk("eve", "frank", "1-0", "1. e4 c5");
+        app.load_text(&g1);
+        app.save_current_to_library();
+        app.load_text(&g2);
+        app.save_current_to_library();
+        app.load_text(&g3);
+        app.save_current_to_library();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        // The positions index is part of the library schema — run the index
+        // job so `find_by_position` answers (the import/indexing split).
+        app.index_library_sync();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        app.set_games_source(GamesSource::Library);
+
+        // The position constraint: the position after 1.e4 (games 0 + 2
+        // reach it; game 1 plays d4).
+        app.search.fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(
+            app.search_hits.len(),
+            2,
+            "the position narrows to games 0 + 2"
+        );
+        for hit in &app.search_hits {
+            match hit.game {
+                SearchHitGame::Lib(_, Some(ply)) => assert!(ply >= 1, "the ply rides"),
+                other => panic!("a position hit must carry its ply: {other:?}"),
+            }
+        }
+
+        // The position + move-text composition: "e4 e5" ∩ the position ->
+        // game 0 only (eve plays e4 c5 — the move-text rejects her).
+        app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        assert!(app.search_error.is_none(), "{:?}", app.search_error);
+        assert_eq!(
+            app.search_hits.len(),
+            1,
+            "the position ∩ the move text -> game 0"
+        );
+        assert_eq!(app.search_hits[0].game, SearchHitGame::Lib(1, Some(1)));
+
+        // The position-verified jump: the hit's click loads the game AND
+        // the board lands on the queried position (the existing jump —
+        // `load_and_jump_to_position` via `position_node_of`).
+        app.search.moves.clear();
+        app.run_search();
+        let hit = app.search_hits[0].clone();
+        app.load_search_hit(&hit);
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        let board_fen = app.board.as_ref().map(|b| b.fen()).expect("board loaded");
+        assert!(
+            board_fen.starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b"),
+            "the board is at the queried position: {board_fen}"
+        );
+
+        std::fs::remove_file(&lib_path).ok();
     }
 }
