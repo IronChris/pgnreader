@@ -169,10 +169,11 @@ runs in CI on every push.
   here uses a reader thread plus a small `stop → isready → readyok →
   position/go` state machine, so evaluations always belong to the
   position last requested.
-- **Pieces: rasterized Livius SVGs** (CC0 / public domain, Martin
-  Sedlák — attribution in `assets/pieces/`) with a Unicode-glyph
-  fallback (system font with U+2654–265F coverage, then letter pieces)
-  — egui's bundled font has no chess coverage.
+- **Pieces: a CC0 piece-set library** (livius — Martin Sedlák; rhosgfx —
+  RhosGFX; arifantasy — ari; all CC0 / public domain, attribution in
+  `assets/pieces/`) with a Unicode-glyph fallback (system font with
+  U+2654–265F coverage, then letter pieces) — egui's bundled font has no
+  chess coverage.
 - **Library: SQLite container over PGN, not a database of moves.**
   Every game round-trips byte-faithfully, so nothing imported is ever
   lossy and the file stays diffable/exportable. The trainer's schedule
@@ -183,6 +184,6 @@ runs in CI on every push.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). The bundled piece images (the Livius set
-by Martin Sedlák) are CC0 / public domain; attribution in
+MIT — see [LICENSE](LICENSE). The bundled piece images (the livius,
+rhosgfx and arifantasy sets) are CC0 / public domain; attribution in
 `assets/pieces/`.

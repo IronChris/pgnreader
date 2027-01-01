@@ -50,6 +50,7 @@ statement and nothing else is required.
 |---------|--------------------------------------------|----------|-------------------------|
 | livius  | Martin Sedlák — kmar/chess_svg_piece_sets  | CC0      | `pieces_<wb><role>.png` |
 | rhosgfx | RhosGFX — lichess `public/piece/rhosgfx`   | CC0 1.0  | `rhosgfx_<wb><role>.png` |
+| arifantasy | ari — github.com/arifantasy/chess-pieces | CC0 1.0  | `arifantasy_<wb><role>.png` |
 
 The history, all dropped 2027-01-01 by the user's words:
 
@@ -62,6 +63,12 @@ The history, all dropped 2027-01-01 by the user's words:
 rhosgfx was added at the user's word "add it if it is free" (CC0 1.0 —
 the one genuinely license-free set found; see its PROVENANCE).
 
+arifantasy was added after a fresh CC0 upstream sweep (the license gate
+read clean before any file landed — the repo's LICENSE.txt is
+byte-identical to the canonical CC0 1.0 legal code; see its PROVENANCE
+for the pinned commit + the per-file sha256). The set is the author's
+angular "spider pieces" design ("Designed in Figma").
+
 A persisted `piece_set` value of any dropped set in an old config falls
 back to Livius (`PieceSet::parse`).
 
@@ -70,6 +77,7 @@ Regenerating (both sets need only cairo via ctypes — no Pillow):
 ```sh
 python3 assets/pieces/rasterize.py            # all sets
 python3 assets/pieces/rasterize.py rhosgfx    # one set
+python3 assets/pieces/rasterize.py arifantasy # one set
 ```
 
 **Credits:**
@@ -79,6 +87,11 @@ python3 assets/pieces/rasterize.py rhosgfx    # one set
   (https://creativecommons.org/publicdomain/zero/1.0/) — sourced from
   lichess `public/piece/rhosgfx` (no attribution required; the credit
   is recorded in the set's PROVENANCE for provenance only).
+- arifantasy — **ari** (sungzozo@naver.com),
+  github.com/arifantasy/chess-pieces, **CC0 1.0** — the angular "spider
+  pieces" set, "Designed in Figma" (no attribution required; the credit
+  + the pinned commit + the per-file sha256 are recorded in the set's
+  PROVENANCE for provenance only).
 
 Each set's folder carries its license text + a PROVENANCE file with
 the pinned source commit and the credit lines.
