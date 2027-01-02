@@ -912,6 +912,12 @@ pub struct App {
     /// grew since the build) or a missing index (build one first). The
     /// filter row shows it + offers a rebuild.
     si5_word_status: Option<String>,
+    /// The word-index LOAD worker's result channel (axis 3.2 — the
+    /// worker index loads: the 396 MB sidecar loads on a WORKER thread so
+    /// the first query never blocks the UI; the build-job pattern — own
+    /// thread, own channel, the frame-loop poll). `None` when no load runs.
+    si5_wordindex_load_rx:
+        Option<std::sync::mpsc::Receiver<Result<Option<crate::si5_wordindex::WordIndex>, String>>>,
     /// The loaded player-search sidecars (the player-search speedup,
     /// commit 3): the sorted-name index + the player->games posting list,
     /// loaded LAZILY when a name search runs (`None` = not loaded / no
@@ -1069,6 +1075,11 @@ pub struct App {
     /// dialog shows it + the 📂 File menu offers the build (the
     /// word-index pattern, mirrored).
     si5_move_status: Option<String>,
+    /// The move-index LOAD worker's result channel (axis 3.2 — the 2.34 GB
+    /// sidecar loads on a WORKER thread; the word-index load's pattern,
+    /// mirrored). `None` when no load runs.
+    si5_moveload_rx:
+        Option<std::sync::mpsc::Receiver<Result<Option<crate::si5_moveindex::MoveIndex>, String>>>,
     /// The move-index build job's result channel (night run 2 — the
     /// word-index build's pattern: own thread, own channel, the
     /// frame-loop poll). `None` when no build runs.
@@ -1632,6 +1643,7 @@ impl App {
             si5_word_mode: false,
             si5_word_index: None,
             si5_word_status: None,
+            si5_wordindex_load_rx: None,
             si5_player_sidecars: None,
             si5_field_sidecars: None,
             si5_field_sidecars_loaded: false,
@@ -1735,6 +1747,7 @@ impl App {
             search_error: None,
             si5_move_index: None,
             si5_move_status: None,
+            si5_moveload_rx: None,
             si5_move_build_rx: None,
             position_jump_pending: None,
             play_dialog_side: Color::White,
@@ -3886,6 +3899,14 @@ impl App {
         // pattern); the landing reloads the fresh sidecar lazily.
         if self.si5_move_build_rx.is_some() {
             self.poll_si5_moveindex_build();
+            ctx.request_repaint();
+        }
+        // The index-LOAD workers (axis 3.2 — the worker index loads): poll
+        // the word / move sidecar load channels every frame while a load
+        // runs (the build jobs' pattern); the landing applies the staleness
+        // + status discipline and repaints so the query path sees it.
+        if self.si5_wordindex_load_rx.is_some() || self.si5_moveload_rx.is_some() {
+            self.poll_si5_index_loads();
             ctx.request_repaint();
         }
         // The SI5 position-sidecar build's progress (the sidecar, commit 3):
@@ -6755,7 +6776,10 @@ impl App {
                     {
                         self.si5_word_mode = !self.si5_word_mode;
                         if self.si5_word_mode {
-                            self.load_si5_word_index();
+                            // Axis 3.2: the worker load (the 396 MB read
+                            // never blocks the UI — the status line shows
+                            // "Loading the word index …" until it lands).
+                            self.ensure_si5_word_index();
                         }
                         self.si5_rows_offset = 0;
                         self.refresh_si5_rows();
@@ -7507,6 +7531,161 @@ impl App {
             Err(e) => {
                 self.si5_move_index = None;
                 self.si5_move_status = Some(format!("Move index unreadable: {e} — rebuild it."));
+            }
+        }
+    }
+
+    // -- AXIS 3.2: the worker index loads (the word + move sidecars load on
+    // a worker thread — the first query never blocks the UI on the read) --
+
+    /// Ensure the word-search index is available (axis 3.2 — the worker
+    /// index loads): when it is not loaded AND no load worker runs, kick a
+    /// WORKER thread to read the 396 MB sidecar (the build-job pattern —
+    /// own thread, own channel, the frame-loop poll `poll_si5_index_loads`)
+    /// and report "Loading the word index …". The query path treats a
+    /// not-yet-loaded index as "loading" (the status line shows it; the
+    /// result lands on a later frame — the UI never freezes on the read).
+    /// The sync `load_si5_word_index` stays as the test/build twin (the
+    /// build completions reload synchronously — the file is hot in the OS
+    /// page cache right after a build).
+    fn ensure_si5_word_index(&mut self) {
+        if self.si5_word_index.is_some() || self.si5_wordindex_load_rx.is_some() {
+            return;
+        }
+        let Some(stem) = self.si5_path.clone() else {
+            self.si5_word_index = None;
+            self.si5_word_status = Some("No SI5 store open.".to_string());
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::si5_wordindex::WordIndex::load(&stem)
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(_) => Err("the word-index loader panicked.".to_string()),
+            };
+            let _ = tx.send(out);
+        });
+        self.si5_wordindex_load_rx = Some(rx);
+        self.si5_word_status = Some("Loading the word index …".to_string());
+    }
+
+    /// Ensure the move-text index is available (axis 3.2 — the worker
+    /// index loads, the word-index load's pattern mirrored): the 2.34 GB
+    /// sidecar loads on a WORKER thread; the status reports "Loading the
+    /// move index …" until the result lands (`poll_si5_index_loads`).
+    fn ensure_si5_move_index(&mut self) {
+        if self.si5_move_index.is_some() || self.si5_moveload_rx.is_some() {
+            return;
+        }
+        let Some(stem) = self.si5_path.clone() else {
+            self.si5_move_index = None;
+            self.si5_move_status = Some("No SI5 store open.".to_string());
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::si5_moveindex::MoveIndex::load(&stem)
+            }));
+            let out = match result {
+                Ok(r) => r,
+                Err(_) => Err("the move-index loader panicked.".to_string()),
+            };
+            let _ = tx.send(out);
+        });
+        self.si5_moveload_rx = Some(rx);
+        self.si5_move_status = Some("Loading the move index …".to_string());
+    }
+
+    /// Poll the index-LOAD workers' channels (axis 3.2 — the frame loop
+    /// calls it every frame while a load runs; the build jobs' poll
+    /// pattern). A landed result applies the SAME staleness/status
+    /// discipline as the sync loads: a fresh index lands + the status
+    /// clears; a stale index lands + the status offers the rebuild; an
+    /// absent sidecar / a read error lands the honest build-hint / error
+    /// status (never a silent empty result).
+    fn poll_si5_index_loads(&mut self) {
+        // The word-index load.
+        if let Some(rx) = self.si5_wordindex_load_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(Some(idx))) => {
+                    let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+                    if idx.is_stale_for(games) {
+                        self.si5_word_status = Some(format!(
+                            "Word index is STALE (built for {} games, the store holds {}) — rebuild it.",
+                            idx.built_for_games, games
+                        ));
+                    } else {
+                        self.si5_word_status = None;
+                    }
+                    self.si5_word_index = Some(idx);
+                    self.si5_wordindex_load_rx = None;
+                }
+                Ok(Ok(None)) => {
+                    self.si5_word_index = None;
+                    self.si5_word_status = Some(
+                        "No word index yet — build one (📂 File → 🔤 Build word index…)."
+                            .to_string(),
+                    );
+                    self.si5_wordindex_load_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.si5_word_index = None;
+                    self.si5_word_status =
+                        Some(format!("Word index unreadable: {e} — rebuild it."));
+                    self.si5_wordindex_load_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.si5_word_index = None;
+                    self.si5_word_status = Some(
+                        "Word index load failed: the worker stopped without reporting.".to_string(),
+                    );
+                    self.si5_wordindex_load_rx = None;
+                }
+            }
+        }
+        // The move-index load.
+        if let Some(rx) = self.si5_moveload_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(Some(idx))) => {
+                    let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+                    if idx.is_stale_for(games) {
+                        self.si5_move_status = Some(format!(
+                            "Move index is STALE (built for {} games, the store holds {}) — rebuild it.",
+                            idx.built_for_games, games
+                        ));
+                    } else {
+                        self.si5_move_status = None;
+                    }
+                    self.si5_move_index = Some(idx);
+                    self.si5_moveload_rx = None;
+                }
+                Ok(Ok(None)) => {
+                    self.si5_move_index = None;
+                    self.si5_move_status = Some(
+                        "No move index yet — build one (📂 File → ♟️ Build move index…)."
+                            .to_string(),
+                    );
+                    self.si5_moveload_rx = None;
+                }
+                Ok(Err(e)) => {
+                    self.si5_move_index = None;
+                    self.si5_move_status =
+                        Some(format!("Move index unreadable: {e} — rebuild it."));
+                    self.si5_moveload_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.si5_move_index = None;
+                    self.si5_move_status = Some(
+                        "Move index load failed: the worker stopped without reporting.".to_string(),
+                    );
+                    self.si5_moveload_rx = None;
+                }
             }
         }
     }
@@ -8770,8 +8949,20 @@ impl App {
         let moves_query = self.search.moves.trim().to_string();
         let mut move_verified: Option<Vec<u64>> = None;
         if !moves_query.is_empty() {
-            if self.si5_move_index.is_none() {
-                self.load_si5_move_index();
+            // Axis 3.2: the worker load — a not-yet-loaded index reports
+            // the honest "loading" status (the worker lands it on a later
+            // frame; the UI never freezes on the 2.34 GB read). The PRE-KICK
+            // status is captured for the error branch below (a re-kick of an
+            // ABSENT sidecar is instant — `path.exists()` fails — and a
+            // CLI-side build gets picked up on the next search).
+            let move_status_before = self.si5_move_status.clone();
+            if self.si5_move_index.is_none()
+                && self.si5_moveload_rx.is_none()
+                && !move_status_before
+                    .as_deref()
+                    .is_some_and(|s| s.contains("No move index yet"))
+            {
+                self.ensure_si5_move_index();
             }
             let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
             match self.si5_move_index.as_ref() {
@@ -8800,9 +8991,17 @@ impl App {
                     move_verified = Some(verified);
                 }
                 _ => {
+                    // The pre-kick status (the honest build-hint / stale /
+                    // unreadable message the last landed worker reported);
+                    // the "Loading" status only when the worker is genuinely
+                    // mid-read for the first time.
+                    let status = self
+                        .si5_move_status
+                        .clone()
+                        .filter(|s| !s.contains("Loading"));
                     self.search_error = Some(
-                        self.si5_move_status
-                            .clone()
+                        status
+                            .or(move_status_before.filter(|s| !s.contains("Loading")))
                             .unwrap_or_else(|| "The move-text index is unavailable.".to_string()),
                     );
                     self.search_hits.clear();
@@ -8852,8 +9051,18 @@ impl App {
         let base: Option<Vec<u64>> = if text.is_empty() {
             None
         } else if word_mode {
-            if self.si5_word_index.is_none() {
-                self.load_si5_word_index();
+            // Axis 3.2: the worker load — a not-yet-loaded index reports
+            // the honest "loading" status (the worker lands it on a later
+            // frame; the UI never freezes on the 396 MB read). The PRE-KICK
+            // status feeds the error branch (the move branch's discipline).
+            let word_status_before = self.si5_word_status.clone();
+            if self.si5_word_index.is_none()
+                && self.si5_wordindex_load_rx.is_none()
+                && !word_status_before
+                    .as_deref()
+                    .is_some_and(|s| s.contains("No word index yet"))
+            {
+                self.ensure_si5_word_index();
             }
             match self.si5_word_index.as_ref() {
                 Some(idx)
@@ -8863,9 +9072,13 @@ impl App {
                     Some(idx.query(&query, usize::MAX))
                 }
                 _ => {
+                    let status = self
+                        .si5_word_status
+                        .clone()
+                        .filter(|s| !s.contains("Loading"));
                     self.search_error = Some(
-                        self.si5_word_status
-                            .clone()
+                        status
+                            .or(word_status_before.filter(|s| !s.contains("Loading")))
                             .unwrap_or_else(|| "The word index is unavailable.".to_string()),
                     );
                     self.search_hits.clear();
@@ -13279,6 +13492,153 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// AXIS 3.2 — the worker index loads: the word / move index sidecars
+    /// load on a WORKER thread (the build-job pattern — own thread/channel,
+    /// the frame-loop poll) so the first query after launch never blocks the
+    /// UI on the multi-hundred-MB / multi-GB read. The pinned shape:
+    /// `ensure_si5_word_index` / `ensure_si5_move_index` kick the worker +
+    /// report "loading"; `poll_si5_index_loads` lands the result (the index
+    /// and the cleared status, or the honest missing / stale / unreadable
+    /// message); the sync loaders stay as the test/build twin.
+    ///
+    /// The re-kick suppression: once a worker has landed the "No … index
+    /// yet" status, the query path does NOT re-kick (the status would flip
+    /// back to "Loading" and the error branch would lose the honest
+    /// message) — a CLI-side build is picked up on the NEXT search after
+    /// the status clears.
+    #[test]
+    fn si5_index_loads_run_on_a_worker() {
+        use crate::si5_library::NameField;
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_workerload");
+
+        let dir = unique_test_dir("workerload");
+        let text = "[Event \"T\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+                    [White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n1. e4 e5 *\n\n";
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // (1) The MISSING word index: ensure kicks the worker + reports
+        // "loading" (the index is NOT loaded synchronously).
+        app.ensure_si5_word_index();
+        assert!(
+            app.si5_wordindex_load_rx.is_some(),
+            "the worker load started"
+        );
+        assert!(
+            app.si5_word_status
+                .as_deref()
+                .is_some_and(|s| s.contains("Loading")),
+            "the loading status shows: {:?}",
+            app.si5_word_status
+        );
+        assert!(
+            app.si5_word_index.is_none(),
+            "the index is NOT loaded synchronously"
+        );
+        // Poll until the worker lands (the frame loop's discipline — the
+        // test drives the same poll the frame loop runs).
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_wordindex_load_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.si5_wordindex_load_rx.is_none(),
+            "the worker load finished"
+        );
+        assert!(
+            app.si5_word_status
+                .as_deref()
+                .is_some_and(|s| s.contains("No word index yet")),
+            "the missing index lands the honest build hint: {:?}",
+            app.si5_word_status
+        );
+
+        // (2) Build the word index, then ensure AGAIN: the worker loads it
+        // (the index lands + the status clears).
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        crate::si5_wordindex::build_full(&mut reader, &stem, None, None).expect("build");
+        drop(reader);
+        app.si5_word_index = None;
+        app.si5_wordindex_load_rx = None;
+        app.ensure_si5_word_index();
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_wordindex_load_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.si5_word_index.is_some(), "the worker loaded the index");
+        assert!(
+            app.si5_word_status.is_none(),
+            "a fresh index clears the status: {:?}",
+            app.si5_word_status
+        );
+        // The word search rides it (the query path is unchanged — the load
+        // is just faster).
+        app.si5_word_mode = true;
+        app.si5_name_field = NameField::Player;
+        app.si5_name_query = "alice".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert_eq!(
+            app.si5_rows_total, 1,
+            "the word search rides the loaded index"
+        );
+
+        // (3) The MISSING move index: the same worker shape.
+        app.ensure_si5_move_index();
+        assert!(app.si5_moveload_rx.is_some(), "the move worker started");
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_moveload_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.si5_move_status
+                .as_deref()
+                .is_some_and(|s| s.contains("No move index yet")),
+            "the missing move index lands the honest build hint: {:?}",
+            app.si5_move_status
+        );
+
+        // (4) Build the move index, ensure AGAIN: the worker loads it.
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        crate::si5_moveindex::build(&mut reader, &stem, None, None).expect("build");
+        drop(reader);
+        app.si5_move_index = None;
+        app.si5_moveload_rx = None;
+        app.ensure_si5_move_index();
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_moveload_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.si5_move_index.is_some(),
+            "the worker loaded the move index"
+        );
+        assert!(
+            app.si5_move_status.is_none(),
+            "a fresh move index clears the status: {:?}",
+            app.si5_move_status
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The click-fix regression (the select_si5_game re-search bug): a click
     /// on a name-search result loads the CLICKED game (the row's own store
     /// index), NOT a re-searched one. The first cut re-ran the name search on
@@ -13407,7 +13767,16 @@ mod tests {
         // the query narrows the list, a hit loads on the board, and the
         // stale check fires when the store grows past the build.
         app.si5_word_mode = true;
-        app.load_si5_word_index();
+        // Axis 3.2: the worker load — the missing index lands the honest
+        // build hint through the worker (the poll drives it to completion).
+        app.ensure_si5_word_index();
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_wordindex_load_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(
             app.si5_word_status.is_some(),
             "a missing index reports: {:?}",
@@ -13415,6 +13784,8 @@ mod tests {
         );
         let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
         crate::si5_wordindex::build_full(&mut reader, &stem, None, None).expect("build");
+        // The build completion's sync reload (the file is hot in the page
+        // cache — the test path; the production path is the worker load).
         app.load_si5_word_index();
         assert!(app.si5_word_index.is_some(), "the index loaded");
         assert!(app.si5_word_status.is_none(), "fresh index, no status");
@@ -19123,10 +19494,19 @@ mod tests {
         // The move-text constraint WITHOUT a built index is the honest
         // "build one" error (night run 2 replaced the old refusal — the
         // index is the user's word; a missing sidecar is never a silent
-        // empty result).
+        // empty result). Axis 3.2: the worker load kicks first; drive it to
+        // completion, then the search reports the landed build-hint.
         app.search.year_from.clear();
         app.search.year_to.clear();
         app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_moveload_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         app.run_search();
         assert!(
             app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move index"),
@@ -19344,9 +19724,29 @@ mod tests {
         app.open_si5_library(&stem);
         assert_eq!(app.games_source, GamesSource::Si5);
 
-        // The move-text constraint WITHOUT a built index: the honest
-        // build-hint error (never a silent empty result).
+        // The move-text constraint WITHOUT a built index: axis 3.2 — the
+        // worker load kicks + the query reports the honest "loading"
+        // status (never a silent empty result, never a blocked UI). Drive
+        // the worker to completion: the missing sidecar lands the build-hint
+        // status; a second search reports it as the error.
         app.search.moves = "e4 e5".to_string();
+        app.run_search();
+        assert!(
+            app.si5_moveload_rx.is_some()
+                || app
+                    .si5_move_status
+                    .as_deref()
+                    .is_some_and(|s| s.contains("move index")),
+            "the worker load kicked + the status reports: {:?}",
+            app.si5_move_status
+        );
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_moveload_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         app.run_search();
         assert!(
             app.search_error.is_some() && app.search_error.as_ref().unwrap().contains("move index"),
@@ -19360,8 +19760,25 @@ mod tests {
         let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
         crate::si5_moveindex::build(&mut reader, &stem, None, None).expect("build");
         drop(reader);
+        // Axis 3.2: the worker load rides the fresh sidecar (the build's
+        // sync reload twin is `load_si5_move_index`; the production path is
+        // the worker — driven here to completion).
         app.si5_move_index = None; // force the lazy reload
         app.si5_move_status = None;
+        app.si5_moveload_rx = None;
+        app.ensure_si5_move_index();
+        for _ in 0..500 {
+            app.poll_si5_index_loads();
+            if app.si5_moveload_rx.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            app.si5_move_index.is_some(),
+            "the worker loaded the fresh move index: {:?}",
+            app.si5_move_status
+        );
 
         // "e4 e5" -> game 0 ONLY (alice plays e4 e5; eve plays e4 c5 —
         // the order check rejects her even though she has both terms...
