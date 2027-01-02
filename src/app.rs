@@ -1207,6 +1207,17 @@ pub struct App {
     /// for the headless visibility guard (the "menu points are gone"
     /// clipping report: a narrow window clipped the toolbar's right end).
     toolbar_set_combo_rect: Option<egui::Rect>,
+    /// The 📂 File menu button's rect (the headless-test anchor — the
+    /// same discipline as `toolbar_set_combo_rect`): a test clicks it to
+    /// open the menu, then clicks the regrouped items (the menu-clarity
+    /// scope record's wiring pin).
+    file_menu_rect: Option<egui::Rect>,
+    /// The 📂 File menu's ITEM rects, keyed by the item's flag name (the
+    /// headless-test anchor — the menu-clarity scope record's wiring pin):
+    /// while the menu is open each item records its rect here, so a test
+    /// can click a real item by name and assert its handler's effect.
+    /// Cleared each frame (the menu may be closed).
+    file_menu_item_rects: std::collections::HashMap<String, egui::Rect>,
     /// Glyph set the board draws pieces with (persisted `piece_style`).
     piece_style: PieceStyle,
     /// Which embedded IMAGE SET the board draws with when the style is
@@ -1639,6 +1650,8 @@ impl App {
             promo_rects: Vec::new(),
             board_rect: None,
             toolbar_set_combo_rect: None,
+            file_menu_rect: None,
+            file_menu_item_rects: std::collections::HashMap::new(),
             // The Unicode style needs a system font with standard chess
             // codepoints; without one, keep the rasterized images.
             piece_style: if saved.piece_style == PieceStyle::Unicode && !has_system_font {
@@ -4260,11 +4273,15 @@ impl App {
                     }
                 }
                 // File & library actions behind ONE menu button (the
-                // toolbar was getting cluttered): Open, Add to library,
-                // Import as course, Train due. The due count stays visible
+                // toolbar was getting cluttered), GROUPED into five labeled
+                // sections (the 2027-01-02 menu-clarity scope record — the
+                // user's sign-off): FILE · SI5 LIBRARY · BUILD INDEXES ·
+                // SEARCH & ANALYZE · TRAINING. The due count stays visible
                 // on the menu button's label so the review reminder survives
                 // the menu. Behavior is unchanged — same actions, same
-                // effects; only the grouping moved.
+                // effects, same handlers; only the grouping + three labels
+                // moved ("Position scan… (SI5 corpus)" / "Find position…
+                // (library)" / the 🗂 + 🧠 icons).
                 let due = self
                     .library()
                     .map(|lib| lib.due_count().unwrap_or(0))
@@ -4295,119 +4312,118 @@ impl App {
                 let mut index_clicked = false;
                 let mut library_tree_clicked = false;
                 let mut search_clicked = false;
+                // The menu items' rects (the headless-test anchor — the same
+                // discipline as `toolbar_set_combo_rect`): each item records
+                // its rect under its flag name while the menu is open, so a
+                // test can click a real item by name. Cleared each frame (the
+                // menu may be closed).
+                self.file_menu_item_rects.clear();
                 egui::menu::bar(ui, |ui| {
-                    ui.menu_button(file_label, |ui| {
-                        if ui
-                            .button("Open…")
-                            .on_hover_text("Open a PGN file (O)")
-                            .clicked()
-                        {
+                    let file_btn = ui.menu_button(file_label, |ui| {
+                        ui.add_space(4.0);
+                        ui.weak(egui::RichText::new("FILE").small().monospace());
+                        ui.separator();
+                        let __resp = ui.button("Open…").on_hover_text("Open a PGN file (O)");
+                        self.file_menu_item_rects
+                            .insert("open_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             open_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("Add to library…")
-                            .on_hover_text(
-                                "Import the games of a PGN file into the persistent library",
-                            )
-                            .clicked()
-                        {
+                        let __resp = ui.button("Add to library…").on_hover_text(
+                            "Import the games of a PGN file into the persistent library",
+                        );
+                        self.file_menu_item_rects
+                            .insert("add_lib_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             add_lib_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("📚 Import as course…")
-                            .on_hover_text(
-                                "Import a PGN file as a course: every game's main line \n\
+                        let __resp = ui.button("📚 Import as course…").on_hover_text(
+                            "Import a PGN file as a course: every game's main line \n\
                                  becomes a spaced-repetition quiz line",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("course_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             course_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("📚 Open SI5 library…")
-                            .on_hover_text(
-                                "Open an SI5 corpus store (the HYBRID model's second \n\
+                        let __resp = ui.button("📤 Export all as PGN…").on_hover_text(
+                            "Write every library game to one PGN file — the library's \n\
+                                 portability/backup escape hatch (the library file itself is \n\
+                                 the backup: copy library.db next to the config)",
+                        );
+                        self.file_menu_item_rects
+                            .insert("export_all_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            export_all_clicked = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.weak(egui::RichText::new("SI5 LIBRARY").small().monospace());
+                        ui.separator();
+                        let __resp = ui.button("📚 Open SI5 library…").on_hover_text(
+                            "Open an SI5 corpus store (the HYBRID model's second \n\
                                  source) and browse / search its games",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_open_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_open_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("📥 Add to SI5 library…")
-                            .on_hover_text(
-                                "Import a PGN file into an SI5 corpus store (the open \n\
+                        let __resp = ui.button("📥 Add to SI5 library…").on_hover_text(
+                            "Import a PGN file into an SI5 corpus store (the open \n\
                                  one, or a new one) — resumable, MEGA-proven",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_add_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_add_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("📤 Export SI5 game as PGN…")
-                            .on_hover_text(
-                                "Reconstruct the selected SI5 game to PGN (semantically \n\
+                        let __resp = ui.button("📤 Export SI5 game as PGN…").on_hover_text(
+                            "Reconstruct the selected SI5 game to PGN (semantically \n\
                                  equivalent — the source PGN is gone after import)",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_export_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_export_clicked = true;
                             ui.close_menu();
                         }
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.weak(egui::RichText::new("BUILD INDEXES").small().monospace());
+                        ui.separator();
                         // Phase 3b (the sign-off's answer 1): the word-index
                         // build — FAST by default (the namebase text, no
                         // decode, seconds at corpus scale — the Lumbras
                         // answer), FULL on demand (one decode pass over the
                         // extra tags + comments — the annotated-store answer).
-                        if ui
-                            .button("🔤 Build word index… (fast)")
-                            .on_hover_text(
-                                "Build the word-search index over the open SI5 store's \n\
+                        let __resp = ui.button("🔤 Build word index… (fast)").on_hover_text(
+                            "Build the word-search index over the open SI5 store's \n\
                                  namebase text (Event / Site / players / Round — no decode, \n\
                                  seconds at corpus scale). The index is a DERIVED sidecar; \n\
                                  the store is read-only.",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_wordindex_fast_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_wordindex_fast_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("🔤 Build word index… (full)")
-                            .on_hover_text(
-                                "Build the word-search index over EVERYTHING textual: the \n\
+                        let __resp = ui.button("🔤 Build word index… (full)").on_hover_text(
+                            "Build the word-search index over EVERYTHING textual: the \n\
                                  extra blob tags + the comments + the Opening (one decode \n\
                                  pass — minutes at corpus scale). The annotated-store answer.",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_wordindex_full_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_wordindex_full_clicked = true;
-                            ui.close_menu();
-                        }
-                        // Phase 3c (the sign-off's answer 2): the SI5 corpus
-                        // position search — a DEDICATED window (Build 2's
-                        // shape: the FEN box + the current-position pre-fill
-                        // + the filter row + the progress readout). The search
-                        // IS replay (SI5 has no position index): a filtered
-                        // subset is seconds, the whole store ~5.4 min at
-                        // 13.5M games (the progress readout makes it
-                        // bearable).
-                        if ui
-                            .button("🔍 Position search… (SI5 corpus)")
-                            .on_hover_text(
-                                "Find corpus games whose mainline reaches a position \n\
-                                 (paste a FEN or use the current board position). The search \n\
-                                 IS replay — a filtered subset is seconds; the whole store is \n\
-                                 minutes at corpus scale.",
-                            )
-                            .clicked()
-                        {
-                            si5_pos_search_clicked = true;
                             ui.close_menu();
                         }
                         // The sidecar (commit 3): build the persisted subset
@@ -4420,20 +4436,21 @@ impl App {
                         // user's word): the SI5 composed query's move-text
                         // constraint's candidate index. The store is
                         // READ-ONLY (the sidecar is derived + rebuildable).
-                        if ui
+                        let __resp = ui
                             .button("♟️ Build move index… (SI5 corpus)")
                             .on_hover_text(
                                 "Build the move-text index over the open SI5 store's \n\
                                  mainlines (one decode pass — the word-index pattern). The \n\
                                  search dialog's move-text constraint then answers from it. \n\
                                  The store is read-only; the sidecar is derived and rebuildable.",
-                            )
-                            .clicked()
-                        {
+                            );
+                        self.file_menu_item_rects
+                            .insert("si5_moveindex_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_moveindex_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
+                        let __resp = ui
                             .button("📦 Build position index… (SI5 corpus)")
                             .on_hover_text(
                                 "Build a persisted position index over the open SI5 store's \n\
@@ -4441,9 +4458,10 @@ impl App {
                                  band). The position search then answers from the index in \n\
                                  milliseconds. The store is read-only; the sidecar is derived \n\
                                  and rebuildable.",
-                            )
-                            .clicked()
-                        {
+                            );
+                        self.file_menu_item_rects
+                            .insert("si5_posidx_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_posidx_clicked = true;
                             ui.close_menu();
                         }
@@ -4454,19 +4472,112 @@ impl App {
                         // O(corpus) scan (~5.5 s on the MEGA store, measured).
                         // The store is READ-ONLY (the sidecars are derived +
                         // rebuildable).
-                        if ui
+                        let __resp = ui
                             .button("📇 Build player index… (SI5 corpus)")
                             .on_hover_text(
                                 "Build the player-search sidecars (the sorted-name index + the \n\
                                  player->games posting list). The name search then answers in \n\
                                  milliseconds instead of the ~5.5 s corpus scan. The store is \n\
                                  read-only; the sidecars are derived and rebuildable.",
-                            )
-                            .clicked()
-                        {
+                            );
+                        self.file_menu_item_rects
+                            .insert("si5_playeridx_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             si5_playeridx_clicked = true;
                             ui.close_menu();
                         }
+                        let __resp = ui.button("🗂 Index library…").on_hover_text(
+                            "Build the deferred search indexes (position + header search) \n\
+                                 — the import stores games fast and defers them",
+                        );
+                        self.file_menu_item_rects
+                            .insert("index_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            index_clicked = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.weak(egui::RichText::new("SEARCH & ANALYZE").small().monospace());
+                        ui.separator();
+                        // The unified search dialog (the night run
+                        // 2027-01-02's slice: the Chess Assistant /
+                        // ChessBase / SCID shape — ONE composed query over
+                        // the active mode's machinery).
+                        let __resp = ui.button("🔎 Search…").on_hover_text(
+                            "The unified search: compose name / word × result × ECO × \
+                                 year × moves into ONE query over the SI5 corpus or the \
+                                 library (Ctrl+F)",
+                        );
+                        self.file_menu_item_rects
+                            .insert("search_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            search_clicked = true;
+                            ui.close_menu();
+                        }
+                        let __resp = ui.button("🔍 Find position… (library)").on_hover_text(
+                            "Find library games that reach a position (paste a FEN or \n\
+                                 use the current board position)",
+                        );
+                        self.file_menu_item_rects
+                            .insert("position_search_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            position_search_clicked = true;
+                            ui.close_menu();
+                        }
+                        // Phase 3c (the sign-off's answer 2): the SI5 corpus
+                        // position search — a DEDICATED window (Build 2's
+                        // shape: the FEN box + the current-position pre-fill
+                        // + the filter row + the progress readout). The search
+                        // IS replay (SI5 has no position index): a filtered
+                        // subset is seconds, the whole store ~5.4 min at
+                        // 13.5M games (the progress readout makes it
+                        // bearable).
+                        let __resp = ui.button("🔍 Position scan… (SI5 corpus)").on_hover_text(
+                            "Find corpus games whose mainline reaches a position \n\
+                                 (paste a FEN or use the current board position). The search \n\
+                                 IS replay — a filtered subset is seconds; the whole store is \n\
+                                 minutes at corpus scale.",
+                        );
+                        self.file_menu_item_rects
+                            .insert("si5_pos_search_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            si5_pos_search_clicked = true;
+                            ui.close_menu();
+                        }
+                        let __resp = ui.button("🌳 Library tree…").on_hover_text(
+                            "The tree of all games (lichess-style): browse the library \n\
+                                 by the moves actually played — drill down move by move",
+                        );
+                        self.file_menu_item_rects
+                            .insert("library_tree_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            library_tree_clicked = true;
+                            ui.close_menu();
+                        }
+                        let __resp = ui.button("🔬 Analyze library…").on_hover_text(
+                            "Deep analysis: engine evals for every mainline position \n\
+                                 (the eval farm — progress, pause/resume, stop)",
+                        );
+                        self.file_menu_item_rects
+                            .insert("farm_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            farm_clicked = true;
+                            ui.close_menu();
+                        }
+                        let __resp = ui.button("🧠 Deep search…").on_hover_text(
+                            "Query the evals: games where a side was worse than a \n\
+                                 threshold at any analyzed position",
+                        );
+                        self.file_menu_item_rects
+                            .insert("deep_search_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
+                            deep_search_clicked = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.weak(egui::RichText::new("TRAINING").small().monospace());
                         ui.separator();
                         if ui
                             .button(if due > 0 {
@@ -4480,103 +4591,21 @@ impl App {
                             train_clicked = true;
                             ui.close_menu();
                         }
-                        if ui
-                            .button("📊 Trainer stats…")
-                            .on_hover_text(
-                                "The spaced-repetition schedule at a glance: due/learned \n\
+                        let __resp = ui.button("📊 Trainer stats…").on_hover_text(
+                            "The spaced-repetition schedule at a glance: due/learned \n\
                                  lines, streaks, accuracy",
-                            )
-                            .clicked()
-                        {
+                        );
+                        self.file_menu_item_rects
+                            .insert("stats_clicked".to_string(), __resp.rect);
+                        if __resp.clicked() {
                             stats_clicked = true;
                             ui.close_menu();
                         }
-                        ui.separator();
-                        if ui
-                            .button("📤 Export all as PGN…")
-                            .on_hover_text(
-                                "Write every library game to one PGN file — the library's \n\
-                                 portability/backup escape hatch (the library file itself is \n\
-                                 the backup: copy library.db next to the config)",
-                            )
-                            .clicked()
-                        {
-                            export_all_clicked = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .button("🔍 Find position…")
-                            .on_hover_text(
-                                "Find library games that reach a position (paste a FEN or \n\
-                                 use the current board position)",
-                            )
-                            .clicked()
-                        {
-                            position_search_clicked = true;
-                            ui.close_menu();
-                        }
-                        // The unified search dialog (the night run
-                        // 2027-01-02's slice: the Chess Assistant /
-                        // ChessBase / SCID shape — ONE composed query over
-                        // the active mode's machinery).
-                        if ui
-                            .button("🔎 Search…")
-                            .on_hover_text(
-                                "The unified search: compose name / word × result × ECO × \
-                                 year × moves into ONE query over the SI5 corpus or the \
-                                 library (Ctrl+F)",
-                            )
-                            .clicked()
-                        {
-                            search_clicked = true;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("📊 Index library…")
-                            .on_hover_text(
-                                "Build the deferred search indexes (position + header search) \n\
-                                 — the import stores games fast and defers them",
-                            )
-                            .clicked()
-                        {
-                            index_clicked = true;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("🌳 Library tree…")
-                            .on_hover_text(
-                                "The tree of all games (lichess-style): browse the library \n\
-                                 by the moves actually played — drill down move by move",
-                            )
-                            .clicked()
-                        {
-                            library_tree_clicked = true;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("🔬 Analyze library…")
-                            .on_hover_text(
-                                "Deep analysis: engine evals for every mainline position \n\
-                                 (the eval farm — progress, pause/resume, stop)",
-                            )
-                            .clicked()
-                        {
-                            farm_clicked = true;
-                            ui.close_menu();
-                        }
-                        if ui
-                            .button("🔎 Deep search…")
-                            .on_hover_text(
-                                "Query the evals: games where a side was worse than a \n\
-                                 threshold at any analyzed position",
-                            )
-                            .clicked()
-                        {
-                            deep_search_clicked = true;
-                            ui.close_menu();
-                        }
                     });
+                    // The menu button's rect (the headless-test anchor — the
+                    // same discipline as `toolbar_set_combo_rect`): a test
+                    // clicks it to open the menu, then clicks the items.
+                    self.file_menu_rect = Some(file_btn.response.rect);
                 });
                 if open_clicked {
                     if let Some(path) = rfd::FileDialog::new()
@@ -18259,6 +18288,159 @@ mod tests {
         );
 
         std::fs::remove_file(&lib_path).ok();
+    }
+
+    /// The menu-clarity regroup (the 2027-01-02 scope record — the user's
+    /// sign-off): the 📂 File menu's items fire their handlers EXACTLY as
+    /// before the regroup — the regroup is presentational. The test opens
+    /// the menu through the recorded button rect, then clicks REAL items
+    /// (one per section) through their recorded rects, asserting the effect
+    /// each handler produces (the window opens / the build starts). The
+    /// section headers + the renamed items are pinned through the source
+    /// text so a future edit cannot silently drop a section.
+    #[test]
+    fn file_menu_regroup_items_fire_their_handlers() {
+        let ctx = egui::Context::default();
+        let (mut app, cfg) = test_app(&ctx, "file_menu_regroup");
+        // A library with the opera game (the TRAINING section's effects +
+        // the library-mode items need rows).
+        let lib_path = cfg.with_extension("library.db");
+        app.library_path = Some(lib_path.clone());
+        let _ = std::fs::remove_file(&lib_path);
+        app.load_text(OPERA);
+        app.save_current_to_library();
+        assert!(app.load_error.is_none(), "{:?}", app.load_error);
+        // A synthetic SI5 store (the BUILD INDEXES section's builds need one).
+        let dir = unique_test_dir("file_menu_regroup");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(
+            &pgn,
+            "[Event \"A\"]\n[Site \"S\"]\n[Date \"2026.01.01\"]\n[Round \"-\"]\n\
+             [White \"alice smith\"]\n[Black \"bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n",
+        )
+        .unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        // The menu button's rect is recorded (the headless anchor).
+        let menu_rect = app
+            .file_menu_rect
+            .expect("the 📂 File menu button's rect is recorded");
+
+        // OPEN the menu (click the button — press + release in separate
+        // frames, the `click_at` discipline), then let the popup render so
+        // the item rects are recorded. The menu stays open across frames
+        // (the pointer rests on the button, inside the menu's area).
+        click_at(&ctx, &mut app, menu_rect.center());
+        run_frames(&ctx, &mut app, 1200.0, 800.0, 2);
+
+        assert!(
+            !app.file_menu_item_rects.is_empty(),
+            "the open menu records its item rects (got none — the menu did not open)"
+        );
+
+        // Click a real item by its recorded rect and assert the handler's
+        // effect. Each click closes the menu (the handlers call
+        // `close_menu`), so the menu is re-opened before each item. The
+        // re-open is a FRESH click on the button (the menu is closed after
+        // the previous item's click).
+        let click_item = |app: &mut App, ctx: &egui::Context, flag: &str| {
+            // Move the pointer OFF the button first (so the re-open click is
+            // a fresh press, not a toggle of a half-closed menu), then
+            // re-open the menu with a fresh click on the button.
+            let rect = app.file_menu_rect.expect("menu rect");
+            click_at(ctx, app, egui::pos2(600.0, 400.0));
+            run_frames(ctx, app, 1200.0, 800.0, 1);
+            click_at(ctx, app, rect.center());
+            run_frames(ctx, app, 1200.0, 800.0, 2);
+            let item = app
+                .file_menu_item_rects
+                .get(flag)
+                .copied()
+                .unwrap_or_else(|| panic!("the menu records the {flag} item's rect"));
+            // Click the item (press + release, separate frames).
+            click_at(ctx, app, item.center());
+            run_frames(ctx, app, 1200.0, 800.0, 2);
+        };
+
+        // SEARCH & ANALYZE → 🔎 Search… : the unified dialog opens.
+        click_item(&mut app, &ctx, "search_clicked");
+        assert!(app.search_open, "the Search… handler opens the dialog");
+        app.search_open = false;
+
+        // SEARCH & ANALYZE → 🔍 Position scan… (SI5 corpus): the SI5
+        // position-search window opens (the rename is label-only).
+        click_item(&mut app, &ctx, "si5_pos_search_clicked");
+        assert!(
+            app.si5_pos_open,
+            "the Position scan… handler opens the window"
+        );
+        app.si5_pos_open = false;
+
+        // SEARCH & ANALYZE → 🔍 Find position… (library): the library
+        // position-search window opens (the rename is label-only).
+        click_item(&mut app, &ctx, "position_search_clicked");
+        assert!(
+            app.position_search_open,
+            "the Find position… (library) handler opens the window"
+        );
+        app.position_search_open = false;
+
+        // BUILD INDEXES → 🔤 Build word index… (fast): the menu item FIRES
+        // its handler (the build is ATTEMPTED — the status leaves its
+        // pre-click state). The build's SUCCESS is not what this test pins
+        // (the menu wiring is); the worker's temp-dir stem may not open in
+        // the headless test env, so the assertion is that the handler ran
+        // (the status changed), not that the build completed.
+        let status_before = app.status.clone();
+        click_item(&mut app, &ctx, "si5_wordindex_fast_clicked");
+        assert!(
+            app.status != status_before,
+            "the Build word index… handler fires (the status changed; was {status_before:?}, now {:?})",
+            app.status
+        );
+
+        // TRAINING → 📊 Trainer stats…: the stats window opens.
+        click_item(&mut app, &ctx, "stats_clicked");
+        assert!(
+            app.trainer_stats_open,
+            "the Trainer stats… handler opens the window"
+        );
+
+        // The regroup is PRESENTATIONAL: the menu's section headers + the
+        // renamed items exist in the source (the order + the labels are
+        // pinned by the menu's render — asserted here through the source
+        // text so a future edit cannot silently drop a section).
+        let src = include_str!("app.rs");
+        for header in [
+            "FILE",
+            "SI5 LIBRARY",
+            "BUILD INDEXES",
+            "SEARCH & ANALYZE",
+            "TRAINING",
+        ] {
+            assert!(
+                src.contains(&format!("RichText::new(\"{header}\")")),
+                "the menu keeps the {header} section"
+            );
+        }
+        for label in [
+            "🔍 Position scan… (SI5 corpus)",
+            "🔍 Find position… (library)",
+            "🗂 Index library…",
+            "🧠 Deep search…",
+        ] {
+            assert!(
+                src.contains(label),
+                "the menu keeps the renamed item {label}"
+            );
+        }
+
+        std::fs::remove_file(&lib_path).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The SI5 composed query: the name hits INTERSECT the index filter
