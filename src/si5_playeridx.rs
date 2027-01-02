@@ -38,6 +38,20 @@
 //! player query finds NO match, SCid retries with the text after the last
 //! space moved to the front ("Carlsen Magnus" -> "Magnus Carlsen" — the
 //! surname-last correction). Included here (cheap + SCid-proven).
+//!
+//! AXIS 3.1 (signed off 2027-01-02 — "One file per kind — that's the
+//! call"): the Event / Site / Round name search gets the SAME treatment —
+//! three posting sidecars, ONE FILE PER KIND (`<stem>.si5eventidx` /
+//! `.si5siteidx` / `.si5roundidx`; the `.si5<kind>idx` family), the
+//! [`PlayerIndex`]'s format reused exactly, each file carrying its OWN
+//! format tag + its OWN staleness key (the store's game count, PER FILE —
+//! a kind can be stale while the other two are fresh). The build is ONE
+//! PASS, ALL THREE ([`build_all_postingidx`]): the existing
+//! `--build-playeridx` job appends to the Player + Event + Site + Round
+//! posting vectors in the same pass; the nameidx + playeridx outputs stay
+//! UNCHANGED (additive; the Player path is byte-for-byte unchanged). The
+//! absent/stale kind falls back to the scan (the sidecar-first discipline —
+//! the scan is always correct).
 
 use std::path::Path;
 
@@ -53,9 +67,32 @@ pub fn playeridx_path(stem: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{stem}.si5playeridx"))
 }
 
+/// The Event posting sidecar's path for a stem (axis 3.1 — the
+/// `.si5<kind>idx` family, one file per kind).
+pub fn eventidx_path(stem: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{stem}.si5eventidx"))
+}
+
+/// The Site posting sidecar's path for a stem.
+pub fn siteidx_path(stem: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{stem}.si5siteidx"))
+}
+
+/// The Round posting sidecar's path for a stem.
+pub fn roundidx_path(stem: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{stem}.si5roundidx"))
+}
+
 /// The format tags (the first line — the reader rejects anything else).
 const NAMEIDX_TAG: &str = "pgnreader-si5-nameidx v1";
 const PLAYERIDX_TAG: &str = "pgnreader-si5-playeridx v1";
+// The three field sidecars (axis 3.1): ONE FILE PER KIND (the signed-off
+// call) — each file carries its OWN tag + its OWN staleness key, so a kind
+// can be stale while the other two are fresh, and a corrupt kind's file is
+// rebuilt alone.
+const EVENTIDX_TAG: &str = "pgnreader-si5-eventidx v1";
+const SITEIDX_TAG: &str = "pgnreader-si5-siteidx v1";
+const ROUNDIDX_TAG: &str = "pgnreader-si5-roundidx v1";
 
 // ---------------------------------------------------------------------------
 // (A) The sorted-name index
@@ -347,6 +384,206 @@ pub fn search_players(
 }
 
 // ---------------------------------------------------------------------------
+// (C) The field posting sidecars (axis 3.1 — Event / Site / Round)
+// ---------------------------------------------------------------------------
+
+/// One field posting sidecar (axis 3.1): per name id of ONE field kind
+/// (Event = 1 / Site = 2 / Round = 3 in the namebase's kind order), the
+/// SORTED list of game indices where that id appears. The shape is
+/// [`PlayerIndex`]'s EXACTLY (the signed-off format reuse); the semantics
+/// differ only in which entry field the build reads (event_id / site_id /
+/// round_id vs white/black). ONE FILE PER KIND: each sidecar carries its
+/// own format tag + its own staleness key (the store's game count), so a
+/// kind can be stale while the other two are fresh and a corrupt kind's
+/// file is rebuilt alone (the delete-one-is-safe discipline).
+#[derive(Debug, Clone)]
+pub struct FieldPostingIndex {
+    /// The store's game count when built (the staleness key — PER FILE).
+    pub games: u64,
+    /// Per name id of the kind, the sorted game indices. Ids with no games
+    /// are ABSENT (the Vec is sparse-indexed by id — the index IS the id;
+    /// an empty inner Vec = no games).
+    pub postings: Vec<Vec<u64>>,
+}
+
+impl FieldPostingIndex {
+    /// Whether the sidecar is STALE for a store whose game count is now
+    /// `current` (the exact mechanism the nameidx/playeridx/moveindex/
+    /// wordindex/posindex already use — PER FILE here).
+    pub fn is_stale_for(&self, current: u64) -> bool {
+        self.games != current
+    }
+
+    /// The game indices for a name id of the kind (empty when the id has
+    /// no games).
+    pub fn games_for(&self, id: u32) -> &[u64] {
+        self.postings
+            .get(id as usize)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Load a field sidecar from disk. `tag` is the kind's own tag
+    /// (EVENTIDX_TAG / SITEIDX_TAG / ROUNDIDX_TAG); the reader rejects
+    /// anything else (including another kind's tag). Err when absent /
+    /// bad tag / malformed (the caller falls back to the scan).
+    pub fn load(path: &Path, tag: &str) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read: {e}"))?;
+        let mut r = Reader::new(&bytes);
+        let file_tag = r.read_str();
+        if file_tag != tag {
+            return Err(format!("bad format tag: {file_tag:?}"));
+        }
+        let games = r.read_u64();
+        let n_ids = r.read_u64();
+        let mut postings = Vec::with_capacity((n_ids as usize).min(2_000_000));
+        for _ in 0..n_ids {
+            let len = r.read_u64() as usize;
+            // The delta-varint decode (the PlayerIndex's exact pattern).
+            let mut list = Vec::with_capacity(len.min(100_000));
+            let mut prev = 0u64;
+            for _ in 0..len {
+                let delta = r.read_varint();
+                prev += delta;
+                list.push(prev);
+            }
+            postings.push(list);
+        }
+        Ok(FieldPostingIndex { games, postings })
+    }
+
+    /// Save the field sidecar to disk under the kind's own tag.
+    pub fn save(&self, path: &Path, tag: &str) -> Result<(), String> {
+        let mut w = Writer::new();
+        w.write_str(tag);
+        w.write_u64(self.games);
+        w.write_u64(self.postings.len() as u64);
+        for list in &self.postings {
+            w.write_u64(list.len() as u64);
+            let mut prev = 0u64;
+            for &g in list {
+                w.write_varint(g - prev);
+                prev = g;
+            }
+        }
+        std::fs::write(path, w.finish()).map_err(|e| format!("write: {e}"))
+    }
+}
+
+/// The four posting vectors built in ONE pass over the index records
+/// (axis 3.1 — the build shape: the existing build job walks the records
+/// once and appends to all four; the Player vector is produced by the SAME
+/// logic as [`build_playeridx`], so the playeridx output stays
+/// byte-for-byte unchanged).
+#[derive(Debug, Clone)]
+pub struct AllPostingSets {
+    /// Per player name id — the sorted game indices (white OR black).
+    pub player: Vec<Vec<u64>>,
+    /// Per event name id — the sorted game indices.
+    pub event: Vec<Vec<u64>>,
+    /// Per site name id — the sorted game indices.
+    pub site: Vec<Vec<u64>>,
+    /// Per round name id — the sorted game indices.
+    pub round: Vec<Vec<u64>>,
+}
+
+/// Build ALL FOUR posting vectors in ONE pass over the store's index
+/// records (axis 3.1): each game index is appended to the white id's AND
+/// the black id's player list (the exact `build_playeridx` logic, including
+/// the white==black guard) and to its event / site / round id's list. The
+/// lists come out sorted by construction (the pass walks games in index
+/// order). Corrupt records are skipped + counted (the replay engine's
+/// discipline). ONE TIME per store; the store is READ-ONLY.
+pub fn build_all_postingidx(reader: &mut Si5Reader) -> Result<AllPostingSets, String> {
+    let n = reader.game_count();
+    // The per-kind id counts (the namebase's sizes — the postings are
+    // sparse-indexed by id).
+    let n_players = reader.namebase.names[0].len();
+    let n_events = reader.namebase.names[1].len();
+    let n_sites = reader.namebase.names[2].len();
+    let n_rounds = reader.namebase.names[3].len();
+    let mut player: Vec<Vec<u64>> = vec![Vec::new(); n_players];
+    let mut event: Vec<Vec<u64>> = vec![Vec::new(); n_events];
+    let mut site: Vec<Vec<u64>> = vec![Vec::new(); n_sites];
+    let mut round: Vec<Vec<u64>> = vec![Vec::new(); n_rounds];
+    let mut corrupt = 0u64;
+    for g in 0..n {
+        match reader.entry(g) {
+            Ok(entry) => {
+                // The player pair — the EXACT build_playeridx logic (the
+                // white==black guard keeps a self-paired game in one list).
+                let w = entry.white_id as usize;
+                let b = entry.black_id as usize;
+                if w < player.len() {
+                    player[w].push(g);
+                }
+                if b < player.len() && b != w {
+                    player[b].push(g);
+                }
+                // The three field kinds (one id each per game).
+                let e = entry.event_id as usize;
+                if e < event.len() {
+                    event[e].push(g);
+                }
+                let s = entry.site_id as usize;
+                if s < site.len() {
+                    site[s].push(g);
+                }
+                let r = entry.round_id as usize;
+                if r < round.len() {
+                    round[r].push(g);
+                }
+            }
+            Err(_) => corrupt += 1, // the corpus's own damage — skip + count
+        }
+    }
+    if corrupt > 0 {
+        eprintln!("postingidx: skipped {corrupt} corrupt record(s)");
+    }
+    Ok(AllPostingSets {
+        player,
+        event,
+        site,
+        round,
+    })
+}
+
+/// The field name search over the sidecars (the fast path): the name index
+/// resolves the query to matching ids of `kind` (1 = event, 2 = site,
+/// 3 = round — the substring semantics the current search uses), the field
+/// sidecar maps each id to its game indices, the union (sorted merge) is
+/// capped at `cap`. Returns the game indices in increasing order. The
+/// Player kind keeps [`search_players`] (the surname-reorder retry is the
+/// Player path's nicety); this is the Event/Site/Round shape — the
+/// Player path is untouched.
+pub fn search_field(
+    name_idx: &NameIndex,
+    field_idx: &FieldPostingIndex,
+    kind: usize,
+    query: &str,
+    cap: u64,
+) -> Vec<u64> {
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return Vec::new();
+    }
+    let ids = name_idx.substring_ids(kind, &query_lower);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    // The union of the posting lists (each already sorted) — the same
+    // collect-sort-dedup shape as search_players (the id count is small).
+    let mut merged: Vec<u64> = Vec::new();
+    for &id in &ids {
+        merged.extend_from_slice(field_idx.games_for(id));
+    }
+    merged.sort_unstable();
+    merged.dedup();
+    merged.truncate(cap as usize);
+    merged
+}
+
+// ---------------------------------------------------------------------------
 // The binary reader/writer (the varint + string + integer primitives)
 // ---------------------------------------------------------------------------
 
@@ -623,6 +860,184 @@ mod tests {
                 "game 0's white player ({surname}) is found: {hits:?}"
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // -----------------------------------------------------------------------
+    // AXIS 3.1 — the Event/Site/Round posting sidecars (the signed-off shape:
+    // one file per kind, the `.si5<kind>idx` family, the staleness key the
+    // store's game count PER FILE, the one-pass build, the Player path
+    // byte-for-byte unchanged).
+    // -----------------------------------------------------------------------
+
+    /// The three FIELD sidecars' format round-trips (each kind's own tag,
+    /// the reader rejects another kind's tag), the pinned path-helper file
+    /// names, and the PER-FILE staleness (a kind can be stale while the
+    /// other two are fresh — the signed-off staleness key).
+    #[test]
+    fn field_sidecar_formats_round_trip_and_per_file_staleness() {
+        // The pinned file names (the `.si5<kind>idx` family).
+        assert_eq!(
+            eventidx_path("db"),
+            std::path::PathBuf::from("db.si5eventidx")
+        );
+        assert_eq!(
+            siteidx_path("db"),
+            std::path::PathBuf::from("db.si5siteidx")
+        );
+        assert_eq!(
+            roundidx_path("db"),
+            std::path::PathBuf::from("db.si5roundidx")
+        );
+
+        // The per-kind round-trip: each sidecar saves + loads under its OWN
+        // tag; loading under ANOTHER kind's tag is rejected (the reader
+        // rejects anything else).
+        let dir = unique_test_dir("fieldfmt");
+        let stem = dir.join("db").to_string_lossy().to_string();
+        type PathFn = fn(&str) -> std::path::PathBuf;
+        let cases: [(&str, PathFn, &str); 3] = [
+            ("event", eventidx_path, EVENTIDX_TAG),
+            ("site", siteidx_path, SITEIDX_TAG),
+            ("round", roundidx_path, ROUNDIDX_TAG),
+        ];
+        for (name, path_fn, tag) in cases {
+            let idx = FieldPostingIndex {
+                games: 7,
+                postings: vec![vec![0, 2, 4], vec![], vec![1, 5]],
+            };
+            let path = path_fn(&stem);
+            idx.save(&path, tag)
+                .unwrap_or_else(|e| panic!("save {name}: {e}"));
+            let loaded =
+                FieldPostingIndex::load(&path, tag).unwrap_or_else(|e| panic!("load {name}: {e}"));
+            assert_eq!(loaded.games, 7, "{name} keeps the staleness key");
+            assert_eq!(loaded.postings, idx.postings, "{name} postings round-trip");
+            // The wrong tag is rejected.
+            let other = if name == "event" {
+                ROUNDIDX_TAG
+            } else {
+                EVENTIDX_TAG
+            };
+            assert!(
+                FieldPostingIndex::load(&path, other).is_err(),
+                "{name} rejects the {other} tag"
+            );
+        }
+
+        // The staleness key is PER FILE (the signed-off pin): each sidecar
+        // carries its own game count; a kind can be stale while the other
+        // two are fresh.
+        let event = FieldPostingIndex {
+            games: 52,
+            postings: vec![],
+        };
+        let site = FieldPostingIndex {
+            games: 51,
+            postings: vec![],
+        };
+        let round = FieldPostingIndex {
+            games: 52,
+            postings: vec![],
+        };
+        assert!(!event.is_stale_for(52));
+        assert!(site.is_stale_for(52), "the site sidecar is stale ALONE");
+        assert!(!round.is_stale_for(52));
+        assert!(event.is_stale_for(51));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The ONE-PASS build (Player + Event + Site + Round in the SAME
+    /// pass) + the per-kind query identity: the sidecar hit == the scan hit
+    /// per kind over a synthetic store, AND the Player vector is
+    /// additive-unchanged (== `build_playeridx`'s postings — the Player path
+    /// is byte-for-byte unchanged).
+    #[test]
+    fn field_sidecar_one_pass_build_and_per_kind_query_identity() {
+        let text = concat!(
+            "[Event \"Alpha Open\"]\n[Site \"Reykjavik\"]\n[Date \"2026.01.01\"]\n\
+             [Round \"1\"]\n[White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n\
+             1. e4 e5 *\n\n",
+            "[Event \"Alpha Open\"]\n[Site \"Bergen\"]\n[Date \"2026.01.02\"]\n\
+             [Round \"2\"]\n[White \"carol\"]\n[Black \"dave\"]\n[Result \"*\"]\n\n\
+             1. d4 d5 *\n\n",
+            "[Event \"Beta Inv\"]\n[Site \"Reykjavik\"]\n[Date \"2026.01.03\"]\n\
+             [Round \"1\"]\n[White \"erin\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n\
+             1. c4 c5 *\n\n",
+        );
+        let dir = unique_test_dir("fieldbuild");
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+
+        let mut reader = Si5Reader::open(&stem).expect("open");
+        let store = Si5Store::open(&stem).expect("store");
+        let total = store.count();
+        assert_eq!(total, 3, "the synthetic store holds 3 games");
+        let name_idx = build_nameidx(&reader, total);
+
+        // The one-pass build: all four posting vectors in the same pass.
+        let sets = build_all_postingidx(&mut reader).expect("build all posting sets");
+
+        // The Player vector is additive-unchanged: == build_playeridx's.
+        let mut reader2 = Si5Reader::open(&stem).expect("open2");
+        let pidx = build_playeridx(&mut reader2, total).expect("build playeridx");
+        assert_eq!(
+            sets.player, pidx.postings,
+            "the one-pass build's player vector == build_playeridx's"
+        );
+
+        // Save the three field sidecars + load them back (the disk
+        // round-trip rides the real save/load paths).
+        let eidx = FieldPostingIndex {
+            games: total,
+            postings: sets.event,
+        };
+        let sidx = FieldPostingIndex {
+            games: total,
+            postings: sets.site,
+        };
+        let ridx = FieldPostingIndex {
+            games: total,
+            postings: sets.round,
+        };
+        eidx.save(&eventidx_path(&stem), EVENTIDX_TAG)
+            .expect("save eventidx");
+        sidx.save(&siteidx_path(&stem), SITEIDX_TAG)
+            .expect("save siteidx");
+        ridx.save(&roundidx_path(&stem), ROUNDIDX_TAG)
+            .expect("save roundidx");
+        let eidx =
+            FieldPostingIndex::load(&eventidx_path(&stem), EVENTIDX_TAG).expect("load eventidx");
+        let sidx =
+            FieldPostingIndex::load(&siteidx_path(&stem), SITEIDX_TAG).expect("load siteidx");
+        let ridx =
+            FieldPostingIndex::load(&roundidx_path(&stem), ROUNDIDX_TAG).expect("load roundidx");
+
+        // THE IDENTITY GATE, per kind: the sidecar hit == the scan hit.
+        let mut scan_store = Si5Store::open(&stem).expect("store2");
+        use crate::si5_library::NameField;
+        let cases: [(&str, NameField, usize, &FieldPostingIndex); 6] = [
+            ("alpha", NameField::Event, 1, &eidx),
+            ("OPEN", NameField::Event, 1, &eidx), // case-insensitive
+            ("inv", NameField::Event, 1, &eidx),
+            ("reykjavik", NameField::Site, 2, &sidx),
+            ("berg", NameField::Site, 2, &sidx),
+            ("1", NameField::Round, 3, &ridx),
+        ];
+        for (query, field, kind, idx) in cases {
+            let hits = search_field(&name_idx, idx, kind, query, NAME_SEARCH_CAP);
+            let scan = scan_store.find_by_name(field, query, 0);
+            assert_eq!(hits, scan, "identity for {field:?} query {query:?}");
+        }
+        // A no-match query returns nothing on both paths.
+        let hits = search_field(&name_idx, &eidx, 1, "zzz", NAME_SEARCH_CAP);
+        assert!(hits.is_empty());
+        assert_eq!(hits, scan_store.find_by_name(NameField::Event, "zzz", 0));
+        // The empty query returns nothing.
+        assert!(search_field(&name_idx, &eidx, 1, "   ", NAME_SEARCH_CAP).is_empty());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
