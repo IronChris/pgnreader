@@ -920,6 +920,17 @@ pub struct App {
         crate::si5_playeridx::NameIndex,
         crate::si5_playeridx::PlayerIndex,
     )>,
+    /// The loaded FIELD posting sidecars (axis 3.1 — the Event/Site/Round
+    /// name search): ONE PER KIND (the signed-off one-file-per-kind call —
+    /// a kind can be absent/stale while the others are fresh), loaded
+    /// LAZILY with the player pair when a non-player name search runs
+    /// (`None` per slot = not loaded / absent / stale — that kind falls
+    /// back to the O(corpus) scan).
+    si5_field_sidecars: Option<[Option<crate::si5_playeridx::FieldPostingIndex>; 3]>,
+    /// Whether the field sidecars are already loaded for the open store
+    /// (the lazy-load's one-shot flag — a missing kind does NOT retry per
+    /// query; the build job's completion resets it).
+    si5_field_sidecars_loaded: bool,
     /// The status the name search reports when the player sidecars are
     /// MISSING or STALE (the word-index pattern, mirrored): a weak line under
     /// the filter row telling the user to build them (📂 File → 📇 Build
@@ -1622,6 +1633,8 @@ impl App {
             si5_word_index: None,
             si5_word_status: None,
             si5_player_sidecars: None,
+            si5_field_sidecars: None,
+            si5_field_sidecars_loaded: false,
             si5_playeridx_status: None,
             si5_playeridx_rx: None,
             si5_playeridx_worker: None,
@@ -4494,10 +4507,11 @@ impl App {
                         let __resp = ui
                             .button("📇 Build player index… (SI5 corpus)")
                             .on_hover_text(
-                                "Build the player-search sidecars (the sorted-name index + the \n\
-                                 player->games posting list). The name search then answers in \n\
-                                 milliseconds instead of the ~5.5 s corpus scan. The store is \n\
-                                 read-only; the sidecars are derived and rebuildable.",
+                                "Build the search sidecars (the sorted-name index + the \n\
+                                 player->games posting list + the Event/Site/Round posting \n\
+                                 lists — one file per kind). The name search (all four fields) \n\
+                                 then answers in milliseconds instead of the ~5.5 s corpus scan. \n\
+                                 The store is read-only; the sidecars are derived and rebuildable.",
                             );
                         self.file_menu_item_rects
                             .insert("si5_playeridx_clicked".to_string(), __resp.rect);
@@ -7318,15 +7332,34 @@ impl App {
         // The lazy player-sidecar load: load the sidecars BEFORE the store
         // borrow (the load takes &mut self; a no-op when they are already
         // loaded + fresh; the build job rebuilds them when stale).
-        if !query.is_empty()
-            && self.si5_name_field == crate::si5_library::NameField::Player
-            && !self.si5_word_mode
-        {
-            self.load_si5_player_sidecars();
+        if !query.is_empty() && !self.si5_word_mode {
+            // The lazy sidecar load (the player-search speedup's pattern,
+            // extended by axis 3.1): the Player field rides the player
+            // pair; the Event/Site/Round fields ride the field sidecars
+            // (loaded per kind — a missing kind falls back to the scan).
+            // The nameidx (inside the player pair) is the field query's
+            // prerequisite too, so the non-player path loads both.
+            if self.si5_name_field == crate::si5_library::NameField::Player {
+                self.load_si5_player_sidecars();
+            } else {
+                self.load_si5_player_sidecars();
+                self.load_si5_field_sidecars();
+            }
         }
         // The store's game count is read BEFORE the mutable borrow (the
         // sidecar staleness check below needs it without re-borrowing).
         let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+        // The FIELD-sidecar hits (axis 3.1) are resolved BEFORE the store
+        // borrow (the helper takes &self; the fallback scan below needs the
+        // store mutably — the two borrows cannot coexist in one branch).
+        let field_sidecar_hits: Option<Vec<u64>> = if !query.is_empty()
+            && !self.si5_word_mode
+            && self.si5_name_field != crate::si5_library::NameField::Player
+        {
+            self.si5_field_sidecar_hits(store_games, &query)
+        } else {
+            None
+        };
         let Some(store) = self.si5_store.as_mut() else {
             self.si5_rows = Vec::new();
             self.si5_rows_total = 0;
@@ -7375,6 +7408,13 @@ impl App {
                 } else {
                     store.find_by_name(self.si5_name_field, &query, 0)
                 }
+            } else if let Some(hits) = field_sidecar_hits {
+                // Axis 3.1: the Event/Site/Round branches ride the FRESH
+                // field sidecars (the nameidx substring ids -> the posting
+                // lists -> the sorted-merge union, capped) — the Player
+                // path's exact shape. Absent/stale per kind -> None -> the
+                // scan fallback below.
+                hits
             } else {
                 store.find_by_name(self.si5_name_field, &query, 0)
             };
@@ -7594,6 +7634,81 @@ impl App {
         }
     }
 
+    /// Load the FIELD posting sidecars (axis 3.1 — Event / Site / Round,
+    /// ONE FILE PER KIND) for the open store — LAZILY, the
+    /// `load_si5_player_sidecars` pattern extended. Per kind (the signed-off
+    /// per-file staleness): a kind's sidecar is loaded ONLY when it exists
+    /// AND is fresh for the store's game count; an absent/stale kind stays
+    /// `None` and its search falls back to the O(corpus) scan (the
+    /// sidecar-first discipline — the scan is always correct). One-shot per
+    /// open store (`si5_field_sidecars_loaded` — a missing kind does not
+    /// retry per query); the player-index build job's completion resets it.
+    fn load_si5_field_sidecars(&mut self) {
+        if self.si5_field_sidecars_loaded {
+            return;
+        }
+        let Some(stem) = self.si5_path.clone() else {
+            return;
+        };
+        let games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
+        use crate::si5_playeridx::{FieldPostingIndex, EVENTIDX_TAG, ROUNDIDX_TAG, SITEIDX_TAG};
+        type PathFn = fn(&str) -> std::path::PathBuf;
+        let kinds: [(PathFn, &str); 3] = [
+            (crate::si5_playeridx::eventidx_path, EVENTIDX_TAG),
+            (crate::si5_playeridx::siteidx_path, SITEIDX_TAG),
+            (crate::si5_playeridx::roundidx_path, ROUNDIDX_TAG),
+        ];
+        let mut slots: [Option<FieldPostingIndex>; 3] = [None, None, None];
+        for (i, (path_fn, tag)) in kinds.into_iter().enumerate() {
+            let path = path_fn(&stem);
+            if let Ok(idx) = FieldPostingIndex::load(&path, tag) {
+                if !idx.is_stale_for(games) {
+                    slots[i] = Some(idx);
+                }
+            }
+        }
+        self.si5_field_sidecars = Some(slots);
+        self.si5_field_sidecars_loaded = true;
+    }
+
+    /// The Event/Site/Round name search over the FRESH field sidecars
+    /// (axis 3.1): the nameidx substring ids -> the posting lists -> the
+    /// sorted-merge union, capped at NAME_SEARCH_CAP — the Player path's
+    /// exact shape. Returns `None` when the kind's sidecar is not loaded /
+    /// absent / stale (the caller falls back to the store's scan — never
+    /// wrong). `store_games` is the store's count (the per-file staleness
+    /// key — no store borrow happens here).
+    fn si5_field_sidecar_hits(&self, store_games: u64, query: &str) -> Option<Vec<u64>> {
+        let kind = match self.si5_name_field {
+            crate::si5_library::NameField::Event => Some(0),
+            crate::si5_library::NameField::Site => Some(1),
+            crate::si5_library::NameField::Round => Some(2),
+            crate::si5_library::NameField::Player => None,
+        }?;
+        let slots = self.si5_field_sidecars.as_ref()?;
+        let field_idx = slots[kind].as_ref()?;
+        // The staleness check is per file: the field sidecar AND the nameidx
+        // must both be fresh for this store.
+        let games = store_games;
+        if field_idx.is_stale_for(games) {
+            return None;
+        }
+        // The nameidx: the field sidecars are only queried through it. When
+        // the player pair is absent/stale we cannot resolve ids — fall back
+        // to the scan (the nameidx is a name-search prerequisite everywhere).
+        let (name_idx, _) = self.si5_player_sidecars.as_ref()?;
+        if name_idx.is_stale_for(games) {
+            return None;
+        }
+        Some(crate::si5_playeridx::search_field(
+            name_idx,
+            field_idx,
+            kind + 1, // the namebase kind order: event=1, site=2, round=3
+            query,
+            crate::si5_library::NAME_SEARCH_CAP,
+        ))
+    }
+
     /// Start the player-index builder on a background worker (the tree/index
     /// job pattern — own thread, own channel, the frame-loop poll,
     /// `catch_unwind`). Builds BOTH sidecars (the sorted-name index + the
@@ -7610,7 +7725,7 @@ impl App {
         }
         let (tx, rx) = std::sync::mpsc::channel::<PlayerIdxBuildMsg>();
         let stem_owned = stem.clone();
-        // The worker: both sidecars build here (its ticks go to tx, its
+        // The worker: the sidecars build here (its ticks go to tx, its
         // result to tx as Done/Failed). `catch_unwind` so a panic is REPORTED.
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7623,10 +7738,46 @@ impl App {
                 let name_idx = crate::si5_playeridx::build_nameidx(&reader, total);
                 let name_path = crate::si5_playeridx::nameidx_path(&stem_owned);
                 name_idx.save(&name_path)?;
-                // The posting-list sidecar (the player->games direction).
-                let player_idx = crate::si5_playeridx::build_playeridx(&mut reader, total)?;
+                // Axis 3.1 — the ONE PASS, ALL THREE: the Player + Event +
+                // Site + Round posting vectors in the SAME walk; the five
+                // sidecars (nameidx + playeridx + the three field files)
+                // are written together. The playeridx's content is produced
+                // by the exact build_playeridx logic (pinned equal by test —
+                // the Player path is byte-for-byte unchanged).
+                let sets = crate::si5_playeridx::build_all_postingidx(&mut reader)?;
+                let player_idx = crate::si5_playeridx::PlayerIndex {
+                    games: total,
+                    postings: sets.player,
+                };
                 let post_path = crate::si5_playeridx::playeridx_path(&stem_owned);
                 player_idx.save(&post_path)?;
+                use crate::si5_playeridx::{
+                    FieldPostingIndex, EVENTIDX_TAG, ROUNDIDX_TAG, SITEIDX_TAG,
+                };
+                FieldPostingIndex {
+                    games: total,
+                    postings: sets.event,
+                }
+                .save(
+                    &crate::si5_playeridx::eventidx_path(&stem_owned),
+                    EVENTIDX_TAG,
+                )?;
+                FieldPostingIndex {
+                    games: total,
+                    postings: sets.site,
+                }
+                .save(
+                    &crate::si5_playeridx::siteidx_path(&stem_owned),
+                    SITEIDX_TAG,
+                )?;
+                FieldPostingIndex {
+                    games: total,
+                    postings: sets.round,
+                }
+                .save(
+                    &crate::si5_playeridx::roundidx_path(&stem_owned),
+                    ROUNDIDX_TAG,
+                )?;
                 Ok((total, name_idx.names[0].len() as u64))
             }));
             let out = match result {
@@ -7692,11 +7843,15 @@ impl App {
                 self.si5_playeridx_rx = None;
                 self.si5_playeridx_worker = None;
                 self.status = format!(
-                    "Player index complete: {players} players over {games} games ({elapsed:.0}s). The name search now uses it."
+                    "Player index complete: {players} players over {games} games ({elapsed:.0}s). The name search (all four fields) now uses it."
                 );
                 // Reload the sidecars so the next name search sees them (the
                 // reload clears the status hint — they are now built + fresh).
+                // Axis 3.1: the field sidecars reload too (the build wrote
+                // all five; the one-shot flag resets so they load again).
                 self.si5_player_sidecars = None;
+                self.si5_field_sidecars = None;
+                self.si5_field_sidecars_loaded = false;
                 self.load_si5_player_sidecars();
             }
             Some(Err(e)) => {
@@ -8720,9 +8875,14 @@ impl App {
         } else {
             // The name search: the player sidecars when they are fresh
             // (the SAME lazy load + freshness discipline as the panel's
-            // name search), else the store's scan.
+            // name search), else the store's scan. Axis 3.1: the
+            // Event/Site/Round fields ride the field sidecars the same way
+            // (the lazy load covers them; a missing kind falls back).
             if field == crate::si5_library::NameField::Player {
                 self.load_si5_player_sidecars();
+            } else {
+                self.load_si5_player_sidecars();
+                self.load_si5_field_sidecars();
             }
             let store_games = self.si5_store.as_ref().map(|s| s.count()).unwrap_or(0);
             let hits = if field == crate::si5_library::NameField::Player {
@@ -8748,6 +8908,10 @@ impl App {
                         .map(|s| s.find_by_name(field, &query, 0))
                         .unwrap_or_default()
                 }
+            } else if let Some(hits) = self.si5_field_sidecar_hits(store_games, &query) {
+                // Axis 3.1: the Event/Site/Round branches ride the FRESH
+                // field sidecars; absent/stale per kind -> None -> the scan.
+                hits
             } else {
                 self.si5_store
                     .as_mut()
@@ -12972,6 +13136,144 @@ mod tests {
         assert_eq!(
             app.si5_rows_total, 2,
             "the scan fallback still finds the games"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// AXIS 3.1 — the Event/Site/Round name search rides the FIELD
+    /// sidecars: the lazy load (`load_si5_field_sidecars` — per-kind
+    /// staleness, the one-shot flag) + the panel's non-player name search
+    /// answering from them, with the IDENTITY guarantee per kind (the
+    /// sidecar hit == the scan hit) + the fallback (no sidecars -> the
+    /// scan, the same hits).
+    #[test]
+    fn si5_field_name_search_uses_the_sidecars() {
+        use crate::si5_library::NameField;
+        let ctx = egui::Context::default();
+        let (mut app, _cfg) = test_app(&ctx, "si5_fieldidx");
+
+        let dir = unique_test_dir("fieldidx");
+        // Three games: event "Alpha" (0,1) / "Beta" (2);
+        // site "Reykjavik" (0,2) / "Bergen" (1); round "1" (0,2) / "2" (1).
+        let text = concat!(
+            "[Event \"Alpha\"]\n[Site \"Reykjavik\"]\n[Date \"2026.01.01\"]\n\
+             [Round \"1\"]\n[White \"alice\"]\n[Black \"bob\"]\n[Result \"*\"]\n\n\
+             1. e4 e5 *\n\n",
+            "[Event \"Alpha\"]\n[Site \"Bergen\"]\n[Date \"2026.01.02\"]\n\
+             [Round \"2\"]\n[White \"carol\"]\n[Black \"dave\"]\n[Result \"*\"]\n\n\
+             1. d4 d5 *\n\n",
+            "[Event \"Beta\"]\n[Site \"Reykjavik\"]\n[Date \"2026.01.03\"]\n\
+             [Round \"1\"]\n[White \"erin\"]\n[Black \"frank\"]\n[Result \"*\"]\n\n\
+             1. c4 c5 *\n\n",
+        );
+        let pgn = dir.join("in.pgn");
+        std::fs::write(&pgn, text).unwrap();
+        let stem = dir.join("db").to_string_lossy().to_string();
+        crate::si5_import::import_pgn_to_si5(&pgn, &stem, None).expect("import");
+        app.open_si5_library(&stem);
+        assert_eq!(app.games_source, GamesSource::Si5);
+
+        // Build the sidecars the way the build job does — the one-pass
+        // build writing all five files (the same call the worker runs).
+        let mut reader = crate::si5::Si5Reader::open(&stem).expect("open");
+        let total = reader.game_count();
+        let name_idx = crate::si5_playeridx::build_nameidx(&reader, total);
+        let name_path = crate::si5_playeridx::nameidx_path(&stem);
+        name_idx.save(&name_path).expect("save nameidx");
+        let sets = crate::si5_playeridx::build_all_postingidx(&mut reader)
+            .expect("build all posting sets");
+        crate::si5_playeridx::PlayerIndex {
+            games: total,
+            postings: sets.player,
+        }
+        .save(&crate::si5_playeridx::playeridx_path(&stem))
+        .expect("save playeridx");
+        use crate::si5_playeridx::FieldPostingIndex;
+        FieldPostingIndex {
+            games: total,
+            postings: sets.event,
+        }
+        .save(
+            &crate::si5_playeridx::eventidx_path(&stem),
+            crate::si5_playeridx::EVENTIDX_TAG,
+        )
+        .expect("save eventidx");
+        FieldPostingIndex {
+            games: total,
+            postings: sets.site,
+        }
+        .save(
+            &crate::si5_playeridx::siteidx_path(&stem),
+            crate::si5_playeridx::SITEIDX_TAG,
+        )
+        .expect("save siteidx");
+        FieldPostingIndex {
+            games: total,
+            postings: sets.round,
+        }
+        .save(
+            &crate::si5_playeridx::roundidx_path(&stem),
+            crate::si5_playeridx::ROUNDIDX_TAG,
+        )
+        .expect("save roundidx");
+
+        // The lazy load: the non-player name search loads the field
+        // sidecars (per kind — all three fresh here).
+        app.si5_name_field = NameField::Event;
+        app.si5_name_query = "alpha".to_string();
+        app.si5_rows_offset = 0;
+        app.refresh_si5_rows();
+        assert!(
+            app.si5_field_sidecars
+                .as_ref()
+                .is_some_and(|s| s.iter().all(Option::is_some)),
+            "the field sidecars loaded (all three kinds)"
+        );
+        assert!(app.si5_field_sidecars_loaded);
+
+        // The IDENTITY gate, per kind: the sidecar hit == the scan hit.
+        let mut scan = crate::si5_library::Si5Store::open(&stem).expect("scan store");
+        let cases: [(NameField, &str, NameField); 3] = [
+            (NameField::Event, "alpha", NameField::Event),
+            (NameField::Site, "reykjavik", NameField::Site),
+            (NameField::Round, "2", NameField::Round),
+        ];
+        for (field, query, scan_field) in cases {
+            app.si5_name_field = field;
+            app.si5_name_query = query.to_string();
+            app.si5_rows_offset = 0;
+            app.refresh_si5_rows();
+            let sidecar_hits: Vec<u64> = app.si5_rows.iter().map(|r| r.index).collect();
+            let scan_hits = scan.find_by_name(scan_field, query, 0);
+            assert_eq!(
+                sidecar_hits, scan_hits,
+                "identity for {scan_field:?} query {query:?}"
+            );
+            assert!(!sidecar_hits.is_empty(), "{query} matches something");
+        }
+
+        // THE FALLBACK (the per-file staleness): delete the SITE sidecar,
+        // reset the lazy-load flags, re-run — the Site field falls back to
+        // the scan (the same hits) while Event + Round stay on their
+        // sidecars. The per-file pin: one kind stale, the others fresh.
+        std::fs::remove_file(crate::si5_playeridx::siteidx_path(&stem)).ok();
+        app.si5_field_sidecars = None;
+        app.si5_field_sidecars_loaded = false;
+        app.si5_name_field = NameField::Site;
+        app.si5_name_query = "reykjavik".to_string();
+        app.refresh_si5_rows();
+        let hits = app.si5_rows.iter().map(|r| r.index).collect::<Vec<u64>>();
+        assert_eq!(
+            hits,
+            vec![0, 2],
+            "the absent Site sidecar falls back to the scan (same hits)"
+        );
+        assert!(
+            app.si5_field_sidecars
+                .as_ref()
+                .is_some_and(|s| s[1].is_none() && s[0].is_some() && s[2].is_some()),
+            "per-file staleness: only the site slot is empty"
         );
 
         std::fs::remove_dir_all(&dir).ok();

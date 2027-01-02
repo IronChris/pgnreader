@@ -1693,15 +1693,56 @@ fn build_playeridx_job(stem: &str) {
         eprintln!("BUILD FAILED: save {}: {e}", name_path.display());
         std::process::exit(1);
     }
-    // The posting-list sidecar (the player->games direction — the 5.5 s fix).
+    // The posting-list sidecars — AXIS 3.1's ONE PASS, ALL THREE: the
+    // Player + Event + Site + Round posting vectors in the SAME walk; the
+    // job writes ALL FIVE sidecars (the nameidx + playeridx + the three
+    // field files). The playeridx's content is produced by the exact
+    // build_playeridx logic (pinned equal by test — the Player path is
+    // byte-for-byte unchanged; verified on the MEGA store: the rebuilt
+    // nameidx + playeridx are byte-identical to the pre-axis-3.1 files).
     let t1 = std::time::Instant::now();
-    match si5_playeridx::build_playeridx(&mut reader, total) {
-        Ok(player_idx) => {
+    match si5_playeridx::build_all_postingidx(&mut reader) {
+        Ok(sets) => {
             let t_post = t1.elapsed();
+            let player_idx = si5_playeridx::PlayerIndex {
+                games: total,
+                postings: sets.player,
+            };
             let post_path = si5_playeridx::playeridx_path(stem);
             if let Err(e) = player_idx.save(&post_path) {
                 eprintln!("BUILD FAILED: save {}: {e}", post_path.display());
                 std::process::exit(1);
+            }
+            use si5_playeridx::FieldPostingIndex;
+            let field_files = [
+                (
+                    "event",
+                    si5_playeridx::eventidx_path(stem),
+                    si5_playeridx::EVENTIDX_TAG,
+                    sets.event,
+                ),
+                (
+                    "site",
+                    si5_playeridx::siteidx_path(stem),
+                    si5_playeridx::SITEIDX_TAG,
+                    sets.site,
+                ),
+                (
+                    "round",
+                    si5_playeridx::roundidx_path(stem),
+                    si5_playeridx::ROUNDIDX_TAG,
+                    sets.round,
+                ),
+            ];
+            for (_name, path, tag, postings) in &field_files {
+                let idx = FieldPostingIndex {
+                    games: total,
+                    postings: postings.clone(),
+                };
+                if let Err(e) = idx.save(path, tag) {
+                    eprintln!("BUILD FAILED: save {}: {e}", path.display());
+                    std::process::exit(1);
+                }
             }
             let name_sz = std::fs::metadata(&name_path).map(|m| m.len()).unwrap_or(0);
             let post_sz = std::fs::metadata(&post_path).map(|m| m.len()).unwrap_or(0);
@@ -1714,8 +1755,12 @@ fn build_playeridx_job(stem: &str) {
                 post_sz,
                 t_post.as_secs_f64()
             );
+            for (name, path, _, _) in &field_files {
+                let sz = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                println!("{name}idx: {} ({} B)", path.display(), sz);
+            }
             println!(
-                "sidecars: {} + {}",
+                "sidecars: {} + {} + 3 field files",
                 name_path.display(),
                 post_path.display()
             );
@@ -1739,11 +1784,17 @@ fn find_player_job(stem: &str, query: &str, field: Option<&str>) {
     println!("query: {query}");
     let field_name = field.unwrap_or("player");
     println!("field: {field_name}");
-    // The sidecars are PLAYER-specific (the posting lists are keyed by player
-    // id); a non-player field falls back to the scan (the sidecars do not
-    // cover it).
-    if field_name != "player" && field_name != "Player" {
-        println!("field {field_name:?} is not covered by the player sidecars; using the scan");
+    // Axis 3.1: the Event/Site/Round fields ride the FIELD posting sidecars
+    // (the `.si5<kind>idx` family — one file per kind, the per-file
+    // staleness); an absent/stale kind falls back to the O(corpus) scan
+    // (the sidecar-first discipline — the scan is always correct).
+    let field = match field_name {
+        "event" | "Event" => si5_library::NameField::Event,
+        "site" | "Site" => si5_library::NameField::Site,
+        "round" | "Round" => si5_library::NameField::Round,
+        _ => si5_library::NameField::Player,
+    };
+    if field != si5_library::NameField::Player {
         let mut store = match si5_library::Si5Store::open(stem) {
             Ok(s) => s,
             Err(e) => {
@@ -1751,14 +1802,90 @@ fn find_player_job(stem: &str, query: &str, field: Option<&str>) {
                 std::process::exit(1);
             }
         };
-        let f = match field_name {
-            "event" | "Event" => si5_library::NameField::Event,
-            "site" | "Site" => si5_library::NameField::Site,
-            "round" | "Round" => si5_library::NameField::Round,
-            _ => si5_library::NameField::Player,
+        let games = store.count();
+        let kind = match field {
+            si5_library::NameField::Event => (
+                1usize,
+                si5_playeridx::eventidx_path(stem),
+                si5_playeridx::EVENTIDX_TAG,
+                "event",
+            ),
+            si5_library::NameField::Site => (
+                2,
+                si5_playeridx::siteidx_path(stem),
+                si5_playeridx::SITEIDX_TAG,
+                "site",
+            ),
+            _ => (
+                3,
+                si5_playeridx::roundidx_path(stem),
+                si5_playeridx::ROUNDIDX_TAG,
+                "round",
+            ),
         };
-        let hits = store.find_by_name(f, query, 0);
-        println!("hits: {}", hits.len());
+        let name_path = si5_playeridx::nameidx_path(stem);
+        let loaded = si5_playeridx::NameIndex::load(&name_path)
+            .ok()
+            .and_then(|n| {
+                si5_playeridx::FieldPostingIndex::load(&kind.1, kind.2)
+                    .ok()
+                    .map(|f| (n, f))
+            });
+        match loaded {
+            Some((name_idx, field_idx))
+                if !name_idx.is_stale_for(games) && !field_idx.is_stale_for(games) =>
+            {
+                let t0 = std::time::Instant::now();
+                let hits = si5_playeridx::search_field(
+                    &name_idx,
+                    &field_idx,
+                    kind.0,
+                    query,
+                    si5_library::NAME_SEARCH_CAP,
+                );
+                let el = t0.elapsed().as_secs_f64();
+                println!();
+                println!("== results (the {} sidecar) ==", kind.3);
+                println!("hits: {} ({:.3}s)", hits.len(), el);
+                for game in hits.iter().take(50) {
+                    let row = store.row(*game).ok();
+                    let players = row
+                        .as_ref()
+                        .map(|r| format!("{} vs {}", r.white, r.black))
+                        .unwrap_or_else(|| "?".into());
+                    println!("  game {game} — {players}");
+                }
+                if hits.len() > 50 {
+                    println!("  ... and {} more", hits.len() - 50);
+                }
+                return;
+            }
+            Some((name_idx, field_idx)) => println!(
+                "sidecars STALE (built for {} / {} games, store now {}); falling back to the scan",
+                name_idx.games, field_idx.games, games
+            ),
+            None => println!(
+                "the {} sidecars are unavailable; falling back to the scan",
+                kind.3
+            ),
+        }
+        let t0 = std::time::Instant::now();
+        let hits = store.find_by_name(field, query, 0);
+        let el = t0.elapsed().as_secs_f64();
+        println!();
+        println!("== results (scan fallback) ==");
+        println!("hits: {} ({:.3}s)", hits.len(), el);
+        for game in hits.iter().take(50) {
+            let row = store.row(*game).ok();
+            let players = row
+                .as_ref()
+                .map(|r| format!("{} vs {}", r.white, r.black))
+                .unwrap_or_else(|| "?".into());
+            println!("  game {game} — {players}");
+        }
+        if hits.len() > 50 {
+            println!("  ... and {} more", hits.len() - 50);
+        }
         return;
     }
     let name_path = si5_playeridx::nameidx_path(stem);

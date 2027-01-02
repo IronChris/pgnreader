@@ -91,6 +91,13 @@ live FEN in the status bar.*
   so a wedged engine can never freeze the app.
 - **Sound cues** (optional, `--features sound`) — move / capture /
   check.
+- **SI5 corpus search sidecars** — over the big SI5 corpus, the name
+  search (player / event / site / round) rides DERIVED posting-list
+  sidecars (`.si5nameidx` + `.si5playeridx` + the per-kind
+  `.si5eventidx` / `.si5siteidx` / `.si5roundidx`) built by "📇 Build
+  player index…" in ONE pass — milliseconds instead of the O(corpus)
+  scan; an absent or stale sidecar falls back to the scan silently.
+  The store triple is never touched; the sidecars are rebuildable.
 
 ## Build & run
 

@@ -122,6 +122,50 @@ path); the 3a/3b/3c/v2/sidecar surfaces (additive). The sidecars are DERIVED +
 REBUILDABLE — never a source of truth; deleting them is always safe. The
 `~/chess-data` sidecars are gitignored defensively.
 
+## Axis 3.1 — the Event/Site/Round posting sidecars (signed off 2027-01-02)
+
+The name search's OTHER three fields (Event / Site / Round) kept running
+the O(corpus) scan — the sidecars covered Player alone. Axis 3.1 closes
+that gap with the same shape, ONE FILE PER KIND (the user's sign-off:
+"One file per kind — that's the call"):
+
+- **The files:** `<stem>.si5eventidx` · `<stem>.si5siteidx` ·
+  `<stem>.si5roundidx` (the `.si5<kind>idx` family; the path helpers
+  `eventidx_path` / `siteidx_path` / `roundidx_path` mirror
+  `playeridx_path`). The format is [`PlayerIndex`]'s shape reused exactly
+  (games + sparse `postings: Vec<Vec<u64>>`, delta-varint), with a per-file
+  format tag (`pgnreader-si5-eventidx v1` / `-siteidx v1` / `-roundidx v1`
+  — the reader rejects anything else, including another kind's tag).
+- **The staleness key: the store's game count, PER FILE** (`games !=
+  current` — the exact mechanism the other sidecars use). Each file carries
+  its own count, so a kind can be stale while the other two are fresh; the
+  query path checks each independently and an absent/stale kind falls back
+  to today's scan (the sidecar-first discipline — the scan is always
+  correct).
+- **The build: ONE PASS, ALL THREE.** The existing `--build-playeridx` job
+  and the "📇 Build player index…" menu item walk the index records ONCE
+  and append to the Player + Event + Site + Round posting vectors in the
+  same pass (`build_all_postingidx`); the job writes the three new files
+  ALONGSIDE the existing nameidx + playeridx (the existing outputs
+  UNCHANGED — additive; no new CLI flag; the Player path is byte-for-byte
+  unchanged — pinned by test: the one-pass build's player vector ==
+  `build_playeridx`'s).
+- **The query:** `find_by_name`'s Event/Site/Round branches ride the fresh
+  sidecars — the nameidx's `substring_ids(kind)` -> the ids -> the posting
+  lists -> the sorted-merge union, capped at `NAME_SEARCH_CAP`
+  (`search_field`) — in the App's games panel AND the search dialog, with
+  the CLI's `--find-player <stem> <query> event|site|round` riding them too
+  (the honest stale/unavailable fallback messages + the scan fallback).
+  The App's lazy load (`load_si5_field_sidecars`) mirrors
+  `load_si5_player_sidecars`: per-kind slots, one-shot per open store,
+  reset by the build job's completion.
+
+**The identity gate (pinned by tests):** the sidecar hit == the scan hit
+per kind — over the synthetic store, the 51-game fixture, and a bounded
+MEGA prefix (read-only). The candidate list stays closed (the
+whole-corpus sidecar rejected twice on record; the via_variation gap
+deferred; the ep-square edge deliberate).
+
 ## Tests (232 + 1 corpus, both configs)
 
 The nameidx round-trip + the prefix search, the staleness detection, the

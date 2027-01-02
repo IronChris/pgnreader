@@ -90,9 +90,9 @@ const PLAYERIDX_TAG: &str = "pgnreader-si5-playeridx v1";
 // call) — each file carries its OWN tag + its OWN staleness key, so a kind
 // can be stale while the other two are fresh, and a corrupt kind's file is
 // rebuilt alone.
-const EVENTIDX_TAG: &str = "pgnreader-si5-eventidx v1";
-const SITEIDX_TAG: &str = "pgnreader-si5-siteidx v1";
-const ROUNDIDX_TAG: &str = "pgnreader-si5-roundidx v1";
+pub const EVENTIDX_TAG: &str = "pgnreader-si5-eventidx v1";
+pub const SITEIDX_TAG: &str = "pgnreader-si5-siteidx v1";
+pub const ROUNDIDX_TAG: &str = "pgnreader-si5-roundidx v1";
 
 // ---------------------------------------------------------------------------
 // (A) The sorted-name index
